@@ -8,8 +8,9 @@
  *
  * 没有联网、没有行情、没有遥测。
  */
-import { existsSync, mkdirSync, readFileSync, renameSync, writeFileSync } from 'node:fs'
-import { homedir } from 'node:os'
+import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from 'node:fs'
+import { spawnSync } from 'node:child_process'
+import { homedir, tmpdir } from 'node:os'
 import { dirname, join, resolve } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
@@ -19,7 +20,7 @@ const ROUTE = '/positions'
 const MAX_BODY_BYTES = 8 * 1024 * 1024
 const HERE = dirname(fileURLToPath(import.meta.url))
 
-export const inject = ['webServer', 'llm', 'agentDefaultModel']
+export const inject = ['webServer', 'llm', 'agentDefaultModel', 'attachments']
 
 /* ------------------------------------------------------------------ 数据目录 */
 
@@ -48,10 +49,28 @@ function normalizeRecord(raw) {
   if (!isObject(raw)) return null
   const date = str(raw.date)
   if (!/^\d{4}-\d{2}-\d{2}$/.test(date)) return null
-  const side = raw.side === '卖出' ? '卖出' : raw.side === '买入' ? '买入' : raw.side === '分红' ? '分红' : null
+  const sideRaw = str(raw.side).trim()
+  const side = sideRaw === '卖出' || sideRaw === '卖'
+    ? '卖出'
+    : sideRaw === '买入' || sideRaw === '买'
+      ? '买入'
+      : ['分红', '红利', '股息', '派息'].includes(sideRaw)
+        ? '分红'
+        : ['红利税', '分红税', '扣税', '税'].includes(sideRaw)
+          ? '红利税'
+          : null
+  if (!side) return null
+  if (side === '分红' || side === '红利税') {
+    let amount
+    if (raw.amount !== undefined) amount = Math.abs(num(raw.amount))
+    else if (num(raw.price) > 0 && num(raw.qty) > 0) amount = Math.abs(num(raw.price) * num(raw.qty))
+    else amount = Math.abs(num(raw.fee !== undefined ? raw.fee : (raw.price !== undefined ? raw.price : raw.qty)))
+    if (!(amount > 0)) return null
+    return { date, side, amount }
+  }
   const price = num(raw.price)
   const qty = num(raw.qty)
-  if (!side || price <= 0 || qty <= 0) return null
+  if (price <= 0 || qty <= 0) return null
   const record = { date, side, price, qty }
   if (raw.feeOverride !== undefined && raw.feeOverride !== null && raw.feeOverride !== '') {
     const fee = num(raw.feeOverride, NaN)
@@ -70,6 +89,7 @@ function normalizeStock(raw) {
     archived: raw.archived === true,
     note: str(raw.note).slice(0, 500),
     variant: str(raw.variant).slice(0, 40),
+    order: Math.max(0, num(raw.order, 0)),
     fields: isObject(raw.fields)
       ? Object.keys(raw.fields).reduce((acc, k) => { acc[k] = str(raw.fields[k]).slice(0, 200); return acc }, {})
       : {},
@@ -167,6 +187,8 @@ function normalizeState(raw) {
   let rules = Array.isArray(state.feeRules) ? state.feeRules.map(normalizeRule).filter(Boolean) : []
   if (rules.length === 0) rules = seed.feeRules.map(normalizeRule).filter(Boolean)
   const activeFeeRule = rules.some((r) => r.id === state.activeFeeRule) ? state.activeFeeRule : rules[0].id
+  const ui = isObject(state.ui) ? { colorSides: state.ui.colorSides !== false } : { colorSides: true }
+  const groupOrder = Array.isArray(state.groupOrder) ? state.groupOrder.map((g) => str(g).trim()).filter(Boolean) : []
   let columns = Array.isArray(state.columns) ? state.columns.map(normalizeColumn).filter(Boolean) : []
   if (columns.length === 0) columns = DEFAULT_COLUMNS.map((c) => Object.assign({}, c))
   if (!columns.some((c) => c.key === 'note')) {
@@ -189,6 +211,8 @@ function normalizeState(raw) {
   }
   return {
     version: 1,
+    ui,
+    groupOrder,
     charts,
     columns,
     feeRules: rules,
@@ -443,6 +467,50 @@ const actions = {
     return state
   },
 
+  setUi(state, payload) {
+    state.ui = { colorSides: payload?.colorSides !== false }
+    return state
+  },
+
+  moveRecord(state, payload) {
+    const stock = findStock(state, str(payload?.name).trim())
+    if (!stock) throw bad('找不到这只股票')
+    const index = num(payload?.index, -1)
+    const dir = num(payload?.dir, 0) > 0 ? 1 : -1
+    const target = index + dir
+    if (index < 0 || index >= stock.records.length || target < 0 || target >= stock.records.length) return state
+    const list = stock.records.slice()
+    const tmp = list[index]
+    list[index] = list[target]
+    list[target] = tmp
+    stock.records = list
+    return state
+  },
+
+  setGroupOrder(state, payload) {
+    const order = Array.isArray(payload?.order) ? payload.order.map((g) => str(g).trim()).filter(Boolean) : []
+    state.groupOrder = Array.from(new Set(order))
+    return state
+  },
+
+  moveStock(state, payload) {
+    const name = str(payload?.name).trim()
+    const dir = num(payload?.dir, 0) > 0 ? 1 : -1
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票')
+    const group = stock.group || ''
+    const siblings = state.stocks.filter((s) => (s.group || '') === group).sort((a, b) => (a.order || 0) - (b.order || 0))
+    const index = siblings.findIndex((s) => s.name === name)
+    const target = index + dir
+    if (index < 0 || target < 0 || target >= siblings.length) return state
+    const list = siblings.slice()
+    const tmp = list[index]
+    list[index] = list[target]
+    list[target] = tmp
+    list.forEach((item, i) => { item.order = i })
+    return state
+  },
+
   setVariant(state, payload) {
     const stock = findStock(state, str(payload?.name).trim())
     if (!stock) throw bad('找不到这只股票')
@@ -517,6 +585,111 @@ const actions = {
   }
 }
 
+const OCR_SCRIPT = [
+  'param([string]$Path)',
+  'Add-Type -AssemblyName System.Runtime.WindowsRuntime | Out-Null',
+  '$null = [Windows.Media.Ocr.OcrEngine, Windows.Foundation, ContentType=WindowsRuntime]',
+  '$null = [Windows.Graphics.Imaging.BitmapDecoder, Windows.Foundation, ContentType=WindowsRuntime]',
+  '$null = [Windows.Storage.StorageFile, Windows.Foundation, ContentType=WindowsRuntime]',
+  '$asTask = ([System.WindowsRuntimeSystemExtensions].GetMethods() | Where-Object { $_.Name -eq "AsTask" -and $_.GetParameters().Count -eq 1 -and $_.GetParameters()[0].ParameterType.Name -eq "IAsyncOperation`1" })[0]',
+  'function Await($op, $type) { $task = $asTask.MakeGenericMethod($type).Invoke($null, @($op)); $task.Wait(-1) | Out-Null; return $task.Result }',
+  '$file = Await ([Windows.Storage.StorageFile]::GetFileFromPathAsync($Path)) ([Windows.Storage.StorageFile])',
+  '$stream = Await ($file.OpenAsync([Windows.Storage.FileAccessMode]::Read)) ([Windows.Storage.Streams.IRandomAccessStream])',
+  '$decoder = Await ([Windows.Graphics.Imaging.BitmapDecoder]::CreateAsync($stream)) ([Windows.Graphics.Imaging.BitmapDecoder])',
+  '$bitmap = Await ($decoder.GetSoftwareBitmapAsync()) ([Windows.Graphics.Imaging.SoftwareBitmap])',
+  '$engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromUserProfileLanguages()',
+  'if (-not $engine) { $lang = New-Object Windows.Globalization.Language -ArgumentList "zh-Hans"; $engine = [Windows.Media.Ocr.OcrEngine]::TryCreateFromLanguage($lang) }',
+  'if (-not $engine) { Write-Output "NO_ENGINE"; exit 1 }',
+  '$result = Await ($engine.RecognizeAsync($bitmap)) ([Windows.Media.Ocr.OcrResult])',
+  'foreach ($line in $result.Lines) { Write-Output $line.Text }'
+].join('\n')
+
+
+function buildTableRows(words) {
+  const list = (Array.isArray(words) ? words : [])
+    .filter((w) => w && typeof w.t === 'string' && Number.isFinite(Number(w.x)) && Number.isFinite(Number(w.y)))
+    .map((w) => ({ t: w.t, x: Number(w.x), y: Number(w.y), h: Number(w.h) || 12 }))
+  if (!list.length) return []
+  const heights = list.map((w) => w.h).sort((a, b) => a - b)
+  const medianH = heights[Math.floor(heights.length / 2)] || 12
+  const tolerance = Math.max(6, medianH * 0.55)
+  const rows = []
+  for (const word of list.sort((a, b) => a.y - b.y || a.x - b.x)) {
+    const cy = word.y + word.h / 2
+    let row = null
+    for (const candidate of rows) {
+      if (Math.abs(candidate.cy - cy) <= tolerance) { row = candidate; break }
+    }
+    if (!row) { row = { cy, words: [] }; rows.push(row) }
+    row.words.push(word)
+    row.cy = row.words.reduce((sum, w) => sum + w.y + w.h / 2, 0) / row.words.length
+  }
+  return rows
+    .sort((a, b) => a.cy - b.cy)
+    .map((row) => row.words.sort((a, b) => a.x - b.x).map((w) => w.t).join(' | '))
+    .filter((line) => line.replace(/[|\s]/g, '').length > 0)
+}
+
+const ocrDebugPaths = []
+
+function ocrImage(dataUrl) {
+  const m = /^data:image\/(png|jpeg|jpg|webp);base64,([\s\S]+)$/i.exec(String(dataUrl || ''))
+  if (!m) throw bad('图片格式不支持')
+  const ext = /jpe?g/i.test(m[1]) ? '.jpg' : '.png'
+  const stamp = Date.now() + '-' + Math.random().toString(16).slice(2, 8)
+  const imgPath = join(tmpdir(), 'positions-ocr-' + stamp + ext)
+  writeFileSync(imgPath, Buffer.from(m[2], 'base64'))
+  const moduleDir = dirname(fileURLToPath(import.meta.url))
+  const shippedScript = join(moduleDir, 'scripts', 'ocr.ps1')
+  ocrDebugPaths.push(moduleDir + ' | exists=' + existsSync(shippedScript))
+  let psPath = shippedScript
+  if (!existsSync(shippedScript)) {
+    psPath = join(tmpdir(), 'positions-ocr-' + stamp + '.ps1')
+    writeFileSync(psPath, OCR_SCRIPT, 'utf8')
+  }
+  try {
+    const psExe = join(process.env.SystemRoot || 'C:\\Windows', 'System32', 'WindowsPowerShell', 'v1.0', 'powershell.exe')
+    const outPath = join(tmpdir(), 'positions-ocr-' + stamp + '.txt')
+    const result = spawnSync(psExe, ['-NoProfile', '-NoLogo', '-ExecutionPolicy', 'Bypass', '-File', psPath, '-Path', imgPath, '-Out', outPath], {
+      encoding: 'utf8',
+      timeout: 60000,
+      windowsHide: false
+    })
+    let raw = ''
+    try {
+      raw = readFileSync(outPath, 'utf8')
+    } catch {
+      raw = ''
+    }
+    try { unlinkSync(outPath) } catch { /* ignore */ }
+    if (!raw.trim()) {
+      throw new Error('OCR 没有输出：status=' + result.status + ' ' + String(result.stderr || '').slice(0, 160).replace(/\s+/g, ' '))
+    }
+    if (!raw.trim()) {
+      throw new Error('OCR 没有输出：status=' + result.status + ' ' + String(result.stderr || '').slice(0, 160).replace(/\\s+/g, ' '))
+    }
+    let rowsText = []
+    try {
+      const parsed = JSON.parse(raw)
+      if (parsed && parsed.error === 'NO_ENGINE') {
+        const langs = Array.isArray(parsed.languages) && parsed.languages.length ? parsed.languages.join('、') : '无'
+        throw new Error('这台电脑没有可用的 Windows OCR（已装语言：' + langs + '）。可在 Windows 设置里安装中文 OCR 语言包，或改用 Excel/CSV 导入。')
+      }
+      if (parsed && Array.isArray(parsed.words)) {
+        rowsText = buildTableRows(parsed.words)
+        if (rowsText.length) return rowsText
+        return []
+      }
+    } catch (error) {
+      if (error instanceof Error && error.message.includes('Windows OCR')) throw error
+    }
+    return raw.split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
+  } finally {
+    try { unlinkSync(imgPath) } catch { /* ignore */ }
+    if (psPath !== shippedScript) { try { unlinkSync(psPath) } catch { /* ignore */ } }
+  }
+}
+
 async function askHarnessText(ctx, prompt) {
   const llm = ctx.llm
   if (!llm || typeof llm.stream !== 'function') return { ok: false, error: '当前 Harness 没有可用的模型服务' }
@@ -529,6 +702,7 @@ async function askHarnessText(ctx, prompt) {
     model: sel.model,
     sessionId: 'dsh-positions',
     temperature: 0,
+    reasoningEffort: 'off',
     messages: [{
       role: 'user',
       source: { kind: 'user' },
@@ -560,12 +734,23 @@ async function recognizeViaHarness(ctx, dataUrl, prompt) {
   if (!sel || !sel.provider || !sel.model) return { ok: false, error: '当前会话没有默认模型' }
   const m = /^data:(image\/[a-zA-Z0-9.+-]+);base64,([\s\S]+)$/.exec(dataUrl)
   if (!m) return { ok: false, error: '图片格式不对' }
+  const bytes = Buffer.from(m[2], 'base64')
+  let attachment = { mediaType: m[1], data: m[2] }
+  const sink = ctx.attachments
+  if (sink && typeof sink.saveImages === 'function') {
+    const maxBytes = sink.imageLimits && sink.imageLimits.maxImageBytes
+    if (typeof maxBytes === 'number' && bytes.length > maxBytes) {
+      return { ok: false, error: '图片过大（上限 ' + maxBytes + ' 字节）' }
+    }
+    const refs = await sink.saveImages([{ data: bytes, mediaType: m[1] }])
+    if (refs && refs[0]) attachment = refs[0]
+  }
   const messages = [{
     role: 'user',
     source: { kind: 'user' },
     content: [
       { type: 'text', text: prompt },
-      { type: 'image', attachment: { mediaType: m[1], data: m[2] } }
+      { type: 'image', attachment }
     ]
   }]
   const result = await llm.stream({
@@ -593,6 +778,9 @@ async function recognizeViaHarness(ctx, dataUrl, prompt) {
     const parts = Array.isArray(result.content) ? result.content : [result.content]
     text = parts.map((part) => (typeof part === 'string' ? part : (part && part.text) || '')).join('')
   }
+  if (!String(text || '').trim()) {
+    return { ok: false, error: '模型收到图片但没有返回任何文字（可能是纯文本模型，读不了图）', empty: true }
+  }
   return { ok: true, text }
 }
 
@@ -614,6 +802,10 @@ function toMiniPayload(state) {
     const sid = s.sid || 's' + (i + 1)
     sids.set(s.name, sid)
     const records = (s.records || []).map((r) => {
+      if (r.side === '分红' || r.side === '红利税') {
+        const amount = Number(r.amount || 0) * (r.side === '红利税' ? -1 : 1)
+        return { date: r.date, side: '收益', price: amount, qty: 1 }
+      }
       const out = { date: r.date, side: SIDE_TO_MINI[r.side] || r.side, price: Number(r.price), qty: Number(r.qty) }
       if (r.feeOverride !== undefined && r.feeOverride !== null) out.fee = Number(r.feeOverride)
       return out
@@ -675,6 +867,12 @@ function toMiniPayload(state) {
 function fromMiniPayload(payload) {
   const stocks = payload.holdings.stocks.map((s, i) => {
     const records = (s.records || []).map((r) => {
+      if (r.side === '收益') {
+        const amount = Number(r.price) * (Number(r.qty) || 1)
+        return amount < 0
+          ? { date: r.date, side: '红利税', amount: Math.abs(amount) }
+          : { date: r.date, side: '分红', amount: Math.abs(amount) }
+      }
       const out = {
         date: r.date,
         side: SIDE_FROM_MINI[r.side] || r.side,
@@ -902,14 +1100,60 @@ export function apply(ctx, config) {
         const prompt = [
           '你是股票成交记录提取器。从图片中提取所有成交记录，输出严格 JSON 数组，不要任何解释。',
           '每项字段：date（YYYY-MM-DD）、side（买入/卖出/分红）、price（数字）、qty（数字）、name（股票名称，没有就空字符串）。',
-          '如果图片里没有日期，date 用今天。无法识别的行直接跳过。'
+          '如果图片里没有日期，date 用 ' + new Date().toISOString().slice(0, 10) + '。无法识别的行直接跳过。'
         ].join('\n')
 
         let rows = []
         let source = 'harness'
         let harnessError = ''
         let harnessText = ''
+
+        // 1) 先用 Windows 本地 OCR 把图转文字，再让文本模型整理（不需要视觉模型）
+        let ocrLines = []
+        let ocrError = ''
+        let ocrTextOut = ''
+        const skipOcr = body?.skipOcr === true
         try {
+          if (!skipOcr) ocrLines = ocrImage(image)
+        } catch (error) {
+          ocrError = String(error?.message || error)
+          harnessError = '本地 OCR 失败：' + ocrError
+        }
+        if (ocrLines.length) {
+          const cleaned = ocrLines.map((line) => line
+            .replace(/([\u4e00-\u9fa5])\s+(?=[\u4e00-\u9fa5])/g, '$1')
+            .replace(/：/g, ':')
+            .replace(/\s+/g, ' ')
+            .trim()).filter(Boolean)
+          const ocrPrompt = [
+            '你是成交记录提取器。下面是从券商 App 截图 OCR 出来的文字，顺序按位置，可能缺列或不完整。',
+            '只输出一个 JSON 数组，不要解释、不要 Markdown、不要任何多余文字。',
+            '每项格式：{"date":"YYYY-MM-DD","side":"买入/卖出/分红","price":数字,"qty":数字,"name":"股票名"}',
+            '没有日期就用 ' + new Date().toISOString().slice(0, 10) + '；判断不了的行跳过；一条都没有就输出 []。',
+            'OCR 文字：',
+            cleaned.join('\n')
+          ].join('\n')
+          try {
+            const viaText = await askHarnessText(ctx, ocrPrompt)
+            if (viaText.ok) {
+              harnessText = String(viaText.text || '')
+              ocrTextOut = harnessText
+              const match = harnessText.match(/\[[\s\S]*\]/)
+              if (match) {
+                try { rows = JSON.parse(match[0]) } catch { rows = [] }
+              }
+              if (!Array.isArray(rows)) rows = []
+              if (rows.length) source = 'ocr'
+            } else {
+              harnessError = viaText.error || '模型不可用'
+            }
+          } catch (error) {
+            harnessError = error?.message || String(error)
+          }
+        }
+
+        // 2) OCR 没结果时，回退到视觉模型
+        if (rows.length === 0) try {
           const viaHarness = await recognizeViaHarness(ctx, image, prompt)
           if (viaHarness.ok) {
             harnessText = String(viaHarness.text || '')
@@ -964,10 +1208,15 @@ export function apply(ctx, config) {
         if (rows.length === 0) {
           send(res, 200, {
             ok: false,
-            error: harnessError
-              ? '识别失败：' + harnessError + '（可在「视觉接口设置」里指定一个支持图片的模型）'
-              : '没有识别出成交记录，换一张更清晰的截图试试',
-            raw: harnessText.slice(0, 400)
+            error: ocrError
+              ? '截图识别失败：' + ocrError
+              : (harnessError
+                ? (String(harnessError).includes('读不了图')
+                  ? '当前 Harness 模型不支持读图，所以截图识别用不了。请换一个支持图片的模型，或在「备用接口」里配置视觉接口；也可以先用 Excel/CSV 导入。'
+                  : '识别失败：' + harnessError)
+                : '没有识别出成交记录，换一张更清晰的截图试试'),
+            raw: harnessText.slice(0, 400),
+            debug: { ocrLines: ocrLines.length, ocrError: ocrError.slice(0, 160), ocrText: ocrTextOut.slice(0, 200), paths: ocrDebugPaths.slice(-2) }
           })
           return
         }

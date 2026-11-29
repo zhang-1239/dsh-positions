@@ -58,18 +58,18 @@ window.__ModuleLoader__.load({
       const source = records || []
       return source
         .slice()
-        .sort((a, b) => String(a.date).localeCompare(String(b.date)))
         .map((r) => {
           const turnover = Number(r.price) * Number(r.qty)
-          if (r.side === '分红') {
-            const taxRate = r.taxRate != null ? Number(r.taxRate) : dividendTaxRate(source, r.date)
-            const tax = turnover * taxRate
-            const net = turnover - tax
-            cumInvest -= net
+          if (r.side === '分红' || r.side === '红利税') {
+            const amount = Number(r.amount != null ? r.amount : turnover) || 0
+            if (r.side === '分红') cumInvest -= amount
+            else cumInvest += amount
             return {
-              date: r.date, side: '分红', price: Number(r.price), qty: Number(r.qty),
-              fee: tax, net, cumQty, cumInvest,
-              cost: cumQty > 0 ? cumInvest / cumQty : null, taxRate, feeFromImport: false
+              date: r.date, side: r.side, price: 0, qty: 0,
+              fee: amount, net: r.side === '分红' ? -amount : amount,
+              cumQty, cumInvest,
+              cost: cumQty > 0 ? cumInvest / cumQty : null,
+              amount, feeFromImport: true
             }
           }
           const fee = r.feeOverride !== undefined && r.feeOverride !== null ? Number(r.feeOverride) : feeOf(category, r.side, turnover)
@@ -101,6 +101,7 @@ window.__ModuleLoader__.load({
       }
     }
 
+    const fmtPrice = (v) => (Number(v) < 10 ? Number(v).toFixed(3) : Number(v).toFixed(2))
     const money = (v) => '¥' + Number(v || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
     const signed = (v) => {
       const n = Number(v || 0)
@@ -120,7 +121,7 @@ window.__ModuleLoader__.load({
         case 'stock': return s.name
         case 'date': return s.last ? s.last.date : '—'
         case 'side': return s.last ? s.last.side : '—'
-        case 'price': return s.last ? s.last.price.toFixed(2) : '—'
+        case 'price': return s.last ? fmtPrice(s.last.price) : '—'
         case 'qty': return s.last ? s.last.qty : '—'
         case 'fee': return s.last ? s.last.fee.toFixed(2) : '—'
         case 'net': return s.last ? s.last.net.toFixed(2) : '—'
@@ -153,6 +154,7 @@ window.__ModuleLoader__.load({
 .pos-form { display:flex; gap:8px; align-items:center; flex-wrap:nowrap; overflow-x:auto; padding:10px 12px; margin-bottom:12px; }
 .pos-input, .pos-select { height:30px; border-radius:8px; border:1px solid #dde3ee; background:#fff; color:#1f2937; padding:0 8px; font-size:12px; }
 .pos-input.num { width:84px; text-align:right; }
+.pos-bulk { display:flex; align-items:center; gap:10px; padding:8px 12px; margin-bottom:10px; background:#fff7f5; border:1px solid #fecdca; border-radius:10px; font-size:12px; color:#b42318; }
 .pos-filters { display:flex; gap:12px; flex-wrap:wrap; margin-bottom:12px; }
 .pos-filter { flex:1 1 320px; padding:10px 12px; }
 .pos-filter-head { display:flex; align-items:center; justify-content:space-between; font-weight:600; font-size:13px; margin-bottom:8px; gap:8px; }
@@ -176,6 +178,9 @@ window.__ModuleLoader__.load({
 .pos-group-inner { display:flex; align-items:center; gap:18px; flex-wrap:wrap; font-size:12px; color:#475467; }
 .pos-tag { display:inline-block; padding:2px 10px; border-radius:6px; border:1px solid; font-size:12px; font-weight:600; }
 .pos-muted { color:#667085; }
+.pos-side { padding:2px 8px; border-radius:4px; }
+.pos-side.buy { background:#fee2e2; }
+.pos-side.sell { background:#d1fae5; }
 .pos-up { color:#b42318; }
 .pos-down { color:#047857; }
 .pos-row { cursor:pointer; }
@@ -255,7 +260,7 @@ window.__ModuleLoader__.load({
     }
 
     function Modal(props) {
-      return h('div', { className: 'pos-mask', onClick: (e) => { if (e.target === e.currentTarget) props.onClose() } },
+      return h('div', { className: 'pos-mask' },
         h('div', { className: 'pos-modal', style: props.maxWidth ? { maxWidth: props.maxWidth } : undefined },
           h('div', { className: 'pos-modal-head' },
             h('strong', null, props.title),
@@ -269,7 +274,7 @@ window.__ModuleLoader__.load({
     /* --------------------------------------------------- 历史 + 测算表 */
 
     function Ledger(props) {
-      const { stock, category, savedRows, onSave, onDeleteRecord, customColumns, onSetField, onChart } = props
+      const { stock, category, savedRows, onSave, onDeleteRecord, customColumns, onSetField, onChart, colorSides, onToggleColor, onMoveRecord } = props
       const [rows, setRows] = useState(() => (savedRows || []).map((r) => Object.assign({}, r)))
       const [dirty, setDirty] = useState(false)
       const base = { cumQty: stock.cumQty, cumInvest: stock.cumInvest }
@@ -301,7 +306,12 @@ window.__ModuleLoader__.load({
             )
           : null,
 
-        h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } }, '历史记录 + 测算'),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } },
+          h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '历史记录 + 测算'),
+          h('button', {
+            className: 'pos-mini', style: { marginLeft: 'auto' },
+            onClick: () => onToggleColor && onToggleColor(!colorSides)
+          }, colorSides ? '不显示颜色' : '显示颜色')),
 
         h('table', { className: 'pos-list' },
           h('thead', null, h('tr', null,
@@ -311,17 +321,22 @@ window.__ModuleLoader__.load({
           h('tbody', null,
             stock.records.map((r, i) => h('tr', { key: 'h' + i },
               h('td', null, r.date),
-              h('td', null, r.side),
-              h('td', null, r.price.toFixed(2)),
-              h('td', null, r.qty),
-              h('td', null, r.feeFromImport ? r.fee.toFixed(2) + '*' : r.fee.toFixed(2)),
+              h('td', null, h('span', {
+                className: colorSides && (r.side === '买入' || r.side === '卖出')
+                  ? 'pos-side ' + (r.side === '买入' ? 'buy' : 'sell')
+                  : ''
+              }, r.side)),
+              h('td', null, r.side === '分红' || r.side === '红利税' ? '—' : fmtPrice(r.price)),
+              h('td', null, r.side === '分红' || r.side === '红利税' ? '—' : r.qty),
+              h('td', null, r.fee.toFixed(2)),
               h('td', null, r.net.toFixed(2)),
               h('td', null, r.cumQty),
               h('td', null, r.cumInvest.toFixed(2)),
               h('td', null, r.cost === null ? '—' : r.cost.toFixed(3)),
               h('td', null,
-                h('span', { className: 'pos-chip', style: { height: 22, fontSize: 11 } },
-                  r.side === '分红' ? '分红 ' + Math.round((r.taxRate || 0) * 100) + '% 税' : '实际成交'),
+                h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '实际成交'),
+                onMoveRecord ? h('button', { className: 'pos-link', style: { marginLeft: 6 }, onClick: () => onMoveRecord(stock.name, i, -1) }, '↑') : null,
+                onMoveRecord ? h('button', { className: 'pos-link', onClick: () => onMoveRecord(stock.name, i, 1) }, '↓') : null,
                 h('button', { className: 'pos-link danger', style: { marginLeft: 6 }, onClick: () => onDeleteRecord(stock.name, r) }, '删除')
               )
             )),
@@ -346,7 +361,7 @@ window.__ModuleLoader__.load({
                 h('td', null, p.cost),
                 h('td', null,
                   row.saved
-                    ? h('span', { className: 'pos-chip ok', style: { height: 22, fontSize: 11 } }, '已保存')
+                    ? h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '已保存')
                     : h('button', { className: 'pos-link', onClick: () => saveRow(i) }, '保存'),
                   h('button', { className: 'pos-link danger', style: { marginLeft: 4 }, onClick: () => { setRows((prev) => prev.filter((_, idx) => idx !== i)); setDirty(true) } }, '删除')
                 )
@@ -368,23 +383,67 @@ window.__ModuleLoader__.load({
     /* -------------------------------------------------------- 分组弹窗 */
 
     function GroupModal(props) {
-      const { stocks, onClose, onSave, categories, onVariant } = props
+      const { stocks, groupNames, groupOrder, categories, onVariant, onMoveGroup, onMoveStock, onClose, onSave } = props
+      const [activeGroup, setActiveGroup] = useState(groupNames[0] || '')
       const [draft, setDraft] = useState(() => {
         const map = {}
         stocks.forEach((s) => { map[s.name] = { group: s.group || '', price: s.price ?? '', dayPnl: s.dayPnl ?? '' } })
         return map
       })
 
-      return h(Modal, { title: '股票分组管理', onClose, maxWidth: 760 },
-        h('p', { className: 'pos-sub', style: { marginTop: 0 } },
-          '给股票输入组名，例如「红」「双底」；留空表示不分组。相同组名在表格中合并为同一分组行。'),
-        h('datalist', { id: 'pos-group-options' },
-          Array.from(new Set(stocks.map((s) => s.group).filter(Boolean))).map((g) => h('option', { key: g, value: g }))
+      const label = (g) => g || '未分组'
+      const groups = groupNames.slice().sort((a, b) => {
+        const ia = groupOrder.indexOf(a)
+        const ib = groupOrder.indexOf(b)
+        return (ia < 0 ? 1e6 : ia) - (ib < 0 ? 1e6 : ib)
+      })
+      const moveGroup = (name, dir) => {
+        const list = groups.slice()
+        const i = list.indexOf(name)
+        const j = i + dir
+        if (i < 0 || j < 0 || j >= list.length) return
+        const tmp = list[i]
+        list[i] = list[j]
+        list[j] = tmp
+        onMoveGroup(list)
+      }
+      const members = stocks.filter((s) => (s.group || '') === activeGroup).sort((a, b) => (a.order || 0) - (b.order || 0))
+
+      return h(Modal, { title: '分组管理', onClose, maxWidth: 820 },
+        h('p', { className: 'pos-sub', style: { marginTop: 0 } }, '上面调整分组顺序，下面调整组内个股顺序；再往下可以改组名、现价、当日盈亏。'),
+
+        h('div', { className: 'pos-filter-head' }, h('span', null, '分组顺序')),
+        h('div', { style: { marginBottom: 14 } },
+          groups.map((g) => h('div', { key: g, className: 'pos-col-row' },
+            h('span', { className: 'label' }, label(g)),
+            h('button', { className: 'pos-mini', disabled: groups.indexOf(g) === 0, onClick: () => moveGroup(g, -1) }, '↑'),
+            h('button', { className: 'pos-mini', disabled: groups.indexOf(g) === groups.length - 1, onClick: () => moveGroup(g, 1) }, '↓')
+          ))
         ),
+
+        h('div', { className: 'pos-filter-head' }, h('span', null, '组内顺序')),
+        h('div', { className: 'pos-chips', style: { marginBottom: 8 } },
+          groups.map((g) => h('button', {
+            key: g, className: 'pos-chip',
+            style: g === activeGroup ? { borderColor: '#2457d6', color: '#2457d6', background: '#f2f6ff' } : undefined,
+            onClick: () => setActiveGroup(g)
+          }, label(g)))
+        ),
+        h('div', { style: { marginBottom: 16 } },
+          members.length === 0
+            ? h('div', { className: 'pos-muted', style: { fontSize: 12 } }, '这一组没有股票')
+            : members.map((s) => h('div', { key: s.name, className: 'pos-col-row' },
+                h('span', { className: 'label' }, s.name),
+                h('button', { className: 'pos-mini', disabled: members.indexOf(s) === 0, onClick: () => onMoveStock(s.name, -1) }, '↑'),
+                h('button', { className: 'pos-mini', disabled: members.indexOf(s) === members.length - 1, onClick: () => onMoveStock(s.name, 1) }, '↓')
+              ))
+        ),
+
+        h('div', { className: 'pos-filter-head' }, h('span', null, '编辑分组 / 现价 / 当日盈亏')),
         stocks.map((s) => h('div', { key: s.name, className: 'pos-grow' },
           h('span', { className: 'name' }, s.name),
           h('select', {
-            className: 'pos-input', style: { width: 110 },
+            className: 'pos-input', style: { width: 100 },
             value: s.variant || '',
             onChange: (e) => onVariant(s.name, e.target.value)
           },
@@ -393,13 +452,16 @@ window.__ModuleLoader__.load({
           ),
           h('input', { className: 'pos-input', list: 'pos-group-options', placeholder: '组名（可空）', value: draft[s.name].group,
             onChange: (e) => setDraft(Object.assign({}, draft, { [s.name]: Object.assign({}, draft[s.name], { group: e.target.value }) })) }),
-          h('span', { className: 'pos-muted' }, '现价'),
-          h('input', { className: 'pos-input num', type: 'number', step: '0.01', value: draft[s.name].price,
+          h('input', { className: 'pos-input num', type: 'number', step: '0.01', placeholder: '现价', value: draft[s.name].price,
             onChange: (e) => setDraft(Object.assign({}, draft, { [s.name]: Object.assign({}, draft[s.name], { price: e.target.value }) })) }),
-          h('span', { className: 'pos-muted' }, '当日盈亏'),
-          h('input', { className: 'pos-input num', type: 'number', step: '0.01', value: draft[s.name].dayPnl,
+          h('input', { className: 'pos-input num', type: 'number', step: '0.01', placeholder: '当日盈亏', value: draft[s.name].dayPnl,
             onChange: (e) => setDraft(Object.assign({}, draft, { [s.name]: Object.assign({}, draft[s.name], { dayPnl: e.target.value }) })) })
         )),
+
+        h('datalist', { id: 'pos-group-options' },
+          Array.from(new Set(stocks.map((s) => s.group).filter(Boolean))).map((g) => h('option', { key: g, value: g }))
+        ),
+
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 } },
           h('button', { className: 'pos-btn', onClick: onClose }, '取消'),
           h('button', { className: 'pos-btn primary', onClick: () => onSave(draft) }, '保存分组')
@@ -455,7 +517,8 @@ window.__ModuleLoader__.load({
       const v = String(value || '').trim().toLowerCase()
       if (v === '买入' || v === '买' || v === 'b' || v === 'buy') return '买入'
       if (v === '卖出' || v === '卖' || v === 's' || v === 'sell') return '卖出'
-      if (v === '分红' || v === '红利' || v === 'dividend') return '分红'
+      if (v === '分红' || v === '红利' || v === '股息' || v === '派息' || v === 'dividend') return '分红'
+      if (v === '红利税' || v === '分红税' || v === '扣税' || v === '税' || v === 'tax') return '红利税'
       return ''
     }
 
@@ -507,10 +570,20 @@ window.__ModuleLoader__.load({
     function parseTable(text) {
       const lines = String(text || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean)
       if (!lines.length) return { header: [], rows: [], mapping: {} }
-      const first = lines[0].split(',').map((cell) => cell.trim())
-      const looksLikeHeader = first.some((cell) => Object.keys(COLUMN_ALIASES).some((key) => matchHeader(cell, key)))
+      const scanned = lines.slice(0, 6).map((line) => line.split(',').map((cell) => cell.trim()))
+      const headerIndex = scanned.findIndex((cells) => cells.some((cell) => Object.keys(COLUMN_ALIASES).some((key) => matchHeader(cell, key))))
+      const looksLikeHeader = headerIndex >= 0
+      const first = looksLikeHeader ? scanned[headerIndex] : scanned[0]
       const header = looksLikeHeader ? first : first.map((_, i) => '第' + (i + 1) + '列')
-      const body = looksLikeHeader ? lines.slice(1) : lines
+      const body = looksLikeHeader ? lines.slice(headerIndex + 1) : lines
+      let defaultName = ''
+      if (looksLikeHeader) {
+        for (let i = headerIndex - 1; i >= 0; i--) {
+          const cells = scanned[i].filter(Boolean)
+          if (cells.length === 1 && looksLikeName(cells[0])) { defaultName = cells[0]; break }
+          if (cells.length > 1 && looksLikeName(cells[0])) { defaultName = cells[0]; break }
+        }
+      }
       const rows = body.map((line) => line.split(',').map((cell) => cell.trim()))
       const mapping = {}
       if (looksLikeHeader) {
@@ -546,8 +619,48 @@ window.__ModuleLoader__.load({
         mapping.side = 1
         mapping.price = 2
         mapping.qty = 3
+        const widest = rows.reduce((max, r) => Math.max(max, r.length), 4)
+        const used = new Set(Object.values(mapping))
+        if (mapping.name === undefined && rows.length) {
+          let best = -1
+          let bestScore = 0
+          for (let c = 0; c < widest; c++) {
+            if (used.has(c)) continue
+            const score = rows.filter((r) => looksLikeName(r[c])).length / rows.length
+            if (score > bestScore) { bestScore = score; best = c }
+          }
+          if (best >= 0 && bestScore >= 0.6) mapping.name = best
+        }
+        if (mapping.fee === undefined && rows.length) {
+          const unused = []
+          for (let c = 0; c < widest; c++) {
+            if (!used.has(c) && c !== mapping.name) unused.push(c)
+          }
+          let bestFee = -1
+          let bestRatio = 0
+          for (const c of unused) {
+            const numeric = rows.filter((r) => Number.isFinite(Number(String(r[c] || '').trim())) && String(r[c] || '').trim() !== '').length
+            const ratio = numeric / rows.length
+            if (ratio > bestRatio) { bestRatio = ratio; bestFee = c }
+          }
+          if (bestFee >= 0 && bestRatio >= 0.5) mapping.fee = bestFee
+        }
       }
-      return { header, rows, mapping }
+      if (mapping.fee === undefined && rows.length) {
+        const usedCols = new Set(Object.values(mapping))
+        const widestCols = rows.reduce((max, r) => Math.max(max, r.length), 0)
+        let bestFee = -1
+        let bestRatio = 0
+        for (let c = 0; c < widestCols; c++) {
+          if (usedCols.has(c)) continue
+          if (String(header[c] || '').includes('股票') || String(header[c] || '').includes('名称')) continue
+          const numeric = rows.filter((r) => String(r[c] || '').trim() !== '' && Number.isFinite(Number(String(r[c] || '').trim()))).length
+          const ratio = numeric / rows.length
+          if (ratio > bestRatio) { bestRatio = ratio; bestFee = c }
+        }
+        if (bestFee >= 0 && bestRatio >= 0.5) mapping.fee = bestFee
+      }
+      return { header, rows, mapping, defaultName }
     }
 
     function buildRecords(table, mapping, defaults) {
@@ -560,15 +673,36 @@ window.__ModuleLoader__.load({
           if (index === undefined || index < 0) return ''
           return cells[index] === undefined ? '' : cells[index]
         }
+        let qty = Number(get('qty'))
+        let side = normSide(get('side')) || (mapping.side === undefined ? (options.side || '') : '')
+        if (Number.isFinite(qty) && qty < 0) { qty = Math.abs(qty); side = '卖出' }
+        const price = get('price')
+        const fee = get('fee')
+        const dividend = side === '分红' || side === '红利税'
+        let invalid = ''
+        let amount = 0
+        if (!side) invalid = '缺少方向'
+        else if (dividend) {
+          const priceNum = Number(price)
+          const qtyNum = Number(get('qty'))
+          amount = priceNum > 0 && qtyNum > 0
+            ? Math.abs(priceNum * qtyNum)
+            : Math.abs(Number(fee) || priceNum || qtyNum || 0)
+          if (!(amount > 0)) invalid = '金额无效'
+        }
+        else if (!(Number(price) > 0)) invalid = '价格无效'
+        else if (!(Number.isFinite(qty) && qty > 0)) invalid = '数量无效'
         return {
           date: normalizeDate(get('date') || options.date || today()),
-          side: normSide(get('side')) || (mapping.side === undefined ? (options.side || '') : ''),
-          price: get('price'),
-          qty: get('qty'),
-          fee: get('fee'),
-          name: get('name')
+          side,
+          price: dividend ? 0 : price,
+          qty: dividend ? 0 : (Number.isFinite(qty) ? String(qty) : get('qty')),
+          fee: dividend ? '' : fee,
+          amount: dividend ? amount : undefined,
+          name: get('name') || (options.defaultName || ''),
+          invalid
         }
-      }).filter((r) => r.side && Number(r.price) > 0 && Number(r.qty) > 0)
+      })
     }
 
     function parseImport(text) {
@@ -856,7 +990,7 @@ window.__ModuleLoader__.load({
           existingKeys.set(s.name, set)
         })
         let last = ''
-        const filled = buildRecords(table, mapping, { side: defaultSide, date: today() }).map((r) => {
+        const filled = buildRecords(table, mapping, { side: defaultSide, date: today(), defaultName: table.defaultName || '' }).map((r) => {
           if (r.name) { last = r.name; return r }
           if (last) return Object.assign({}, r, { name: last, inherited: true })
           return r
@@ -873,6 +1007,7 @@ window.__ModuleLoader__.load({
         setRows(parsed)
         const newCount = parsed.filter((r) => r.isNew).length
         const dupCount = parsed.filter((r) => r.duplicate).length
+        const invalidCount = parsed.filter((r) => r.invalid).length
         const allDup = parsed.length > 0 && dupCount === parsed.length
         if (!parsed.length) {
           setNote('没有解析到有效行：文件里一行数据都没有，或列映射没对上（点「列映射」手动指定）')
@@ -881,6 +1016,7 @@ window.__ModuleLoader__.load({
             + (autoCount ? '，' + autoCount + ' 条没写股票名、已按价格匹配' : '')
             + (newCount ? '，' + newCount + ' 条是新股票（导入后自动新建，归入「未分组」）' : '')
             + (dupCount ? '，' + dupCount + ' 条与已有记录重复（日期+方向+价格+数量一致），导入时会跳过' : '')
+            + (invalidCount ? '，' + invalidCount + ' 条无法解析（见红色行，导入时会跳过）' : '')
             + '，请核对后再导入')
           if (allDup) setError('这一批和已有记录完全重复，可能是重复导入同一个文件，请确认后再操作。')
           else setError('')
@@ -888,6 +1024,10 @@ window.__ModuleLoader__.load({
       }
 
       const askModel = async (tbl, baseMapping) => {
+        if (!tbl || !Array.isArray(tbl.header) || tbl.header.length === 0) {
+          setNote('没有可识别的表头（文件可能是空的，或第一行不是标题）')
+          return
+        }
         try {
           setBusy(true)
           setNote('正在让模型识别表头…')
@@ -1042,9 +1182,13 @@ window.__ModuleLoader__.load({
       }, [enabled, configured, stocks])
 
       const setRow = (i, patch) => setRows((prev) => prev.map((r, idx) => (idx === i ? Object.assign({}, r, patch) : r)))
-      const unmatched = rows.filter((r) => !r.name).length
+      const unmatched = rows.filter((r) => !r.invalid && !r.name).length
 
-      return h(Modal, { title: '录入成交', onClose, maxWidth: 900 },
+      const requestClose = () => {
+        if (rows.length && !window.confirm('还有 ' + rows.length + ' 条没有导入，确定关闭？')) return
+        onClose()
+      }
+      return h(Modal, { title: '录入成交', onClose: requestClose, maxWidth: 900 },
         h('div', { className: 'pos-netrow' },
           h('button', {
             className: 'pos-switch' + (enabled ? ' on' : ''),
@@ -1167,8 +1311,13 @@ window.__ModuleLoader__.load({
                 rows[0].isNew ? h('option', { key: '__new', value: rows[0].name }, '新建：' + rows[0].name) : null,
                 stocks.map((s) => h('option', { key: s.name, value: s.name }, s.name))
               ),
-              h('span', null, rows[0].side),
-              h('span', null, rows[0].price + ' × ' + rows[0].qty),
+              h('input', { type: 'date', className: 'pos-cell-input', style: { width: 120 }, value: rows[0].date, onChange: (e) => setRow(0, { date: e.target.value }) }),
+              h('select', { className: 'pos-import-select', value: rows[0].side, onChange: (e) => setRow(0, { side: e.target.value }) },
+                h('option', { value: '买入' }, '买入'), h('option', { value: '卖出' }, '卖出'),
+                h('option', { value: '分红' }, '分红'), h('option', { value: '红利税' }, '红利税')),
+              h('input', { type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: rows[0].price, onChange: (e) => setRow(0, { price: e.target.value }) }),
+              h('span', null, '×'),
+              h('input', { type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: rows[0].qty, onChange: (e) => setRow(0, { qty: e.target.value }) }),
               h('button', { className: 'pos-btn primary', disabled: !rows[0].name || busy, onClick: () => onImport(rows) }, '直接入账')
             )
           : null,
@@ -1195,16 +1344,34 @@ window.__ModuleLoader__.load({
                         h('span', { className: 'pos-muted', style: { marginLeft: 8, fontSize: 11 } }, first.isNew ? '导入后自动创建，归入未分组' : '')
                       )))
                   }
-                  block.items.forEach(({ row: r, index: i }) => nodes.push(h('tr', { key: i, className: r.name ? '' : 'unmatched' },
-                h('td', null, r.date),
-                h('td', null, r.side),
-                h('td', null, r.price),
-                h('td', null, r.qty),
+                  block.items.forEach(({ row: r, index: i }) => nodes.push(h('tr', { key: i, className: (r.invalid || !r.name) ? 'unmatched' : '' },
+                h('td', null, h('input', {
+                  type: 'date', className: 'pos-cell-input', style: { width: 120 }, value: r.date,
+                  onChange: (e) => setRow(i, { date: e.target.value })
+                })),
+                h('td', null, h('select', {
+                  className: 'pos-import-select', value: r.side,
+                  onChange: (e) => setRow(i, { side: e.target.value })
+                },
+                  h('option', { value: '买入' }, '买入'),
+                  h('option', { value: '卖出' }, '卖出'),
+                  h('option', { value: '分红' }, '分红'),
+                  h('option', { value: '红利税' }, '红利税')
+                )),
+                h('td', null, h('input', {
+                  type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: r.price,
+                  onChange: (e) => setRow(i, { price: e.target.value })
+                })),
+                h('td', null, h('input', {
+                  type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: r.qty,
+                  onChange: (e) => setRow(i, { qty: e.target.value })
+                })),
                 h('td', null, r.fee || '—'),
                 h('td', null,
                   r.auto ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#fff7e6', borderColor: '#f3d19e', color: '#b45309' } }, '按价格匹配') : null,
                   r.isNew ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#eef4ff', borderColor: '#c7d2fe', color: '#2457d6' } }, '新建') : null,
                   r.duplicate ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#fef3f2', borderColor: '#fecdca', color: '#b42318' } }, '重复，跳过') : null,
+                  r.invalid ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#fef3f2', borderColor: '#fecdca', color: '#b42318' } }, r.invalid) : null,
                   h('select', { className: 'pos-import-select', value: r.name, onChange: (e) => setRow(i, { name: e.target.value }) },
                     h('option', { value: '' }, '— 请选择 —'),
                     r.isNew ? h('option', { key: '__new', value: r.name }, '新建：' + r.name) : null,
@@ -1466,6 +1633,14 @@ window.__ModuleLoader__.load({
       const [entryOpen, setEntryOpen] = useState(false)
       const [chartFor, setChartFor] = useState('')
       const [dataOpen, setDataOpen] = useState(false)
+      const [selected, setSelected] = useState([])
+      const toggleSelect = (name) => setSelected((prev) => (prev.includes(name) ? prev.filter((x) => x !== name) : prev.concat([name])))
+      const removeSelected = () => {
+        if (!selected.length) return
+        if (!window.confirm('删除选中的 ' + selected.length + ' 只股票及其全部成交？不可恢复。')) return
+        selected.forEach((name) => act('deleteStock', { name }))
+        setSelected([])
+      }
       const [entrySeed, setEntrySeed] = useState(null)
 
       const load = () => {
@@ -1554,7 +1729,16 @@ window.__ModuleLoader__.load({
           group.mv += s.mv
           group.pnl += Number(s.dayPnl || 0)
         })
-        groups.forEach((g) => { g.pos = totalMv > 0 ? (g.mv / totalMv) * 100 : null })
+        const groupOrder = state.groupOrder || []
+        groups.sort((a, b) => {
+          const ia = groupOrder.indexOf(a.name)
+          const ib = groupOrder.indexOf(b.name)
+          return (ia < 0 ? 1e6 : ia) - (ib < 0 ? 1e6 : ib)
+        })
+        groups.forEach((g) => {
+          g.stocks.sort((a, b) => (a.order || 0) - (b.order || 0))
+          g.pos = totalMv > 0 ? (g.mv / totalMv) * 100 : null
+        })
         return { stocks, visible, archived: stocks.filter((s) => s.archived), groups, totalMv, names: stocks }
       }, [state, rule])
 
@@ -1573,8 +1757,11 @@ window.__ModuleLoader__.load({
 
       const addTrade = async () => {
         if (!form.name.trim() || !form.price || !form.qty) return
-        const payload = { name: form.name.trim(), date: form.date || today(), side: form.side, price: form.price, qty: form.qty }
-        if (form.side !== '分红' && form.fee !== '') payload.feeOverride = form.fee
+        const dividend = form.side === '分红' || form.side === '红利税'
+        const payload = dividend
+          ? { name: form.name.trim(), date: form.date || today(), side: form.side, amount: form.fee }
+          : { name: form.name.trim(), date: form.date || today(), side: form.side, price: form.price, qty: form.qty }
+        if (!dividend && form.fee !== '') payload.feeOverride = form.fee
         await act('addTrade', payload)
         setForm(Object.assign({}, form, { price: '', qty: '', fee: '' }))
       }
@@ -1603,6 +1790,9 @@ window.__ModuleLoader__.load({
         customColumns,
         onSetField: (name, key, value) => act('setField', { name, key, value }),
         onChart: (name) => setChartFor(name),
+        colorSides: state.ui ? state.ui.colorSides !== false : true,
+        onToggleColor: (on) => act('setUi', { colorSides: on }),
+        onMoveRecord: (name, index, dir) => act('moveRecord', { name, index, dir }),
         onSave: (rows) => act('saveCalc', { name: s.name, rows }),
         onDeleteRecord: (name, row) => act('deleteRecord', { name, index: rawIndexOf(state, name, row), match: { date: row.date, side: row.side, price: row.price, qty: row.qty } })
       })
@@ -1611,7 +1801,7 @@ window.__ModuleLoader__.load({
         s.archived
           ? h('button', { className: 'pos-link', onClick: (e) => { e.stopPropagation(); setArchiveOpen(true) } }, '查看')
           : h('button', { className: 'pos-link', onClick: (e) => { e.stopPropagation(); setCalcFor(s.name) } }, '测算'),
-        s.archived ? null : h('button', { className: 'pos-link', onClick: (e) => { e.stopPropagation(); setExpanded(expanded === s.name ? '' : s.name) } }, expanded === s.name ? '收起' : '展开'),
+
         s.archived ? null : h('button', { className: 'pos-link', onClick: (e) => { e.stopPropagation(); act('archiveStock', { name: s.name }) } }, '归档'),
         h('button', { className: 'pos-link danger', onClick: (e) => { e.stopPropagation(); removeStock(s.name) } }, '删除')
       )
@@ -1627,7 +1817,7 @@ window.__ModuleLoader__.load({
             ),
             h('div', { className: 'pos-head-actions' },
               h('button', { className: 'pos-btn', onClick: () => setFeeOpen(true) }, '费率'),
-              h('button', { className: 'pos-btn', onClick: () => setDataOpen(true) }, '数据'),
+              h('button', { className: 'pos-btn', onClick: () => setDataOpen(true) }, '数据互通'),
               h('button', { className: 'pos-btn', onClick: load, disabled: busy }, '刷新')
             )
           ),
@@ -1643,13 +1833,18 @@ window.__ModuleLoader__.load({
               onChange: (e) => setForm(Object.assign({}, form, { date: e.target.value })) }),
             h('select', { className: 'pos-select', value: form.side,
               onChange: (e) => setForm(Object.assign({}, form, { side: e.target.value })) },
-              h('option', { value: '买入' }, '买入'), h('option', { value: '卖出' }, '卖出'), h('option', { value: '分红' }, '分红')),
-            h('input', { className: 'pos-input num', type: 'number', step: '0.01', placeholder: form.side === '分红' ? '每股分红' : '价格', value: form.price,
-              onChange: (e) => setForm(Object.assign({}, form, { price: e.target.value })) }),
-            h('input', { className: 'pos-input num', type: 'number', step: '1', placeholder: form.side === '分红' ? '股数' : '数量', value: form.qty,
-              onChange: (e) => setForm(Object.assign({}, form, { qty: e.target.value })) }),
-            form.side === '分红'
-              ? h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '红利税按持股期自动估算')
+              h('option', { value: '买入' }, '买入'), h('option', { value: '卖出' }, '卖出'), h('option', { value: '分红' }, '分红'), h('option', { value: '红利税' }, '红利税')),
+            form.side === '分红' || form.side === '红利税'
+              ? h('input', { className: 'pos-input num', type: 'number', step: '0.01', placeholder: '金额', value: form.fee,
+                  onChange: (e) => setForm(Object.assign({}, form, { fee: e.target.value })) })
+              : h('input', { className: 'pos-input num', type: 'number', step: '0.01', placeholder: '价格', value: form.price,
+                  onChange: (e) => setForm(Object.assign({}, form, { price: e.target.value })) }),
+            form.side === '分红' || form.side === '红利税'
+              ? h('span', { className: 'pos-muted', style: { fontSize: 11 } }, form.side === '分红' ? '分红到账金额（会摊薄成本）' : '红利税金额（会增加成本）')
+              : h('input', { className: 'pos-input num', type: 'number', step: '1', placeholder: '数量', value: form.qty,
+                  onChange: (e) => setForm(Object.assign({}, form, { qty: e.target.value })) }),
+            form.side === '分红' || form.side === '红利税'
+              ? null
               : h('input', { className: 'pos-input num', type: 'number', step: '0.01', placeholder: '费用(可空)', value: form.fee,
                   onChange: (e) => setForm(Object.assign({}, form, { fee: e.target.value })) }),
             h('button', { className: 'pos-btn primary', onClick: addTrade, disabled: busy }, '新增'),
@@ -1678,6 +1873,13 @@ window.__ModuleLoader__.load({
               )
             )
           ),
+
+          selected.length
+            ? h('div', { className: 'pos-bulk' },
+                h('span', null, '已选 ' + selected.length + ' 只'),
+                h('button', { className: 'pos-btn', style: { color: '#b42318', borderColor: '#fecdca' }, onClick: removeSelected }, '删除所选'),
+                h('button', { className: 'pos-btn', onClick: () => setSelected([]) }, '取消'))
+            : null,
 
           h('div', { className: 'pos-table-wrap' },
             h('table', { className: 'pos-table' },
@@ -1710,6 +1912,16 @@ window.__ModuleLoader__.load({
                             title: s.note || '点击添加备注',
                             onClick: (e) => { e.stopPropagation(); setNoteFor(s.name) }
                           }, s.note ? s.note : h('span', { className: 'pos-muted' }, '添加'))
+                        }
+                        if (col.key === 'stock') {
+                          return h('td', { key: col.key },
+                            h('input', {
+                              type: 'checkbox', checked: selected.includes(s.name),
+                              style: { marginRight: 6, verticalAlign: 'middle' },
+                              onClick: (e) => e.stopPropagation(),
+                              onChange: () => toggleSelect(s.name)
+                            }),
+                            s.name)
                         }
                         return h('td', { key: col.key }, cellValue(s, col.key))
                       }),
@@ -1764,9 +1976,12 @@ window.__ModuleLoader__.load({
           onClose: () => { setEntryOpen(false); setEntrySeed(null) },
           onPatch: act,
           onImport: async (rows) => {
-            for (const r of rows.filter((row) => !row.duplicate)) {
-              const payload = { name: r.name, date: r.date, side: r.side, price: r.price, qty: r.qty }
-              if (r.fee !== '' && r.side !== '分红') payload.feeOverride = r.fee
+            for (const r of rows.filter((row) => !row.duplicate && !row.invalid)) {
+              const dividend = r.side === '分红' || r.side === '红利税'
+              const payload = dividend
+                ? { name: r.name, date: r.date, side: r.side, amount: r.amount }
+                : { name: r.name, date: r.date, side: r.side, price: r.price, qty: r.qty }
+              if (!dividend && r.fee !== '') payload.feeOverride = r.fee
               await act('addTrade', payload)
             }
             setEntryOpen(false)
@@ -1775,8 +1990,12 @@ window.__ModuleLoader__.load({
         }) : null,
         groupOpen ? h(GroupModal, {
           stocks: view.stocks,
+          groupNames: Array.from(new Set(view.stocks.map((s) => s.group || ''))),
+          groupOrder: state.groupOrder || [],
           categories: rule.categories || [],
           onVariant: (name, variant) => act('setVariant', { name, variant }),
+          onMoveGroup: (order) => act('setGroupOrder', { order }),
+          onMoveStock: (name, dir) => act('moveStock', { name, dir }),
           onClose: () => setGroupOpen(false),
           onSave: saveGroups
         }) : null,
