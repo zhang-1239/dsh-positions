@@ -60,18 +60,19 @@ function normalizeRecord(raw) {
           ? '红利税'
           : null
   if (!side) return null
+  const color = /^#[0-9a-fA-F]{6}$/.test(String(raw.color || '')) ? String(raw.color).toLowerCase() : ''
   if (side === '分红' || side === '红利税') {
     let amount
     if (raw.amount !== undefined) amount = Math.abs(num(raw.amount))
     else if (num(raw.price) > 0 && num(raw.qty) > 0) amount = Math.abs(num(raw.price) * num(raw.qty))
     else amount = Math.abs(num(raw.fee !== undefined ? raw.fee : (raw.price !== undefined ? raw.price : raw.qty)))
     if (!(amount > 0)) return null
-    return { date, side, amount }
+    return { date, side, amount, excluded: raw.excluded === true, color }
   }
   const price = num(raw.price)
   const qty = num(raw.qty)
   if (price <= 0 || qty <= 0) return null
-  const record = { date, side, price, qty }
+  const record = { date, side, price, qty, excluded: raw.excluded === true, color }
   if (raw.feeOverride !== undefined && raw.feeOverride !== null && raw.feeOverride !== '') {
     const fee = num(raw.feeOverride, NaN)
     if (Number.isFinite(fee) && fee >= 0) record.feeOverride = fee
@@ -187,7 +188,9 @@ function normalizeState(raw) {
   let rules = Array.isArray(state.feeRules) ? state.feeRules.map(normalizeRule).filter(Boolean) : []
   if (rules.length === 0) rules = seed.feeRules.map(normalizeRule).filter(Boolean)
   const activeFeeRule = rules.some((r) => r.id === state.activeFeeRule) ? state.activeFeeRule : rules[0].id
-  const ui = isObject(state.ui) ? { colorSides: state.ui.colorSides !== false } : { colorSides: true }
+  const ui = isObject(state.ui)
+    ? { colorSides: state.ui.colorSides !== false, ledgerLimit: Math.max(10, Math.min(500, Math.round(num(state.ui.ledgerLimit, 50)))) }
+    : { colorSides: true, ledgerLimit: 50 }
   const groupOrder = Array.isArray(state.groupOrder) ? state.groupOrder.map((g) => str(g).trim()).filter(Boolean) : []
   let columns = Array.isArray(state.columns) ? state.columns.map(normalizeColumn).filter(Boolean) : []
   if (columns.length === 0) columns = DEFAULT_COLUMNS.map((c) => Object.assign({}, c))
@@ -202,10 +205,20 @@ function normalizeState(raw) {
     for (const key of Object.keys(state.charts)) {
       const value = state.charts[key]
       if (!isObject(value)) continue
+      const metrics = ['cost', 'cumInvest', 'cumQty', 'net']
+      const types = ['line', 'bar', 'area']
+      const pickType = (v) => (types.includes(v) ? v : 'line')
+      const pickMetric = (v, fallback) => (metrics.includes(v) ? v : fallback)
+      const secondary = ['none', 'imported'].includes(value.secondary)
+        ? value.secondary
+        : (['none', 'imported'].includes(value.compare) ? value.compare : pickMetric(value.secondary || value.compare, 'none'))
       charts[str(key).slice(0, 40)] = {
-        primary: ['cost', 'cumInvest', 'cumQty', 'net'].includes(value.primary) ? value.primary : 'cost',
-        compare: ['none', 'cost', 'cumInvest', 'cumQty', 'net', 'imported'].includes(value.compare) ? value.compare : 'none',
-        type: ['line', 'bar', 'area'].includes(value.type) ? value.type : 'line'
+        primary: pickMetric(value.primary, 'cost'),
+        primaryType: pickType(value.primaryType || value.type),
+        secondary,
+        secondaryType: pickType(value.secondaryType || value.type),
+        windowSize: Math.max(5, Math.min(200, Math.round(num(value.windowSize, 30)))),
+        workdays: value.workdays === true
       }
     }
   }
@@ -375,10 +388,17 @@ const actions = {
     const name = str(payload?.name).trim()
     if (!name) throw bad('缺少股票名称')
     const chart = isObject(payload?.chart) ? payload.chart : {}
+    const metrics = ['cost', 'cumInvest', 'cumQty', 'net']
+    const types = ['line', 'bar', 'area']
+    const pickType = (v) => (types.includes(v) ? v : 'line')
+    const pickMetric = (v, fallback) => (metrics.includes(v) ? v : fallback)
     state.charts[name] = {
-      primary: ['cost', 'cumInvest', 'cumQty', 'net'].includes(chart.primary) ? chart.primary : 'cost',
-      compare: ['none', 'cost', 'cumInvest', 'cumQty', 'net', 'imported'].includes(chart.compare) ? chart.compare : 'none',
-      type: ['line', 'bar', 'area'].includes(chart.type) ? chart.type : 'line'
+      primary: pickMetric(chart.primary, 'cost'),
+      primaryType: pickType(chart.primaryType || chart.type),
+      secondary: ['none', 'imported'].includes(chart.secondary) ? chart.secondary : pickMetric(chart.secondary, 'none'),
+      secondaryType: pickType(chart.secondaryType || chart.type),
+      windowSize: Math.max(5, Math.min(200, Math.round(num(chart.windowSize, 30)))),
+      workdays: chart.workdays === true
     }
     return state
   },
@@ -468,7 +488,53 @@ const actions = {
   },
 
   setUi(state, payload) {
-    state.ui = { colorSides: payload?.colorSides !== false }
+    const next = Object.assign({ colorSides: true, ledgerLimit: 50 }, state.ui || {})
+    if (payload && payload.colorSides !== undefined) next.colorSides = payload.colorSides !== false
+    if (payload && payload.ledgerLimit !== undefined) {
+      next.ledgerLimit = Math.max(10, Math.min(500, Math.round(num(payload.ledgerLimit, 50))))
+    }
+    state.ui = next
+    return state
+  },
+
+  updateRecord(state, payload) {
+    const stock = findStock(state, str(payload?.name).trim())
+    if (!stock) throw bad('找不到这只股票')
+    const index = num(payload?.index, -1)
+    const current = stock.records[index]
+    if (!current) throw bad('找不到这条记录')
+    const patch = isObject(payload?.patch) ? payload.patch : {}
+    const next = Object.assign({}, current)
+    if (patch.date !== undefined) next.date = str(patch.date)
+    if (patch.side !== undefined) next.side = str(patch.side)
+    if (patch.price !== undefined) next.price = patch.price
+    if (patch.qty !== undefined) next.qty = patch.qty
+    if (patch.feeOverride !== undefined) {
+      next.feeOverride = patch.feeOverride === '' || patch.feeOverride === null ? undefined : patch.feeOverride
+    }
+    if (patch.amount !== undefined) next.amount = patch.amount
+    const normalized = normalizeRecord(next)
+    if (!normalized) throw bad('改完的数据不合法')
+    stock.records[index] = normalized
+    return state
+  },
+
+  setRecordColor(state, payload) {
+    const stock = findStock(state, str(payload?.name).trim())
+    if (!stock) throw bad('找不到这只股票')
+    const index = num(payload?.index, -1)
+    if (index < 0 || index >= stock.records.length) throw bad('找不到这条记录')
+    const color = String(payload?.color || '')
+    stock.records[index].color = /^#[0-9a-fA-F]{6}$/.test(color) ? color.toLowerCase() : ''
+    return state
+  },
+
+  toggleExcluded(state, payload) {
+    const stock = findStock(state, str(payload?.name).trim())
+    if (!stock) throw bad('找不到这只股票')
+    const index = num(payload?.index, -1)
+    if (index < 0 || index >= stock.records.length) throw bad('找不到这条记录')
+    stock.records[index].excluded = payload?.excluded === true
     return state
   },
 

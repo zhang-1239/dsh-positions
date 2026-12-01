@@ -8,7 +8,7 @@ window.__ModuleLoader__.load({
   factory(require) {
     const React = require('react')
     const h = React.createElement
-    const { useEffect, useMemo, useState } = React
+    const { useEffect, useMemo, useRef, useState } = React
 
     const API = '/positions'
     const PANEL_ID = 'positions'
@@ -69,7 +69,7 @@ window.__ModuleLoader__.load({
               fee: amount, net: r.side === '分红' ? -amount : amount,
               cumQty, cumInvest,
               cost: cumQty > 0 ? cumInvest / cumQty : null,
-              amount, feeFromImport: true
+              amount, excluded: r.excluded === true, color: r.color || '', feeFromImport: true
             }
           }
           const fee = r.feeOverride !== undefined && r.feeOverride !== null ? Number(r.feeOverride) : feeOf(category, r.side, turnover)
@@ -80,6 +80,8 @@ window.__ModuleLoader__.load({
             date: r.date, side: r.side, price: Number(r.price), qty: Number(r.qty),
             fee, net, cumQty, cumInvest,
             cost: cumQty > 0 ? cumInvest / cumQty : null,
+            excluded: r.excluded === true,
+            color: r.color || '',
             feeFromImport: r.feeOverride !== undefined
           }
         })
@@ -165,6 +167,7 @@ window.__ModuleLoader__.load({
 .pos-chip.ok { background:#e8f7f0; border-color:#b7e4cf; color:#047857; }
 .pos-mini { font-size:12px; padding:0 10px; height:26px; border-radius:8px; cursor:pointer; border:1px solid #dde3ee; background:#fff; color:#1f2937; }
 .pos-mini:hover { border-color:#2457d6; color:#2457d6; }
+.pos-mini.on { background:#2457d6; color:#fff; border-color:#2457d6; }
 .pos-mini:disabled { opacity:.4; cursor:default; }
 .pos-link { border:none; background:none; color:#2457d6; cursor:pointer; font-size:12px; padding:0 4px; }
 .pos-link:hover { text-decoration:underline; }
@@ -180,6 +183,30 @@ window.__ModuleLoader__.load({
 .pos-muted { color:#667085; }
 .pos-side { padding:2px 8px; border-radius:4px; }
 .pos-side.buy { background:#fee2e2; }
+.pos-toggle { background:#fff; color:#1f2937; border:1px solid #dde3ee; border-radius:6px; padding:2px 8px; font-size:11px; cursor:pointer; margin-left:6px; }
+.pos-toggle:hover { border-color:#2457d6; color:#2457d6; }
+.pos-toggle.on { background:#2457d6; color:#fff; border-color:#2457d6; }
+.pos-ctx-mask { position:fixed; inset:0; z-index:80; }
+.pos-row-active td { box-shadow: inset 0 0 0 2px #2457d6; background-image: linear-gradient(rgba(36,87,214,.12), rgba(36,87,214,.12)); }
+.pos-ledger-tools { display:flex; flex-wrap:wrap; gap:6px; align-items:center; margin-bottom:6px; }
+.pos-list thead th { position:sticky; top:0; z-index:2; background:#f8fafc; }
+.pos-ctx { position:fixed; background:#fff; border:1px solid #dde3ee; border-radius:10px; box-shadow:0 12px 30px rgba(0,0,0,.18); padding:8px; min-width:220px; }
+.pos-ctx-colors { display:flex; gap:6px; padding:4px; }
+.pos-color { width:22px; height:22px; border-radius:5px; border:1px solid #d0d5dd; cursor:pointer; padding:0; }
+.pos-color.none { background:#fff; position:relative; }
+.pos-color.none::after { content:'×'; position:absolute; inset:0; display:flex; align-items:center; justify-content:center; color:#98a2b3; font-size:14px; }
+.pos-ctx-actions { display:flex; gap:12px; padding:6px 4px 2px; border-top:1px solid #eef1f6; margin-top:6px; }
+.pos-timeline { margin: 6px 0 2px; }
+.pos-timeline-track { position:relative; height:46px; background:#f8fafc; border:1px solid #dde3ee; border-radius:8px; overflow:hidden; cursor:pointer; }
+.pos-timeline-spark { position:absolute; inset:0; width:100%; height:100%; }
+.pos-timeline-window { position:absolute; top:0; bottom:0; background:rgba(36,87,214,.14); border:2px solid #2457d6; border-radius:6px; cursor:grab; box-sizing:border-box; }
+.pos-timeline-window:active { cursor:grabbing; }
+.pos-window-edge { position:absolute; top:0; bottom:0; width:10px; cursor:ew-resize; }
+.pos-window-edge.left { left:-2px; }
+.pos-window-edge.right { right:-2px; }
+.pos-window-edge::after { content:''; position:absolute; top:8px; bottom:8px; left:4px; width:2px; background:#2457d6; border-radius:1px; }
+.pos-timeline-labels { display:flex; justify-content:space-between; font-size:11px; color:#667085; margin-top:4px; }
+.pos-timeline-labels .pos-muted { color:#98a2b3; }
 .pos-side.sell { background:#d1fae5; }
 .pos-up { color:#b42318; }
 .pos-down { color:#047857; }
@@ -274,8 +301,30 @@ window.__ModuleLoader__.load({
     /* --------------------------------------------------- 历史 + 测算表 */
 
     function Ledger(props) {
-      const { stock, category, savedRows, onSave, onDeleteRecord, customColumns, onSetField, onChart, colorSides, onToggleColor, onMoveRecord } = props
+      const { stock, category, savedRows, onSave, onDeleteRecord, customColumns, onSetField, onChart, colorSides, onToggleColor, onMoveRecord, onToggleExcluded, onUpdateRecord, onSetRecordColor, ledgerLimit, onSetLedgerLimit } = props
       const [rows, setRows] = useState(() => (savedRows || []).map((r) => Object.assign({}, r)))
+      const [limit, setLimit] = useState(() => Math.max(10, Math.min(500, Number(ledgerLimit) || 50)))
+      const [limitText, setLimitText] = useState(String(Math.max(10, Math.min(500, Number(ledgerLimit) || 50))))
+      const commitLimit = (raw) => {
+        const v = Math.max(10, Math.min(500, Math.round(Number(raw) || 50)))
+        setLimit(v)
+        setLimitText(String(v))
+        if (onSetLedgerLimit) onSetLedgerLimit(v)
+      }
+      const [fromDate, setFromDate] = useState('')
+      const [toDate, setToDate] = useState('')
+      const [sideFilter, setSideFilter] = useState('all')
+      const indexed = useMemo(() => stock.records.map((r, i) => ({ r, i })), [stock.records])
+      const filtered = useMemo(() => indexed.filter(({ r }) =>
+        (!fromDate || r.date >= fromDate) &&
+        (!toDate || r.date <= toDate) &&
+        (sideFilter === 'all' || r.side === sideFilter)
+      ), [indexed, fromDate, toDate, sideFilter])
+      const visible = useMemo(() => filtered.slice(Math.max(0, filtered.length - limit)), [filtered, limit])
+      const hiddenCount = filtered.length - visible.length
+      const [editing, setEditing] = useState(-1)
+      const [menu, setMenu] = useState(null)
+      const [draft, setDraft] = useState({})
       const [dirty, setDirty] = useState(false)
       const base = { cumQty: stock.cumQty, cumInvest: stock.cumInvest }
 
@@ -306,40 +355,104 @@ window.__ModuleLoader__.load({
             )
           : null,
 
-        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } },
-          h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '历史记录 + 测算'),
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' } },
+          h('span', { className: 'pos-muted', style: { fontSize: 12, marginRight: 4 } }, '历史记录 + 测算'),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '最近'),
+          h('input', {
+            type: 'number', className: 'pos-input num', style: { width: 60 }, value: limitText,
+            onChange: (e) => setLimitText(e.target.value),
+            onBlur: () => commitLimit(limitText),
+            onKeyDown: (e) => { if (e.key === 'Enter') commitLimit(limitText) }
+          }),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '条'),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+            '/ 共 ' + stock.records.length + ' 条' + (filtered.length !== stock.records.length ? '（筛选后 ' + filtered.length + ' 条）' : '')),
+          h('input', { type: 'date', className: 'pos-cell-input', style: { width: 112 }, value: fromDate, onChange: (e) => setFromDate(e.target.value) }),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '~'),
+          h('input', { type: 'date', className: 'pos-cell-input', style: { width: 112 }, value: toDate, onChange: (e) => setToDate(e.target.value) }),
+          h('select', { className: 'pos-import-select', value: sideFilter, onChange: (e) => setSideFilter(e.target.value) },
+            h('option', { value: 'all' }, '全部方向'),
+            h('option', { value: '买入' }, '买入'),
+            h('option', { value: '卖出' }, '卖出'),
+            h('option', { value: '分红' }, '分红'),
+            h('option', { value: '红利税' }, '红利税')),
+          h('button', { className: 'pos-mini', onClick: () => { setFromDate(''); setToDate(''); setSideFilter('all') } }, '清空筛选'),
+          hiddenCount > 0 ? h('button', { className: 'pos-mini', onClick: () => commitLimit(limit + 50) }, '加载更早') : null,
+          hiddenCount > 0 ? h('button', { className: 'pos-mini', onClick: () => commitLimit(Math.max(limit, filtered.length)) }, '全部') : null,
+          h('span', { style: { marginLeft: 'auto' } }),
+          h('button', { className: 'pos-mini', onClick: () => onChart && onChart(stock.name) }, '生成图表'),
           h('button', {
-            className: 'pos-mini', style: { marginLeft: 'auto' },
+            className: 'pos-mini',
             onClick: () => onToggleColor && onToggleColor(!colorSides)
           }, colorSides ? '不显示颜色' : '显示颜色')),
 
         h('table', { className: 'pos-list' },
           h('thead', null, h('tr', null,
-            ['日期', '方向', '价格', '数量', '费用', '当次含费用投入', '累计数量', '累计投入', '累计成本', '类型']
+            ['日期', '方向', '价格', '数量', '费用', '当次含费用投入', '累计数量', '累计投入', '累计成本', '类型', '操作']
               .map((t, i) => h('th', { key: i }, t))
           )),
           h('tbody', null,
-            stock.records.map((r, i) => h('tr', { key: 'h' + i },
-              h('td', null, r.date),
-              h('td', null, h('span', {
-                className: colorSides && (r.side === '买入' || r.side === '卖出')
-                  ? 'pos-side ' + (r.side === '买入' ? 'buy' : 'sell')
-                  : ''
-              }, r.side)),
-              h('td', null, r.side === '分红' || r.side === '红利税' ? '—' : fmtPrice(r.price)),
-              h('td', null, r.side === '分红' || r.side === '红利税' ? '—' : r.qty),
-              h('td', null, r.fee.toFixed(2)),
-              h('td', null, r.net.toFixed(2)),
-              h('td', null, r.cumQty),
-              h('td', null, r.cumInvest.toFixed(2)),
-              h('td', null, r.cost === null ? '—' : r.cost.toFixed(3)),
-              h('td', null,
-                h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '实际成交'),
-                onMoveRecord ? h('button', { className: 'pos-link', style: { marginLeft: 6 }, onClick: () => onMoveRecord(stock.name, i, -1) }, '↑') : null,
-                onMoveRecord ? h('button', { className: 'pos-link', onClick: () => onMoveRecord(stock.name, i, 1) }, '↓') : null,
-                h('button', { className: 'pos-link danger', style: { marginLeft: 6 }, onClick: () => onDeleteRecord(stock.name, r) }, '删除')
+            visible.map(({ r, i }) => {
+              const isEdit = editing === i
+              const dividend = r.side === '分红' || r.side === '红利税'
+              return h('tr', {
+                key: 'h' + i,
+                className: menu && menu.index === i ? 'pos-row-active' : undefined,
+                style: r.color ? { backgroundColor: r.color } : undefined,
+                onDoubleClick: () => { if (!isEdit) { setEditing(i); setDraft(Object.assign({}, r)) } },
+                onContextMenu: (e) => {
+                  e.preventDefault()
+                  e.stopPropagation()
+                  setMenu({ x: e.clientX, y: e.clientY, index: i })
+                }
+              },
+                h('td', null, isEdit
+                  ? h('input', { type: 'date', className: 'pos-cell-input', style: { width: 120 }, value: draft.date || '', onChange: (e) => setDraft(Object.assign({}, draft, { date: e.target.value })) })
+                  : r.date),
+                h('td', null, isEdit
+                  ? h('select', { className: 'pos-import-select', value: draft.side, onChange: (e) => setDraft(Object.assign({}, draft, { side: e.target.value })) },
+                      h('option', { value: '买入' }, '买入'), h('option', { value: '卖出' }, '卖出'),
+                      h('option', { value: '分红' }, '分红'), h('option', { value: '红利税' }, '红利税'))
+                  : h('span', {
+                      className: colorSides && (r.side === '买入' || r.side === '卖出')
+                        ? 'pos-side ' + (r.side === '买入' ? 'buy' : 'sell')
+                        : ''
+                    }, r.side)),
+                h('td', null, isEdit
+                  ? (dividend
+                      ? h('input', { type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, placeholder: '金额', value: draft.amount != null ? draft.amount : '', onChange: (e) => setDraft(Object.assign({}, draft, { amount: e.target.value })) })
+                      : h('input', { type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: draft.price, onChange: (e) => setDraft(Object.assign({}, draft, { price: e.target.value })) }))
+                  : (dividend ? '—' : fmtPrice(r.price))),
+                h('td', null, isEdit
+                  ? (dividend ? '—' : h('input', { type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: draft.qty, onChange: (e) => setDraft(Object.assign({}, draft, { qty: e.target.value })) }))
+                  : (dividend ? '—' : r.qty)),
+                h('td', null, isEdit && !dividend
+                  ? h('input', { type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, placeholder: '费用', value: draft.feeOverride != null ? draft.feeOverride : '', onChange: (e) => setDraft(Object.assign({}, draft, { feeOverride: e.target.value })) })
+                  : r.fee.toFixed(2)),
+                h('td', null, r.net.toFixed(2)),
+                h('td', null, r.cumQty),
+                h('td', null, r.cumInvest.toFixed(2)),
+                h('td', null, r.cost === null ? '—' : r.cost.toFixed(3)),
+                h('td', null, h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '实际成交')),
+                h('td', null, isEdit
+                  ? [
+                      h('button', { key: 's', className: 'pos-link', onClick: () => { onUpdateRecord && onUpdateRecord(stock.name, i, draft); setEditing(-1) } }, '保存'),
+                      h('button', { key: 'c', className: 'pos-link', onClick: () => setEditing(-1) }, '取消')
+                    ]
+                  : [
+                      h('button', { key: 'e', className: 'pos-link', onClick: () => { setEditing(i); setDraft(Object.assign({}, r)) } }, '编辑'),
+                      onMoveRecord ? h('button', { key: 'u', className: 'pos-link', onClick: () => onMoveRecord(stock.name, i, -1) }, '↑') : null,
+                      onMoveRecord ? h('button', { key: 'd', className: 'pos-link', onClick: () => onMoveRecord(stock.name, i, 1) }, '↓') : null,
+                      h('button', { key: 'x', className: 'pos-link danger', onClick: () => onDeleteRecord(stock.name, r) }, '删除'),
+                      h('button', {
+                        key: 't',
+                        className: 'pos-toggle' + (r.excluded ? ' on' : ''),
+                        title: '切换是否参与图表计算',
+                        onClick: () => onToggleExcluded && onToggleExcluded(stock.name, i, !r.excluded)
+                      }, r.excluded ? '未计入图表' : '计入图表')
+                    ])
               )
-            )),
+            }),
 
             rows.map((row, i) => {
               const p = previewCalc(base, row, category)
@@ -362,8 +475,10 @@ window.__ModuleLoader__.load({
                 h('td', null,
                   row.saved
                     ? h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '已保存')
-                    : h('button', { className: 'pos-link', onClick: () => saveRow(i) }, '保存'),
-                  h('button', { className: 'pos-link danger', style: { marginLeft: 4 }, onClick: () => { setRows((prev) => prev.filter((_, idx) => idx !== i)); setDirty(true) } }, '删除')
+                    : h('button', { className: 'pos-link', onClick: () => saveRow(i) }, '保存')
+                ),
+                h('td', null,
+                  h('button', { className: 'pos-link danger', onClick: () => { setRows((prev) => prev.filter((_, idx) => idx !== i)); setDirty(true) } }, '删除')
                 )
               )
             })
@@ -371,12 +486,53 @@ window.__ModuleLoader__.load({
         ),
 
         h('div', { className: 'pos-calc-actions' },
-          onChart ? h('button', { className: 'pos-mini', style: { marginRight: 'auto' }, onClick: () => onChart(stock.name) }, '生成图表') : null,
           h('button', { className: 'pos-mini', onClick: () => { setRows((prev) => prev.concat([{ side: '买入', price: '', qty: '' }])); setDirty(true) } }, '+ 添加一组测算'),
           h('button', { className: 'pos-btn primary', onClick: saveAll }, '保存全部测算')
         ),
 
-        h('p', { className: 'pos-note' }, '测算只用于比较，不写入历史；保存后留在本机。费用带 * 表示用的是导入文件里自带的费用，不是按费率算的。')
+        h('p', { className: 'pos-note' }, '测算只用于比较，不写入历史；保存后留在本机。费用带 * 表示用的是导入文件里自带的费用，不是按费率算的。'),
+
+        menu ? h('div', {
+          className: 'pos-ctx-mask',
+          onClick: () => setMenu(null),
+          onContextMenu: (e) => { e.preventDefault(); setMenu(null) }
+        },
+          h('div', {
+            className: 'pos-ctx',
+            style: { left: menu.x, top: menu.y },
+            onClick: (e) => e.stopPropagation()
+          },
+            h('div', { className: 'pos-ctx-colors' },
+              ['', '#fee2e2', '#ffedd5', '#fef9c3', '#dcfce7', '#dbeafe', '#ede9fe', '#f3f4f6'].map((c) => h('button', {
+                key: c || 'none',
+                className: 'pos-color' + (c === '' ? ' none' : ''),
+                style: c ? { background: c } : undefined,
+                title: c || '无颜色',
+                onClick: () => {
+                  onSetRecordColor && onSetRecordColor(stock.name, menu.index, c)
+                  setMenu(null)
+                }
+              }))
+            ),
+            h('div', { className: 'pos-ctx-actions' },
+              h('button', {
+                className: 'pos-link',
+                onClick: () => {
+                  setEditing(menu.index)
+                  setDraft(Object.assign({}, stock.records[menu.index]))
+                  setMenu(null)
+                }
+              }, '编辑'),
+              h('button', {
+                className: 'pos-link danger',
+                onClick: () => {
+                  onDeleteRecord(stock.name, stock.records[menu.index])
+                  setMenu(null)
+                }
+              }, '删除')
+            )
+          )
+        ) : null
       )
     }
 
@@ -801,114 +957,259 @@ window.__ModuleLoader__.load({
       { key: 'cumQty', label: '累计数量', color: '#b45309' },
       { key: 'net', label: '当次投入', color: '#6d28d9' }
     ]
-    const metricLabel = (key) => {
+    const METRIC_LABEL = (key) => {
       const found = METRICS.find((m) => m.key === key)
-      return found ? found.label : key
+      return found ? found.label : (key === 'imported' ? '导入数据' : key)
     }
-    const metricColor = (key) => {
+    const METRIC_COLOR = (key) => {
       const found = METRICS.find((m) => m.key === key)
-      return found ? found.color : '#667085'
+      return found ? found.color : '#b45309'
     }
+    const CHART_TYPES = [
+      { key: 'line', label: '折线图' },
+      { key: 'bar', label: '柱状图' },
+      { key: 'area', label: '面积图' }
+    ]
 
     function ChartSvg(props) {
-      const { records, primary, compare, type, imported } = props
-      const W = 760
-      const H = 300
-      const P = { l: 58, r: 58, t: 18, b: 42 }
+      const { points, primary, primaryType, secondary, secondaryType, imported, range } = props
+      const [hover, setHover] = useState(-1)
+      const W = 880
+      const H = 340
+      const P = { l: 64, r: 64, t: 18, b: 46 }
+      const slice = points.slice(range[0], range[1] + 1)
       const importedMap = new Map((imported || []).map((p) => [String(p.date), Number(p.value)]))
-      let points = (records || []).filter((r) => Number.isFinite(Number(r[primary])))
-      if (compare === 'imported' && importedMap.size) points = points.filter((r) => importedMap.has(String(r.date)))
-      if (compare === 'imported' && importedMap.size && points.length < 2) {
-        const importedDates = Array.from(importedMap.keys()).sort()
-        return h('div', { className: 'pos-empty', style: { padding: 32 } },
-          '对比数据与成交日期没有重合，所以画不出来。',
-          h('div', { className: 'pos-sub', style: { marginTop: 8 } },
-            '成交范围：' + ((records[0] && records[0].date) || '—') + ' ~ ' + ((records[records.length - 1] && records[records.length - 1].date) || '—')
-            + '；导入数据范围：' + importedDates[0] + ' ~ ' + importedDates[importedDates.length - 1]))
-      }
-      if (points.length < 2) {
+
+      if (slice.length < 2) {
         return h('div', { className: 'pos-empty', style: { padding: 32 } }, '数据不足以画图（至少需要 2 个数据点）')
       }
 
       const plotW = W - P.l - P.r
       const plotH = H - P.t - P.b
-      const values = points.map((r) => Number(r[primary]))
-      const minV = Math.min.apply(null, values)
-      const maxV = Math.max.apply(null, values)
-      const spanV = maxV - minV || 1
+      const primaryVals = slice.map((r) => Number(r[primary]))
+      const minP = Math.min.apply(null, primaryVals)
+      const maxP = Math.max.apply(null, primaryVals)
+      const spanP = maxP - minP || 1
 
-      let compareValues = []
-      if (compare !== 'none') {
-        compareValues = points.map((r) => (compare === 'imported' ? importedMap.get(String(r.date)) : Number(r[compare])))
-        compareValues = compareValues.map((v) => (Number.isFinite(v) ? v : null))
-      }
-      const compareNumbers = compareValues.filter((v) => v !== null)
-      const hasCompare = compare !== 'none' && compareNumbers.length === points.length
-      const minC = hasCompare ? Math.min.apply(null, compareNumbers) : 0
-      const maxC = hasCompare ? Math.max.apply(null, compareNumbers) : 1
-      const spanC = maxC - minC || 1
+      const hasSecondary = secondary && secondary !== 'none'
+      const secVals = hasSecondary
+        ? slice.map((r) => (secondary === 'imported' ? importedMap.get(String(r.date)) : Number(r[secondary])))
+        : []
+      const secNums = secVals.filter((v) => Number.isFinite(v))
+      const minS = secNums.length ? Math.min.apply(null, secNums) : 0
+      const maxS = secNums.length ? Math.max.apply(null, secNums) : 1
+      const spanS = maxS - minS || 1
 
-      const x = (i) => P.l + (plotW * i) / (points.length - 1)
-      const yMain = (v) => H - P.b - (plotH * (Number(v) - minV)) / spanV
-      const yCmp = (v) => H - P.b - (plotH * (Number(v) - minC)) / spanC
+      const x = (i) => P.l + (plotW * i) / (slice.length - 1)
+      const yP = (v) => H - P.b - (plotH * (Number(v) - minP)) / spanP
+      const yS = (v) => H - P.b - (plotH * (Number(v) - minS)) / spanS
 
-      const grid = [0, 0.25, 0.5, 0.75, 1].map((ratio) => {
-        const y = P.t + plotH * ratio
-        return h('line', { key: 'g' + ratio, x1: P.l, y1: y, x2: W - P.r, y2: y, stroke: '#eef1f6' })
-      })
+      const grid = [0, 0.25, 0.5, 0.75, 1].map((ratio) => h('line', {
+        key: 'g' + ratio, x1: P.l, y1: P.t + plotH * ratio, x2: W - P.r, y2: P.t + plotH * ratio, stroke: '#eef1f6'
+      }))
 
-      const labelDates = [0, Math.floor((points.length - 1) / 2), points.length - 1]
-      const xLabels = labelDates.map((i) => h('text', {
+      const labelIdx = [0, Math.floor((slice.length - 1) / 2), slice.length - 1]
+      const xLabels = labelIdx.map((i) => h('text', {
         key: 'x' + i, x: x(i), y: H - P.b + 18, textAnchor: 'middle', fontSize: 11, fill: '#667085'
-      }, points[i].date))
+      }, slice[i].date))
 
-      const drawSeries = (valuesArr, color, yFn, key) => {
-        const pts = valuesArr.map((v, i) => (v === null ? null : [x(i), yFn(v)])).filter(Boolean)
+      const draw = (vals, type, color, yFn, key) => {
+        const pts = vals.map((v, i) => (Number.isFinite(v) ? [x(i), yFn(v)] : null)).filter(Boolean)
         if (!pts.length) return null
-        const line = pts.map((pt, i) => (i === 0 ? 'M' : 'L') + pt[0].toFixed(1) + ' ' + pt[1].toFixed(1)).join(' ')
         if (type === 'bar') {
-          const barW = Math.max(3, (plotW / points.length) * 0.55)
-          return h('g', { key }, valuesArr.map((v, i) => (v === null ? null : h('rect', {
-            key: i, x: x(i) - barW / 2, y: yFn(v), width: barW, height: Math.max(1, H - P.b - yFn(v)), fill: color, opacity: 0.85
-          }, h('title', null, (points[i] ? points[i].date : '') + '  ' + Number(v).toFixed(2))))))
+          const barW = Math.max(2, (plotW / slice.length) * 0.5)
+          return h('g', { key }, vals.map((v, i) => (Number.isFinite(v) ? h('rect', {
+            key: i, x: x(i) - barW / 2, y: yFn(v), width: barW, height: Math.max(1, H - P.b - yFn(v)), fill: color, opacity: 0.8
+          }) : null)))
         }
+        const line = pts.map((pt, i) => (i === 0 ? 'M' : 'L') + pt[0].toFixed(1) + ' ' + pt[1].toFixed(1)).join(' ')
         const area = type === 'area'
           ? h('path', { key: key + 'a', d: line + ' L ' + pts[pts.length - 1][0].toFixed(1) + ' ' + (H - P.b) + ' L ' + pts[0][0].toFixed(1) + ' ' + (H - P.b) + ' Z', fill: color, opacity: 0.12 })
           : null
-        return h('g', { key },
-          area,
-          h('path', { d: line, fill: 'none', stroke: color, strokeWidth: 2 }),
-          pts.map((pt, i) => h('circle', { key: i, cx: pt[0], cy: pt[1], r: 2.4, fill: color },
-            h('title', null, points[i] ? points[i].date + '  ' + Number(valuesArr[i]).toFixed(2) : '')))
-        )
+        return h('g', { key }, area, h('path', { d: line, fill: 'none', stroke: color, strokeWidth: 2 }))
       }
 
-      return h('svg', { viewBox: '0 0 ' + W + ' ' + H, width: '100%', style: { maxWidth: W } },
+      const onMove = (e) => {
+        const rect = e.currentTarget.getBoundingClientRect()
+        const px = ((e.clientX - rect.left) / rect.width) * W
+        const raw = ((px - P.l) / plotW) * (slice.length - 1)
+        const idx = Math.max(0, Math.min(slice.length - 1, Math.round(raw)))
+        setHover(idx)
+      }
+
+      const hoverRow = hover >= 0 ? slice[hover] : null
+      const tipW = 200
+      const tipX = hoverRow ? Math.max(P.l, Math.min(W - P.r - tipW, x(hover) - tipW / 2)) : 0
+      const tipLines = hoverRow
+        ? [
+            hoverRow.date,
+            METRIC_LABEL(primary) + '：' + Number(hoverRow[primary]).toFixed(2),
+            hasSecondary && Number.isFinite(secVals[hover])
+              ? (secondary === 'imported' ? '对比数据' : METRIC_LABEL(secondary)) + '：' + Number(secVals[hover]).toFixed(2)
+              : ''
+          ].filter(Boolean)
+        : []
+
+      return h('svg', {
+        viewBox: '0 0 ' + W + ' ' + H, width: '100%', style: { maxWidth: W, display: 'block' },
+        onMouseMove: onMove, onMouseLeave: () => setHover(-1)
+      },
         grid,
         h('line', { x1: P.l, y1: P.t, x2: P.l, y2: H - P.b, stroke: '#dde3ee' }),
         h('line', { x1: W - P.r, y1: P.t, x2: W - P.r, y2: H - P.b, stroke: '#dde3ee' }),
         h('line', { x1: P.l, y1: H - P.b, x2: W - P.r, y2: H - P.b, stroke: '#dde3ee' }),
-        h('text', { x: 6, y: P.t + 10, fontSize: 11, fill: metricColor(primary) }, metricLabel(primary)),
-        h('text', { x: W - P.r + 4, y: P.t + 10, fontSize: 11, fill: hasCompare ? (compare === 'imported' ? '#b45309' : metricColor(compare)) : 'transparent' },
-          hasCompare ? (compare === 'imported' ? '对比数据' : metricLabel(compare)) : ''),
-        h('text', { x: P.l - 8, y: P.t + 10, textAnchor: 'end', fontSize: 10, fill: '#98a2b3' }, maxV.toFixed(2)),
-        h('text', { x: P.l - 8, y: H - P.b, textAnchor: 'end', fontSize: 10, fill: '#98a2b3' }, minV.toFixed(2)),
-        hasCompare ? h('text', { x: W - P.r + 8, y: P.t + 10, fontSize: 10, fill: '#98a2b3' }, '') : null,
+        h('text', { x: 6, y: P.t + 10, fontSize: 11, fill: METRIC_COLOR(primary) }, METRIC_LABEL(primary)),
+        hasSecondary ? h('text', { x: W - 6, y: P.t + 10, textAnchor: 'end', fontSize: 11, fill: METRIC_COLOR(secondary) }, METRIC_LABEL(secondary)) : null,
+        h('text', { x: P.l - 8, y: P.t + 10, textAnchor: 'end', fontSize: 10, fill: '#98a2b3' }, maxP.toFixed(2)),
+        h('text', { x: P.l - 8, y: H - P.b, textAnchor: 'end', fontSize: 10, fill: '#98a2b3' }, minP.toFixed(2)),
+        hasSecondary ? h('text', { x: W - P.r + 8, y: P.t + 10, fontSize: 10, fill: '#98a2b3' }, maxS.toFixed(2)) : null,
+        hasSecondary ? h('text', { x: W - P.r + 8, y: H - P.b, fontSize: 10, fill: '#98a2b3' }, minS.toFixed(2)) : null,
         xLabels,
-        drawSeries(values, metricColor(primary), yMain, 'main'),
-        hasCompare ? drawSeries(compareValues, compare === 'imported' ? '#b45309' : metricColor(compare), yCmp, 'cmp') : null
+        draw(primaryVals, primaryType, METRIC_COLOR(primary), yP, 'primary'),
+        hasSecondary ? draw(secVals, secondaryType, METRIC_COLOR(secondary), yS, 'secondary') : null,
+        hoverRow ? h('line', { x1: x(hover), y1: P.t, x2: x(hover), y2: H - P.b, stroke: '#c7d2e5', strokeDasharray: '4 3' }) : null,
+        hoverRow ? h('g', null,
+          h('rect', { x: tipX, y: 6, width: tipW, height: 16 * tipLines.length + 12, rx: 6, fill: '#1f2937', opacity: 0.92 }),
+          tipLines.map((line, i) => h('text', {
+            key: i, x: tipX + 10, y: 6 + 18 + i * 16, fontSize: 12, fill: '#fff'
+          }, line))
+        ) : null
       )
+    }
+
+    function TimelineRange(props) {
+      const { points, primary, range, onChange } = props
+      const n = points.length
+      const trackRef = useRef(null)
+      const [drag, setDrag] = useState(null)
+      const pct = (i) => (n <= 1 ? 0 : (i / (n - 1)) * 100)
+      const indexAt = (clientX) => {
+        const rect = trackRef.current ? trackRef.current.getBoundingClientRect() : null
+        if (!rect || rect.width === 0) return 0
+        const ratio = Math.max(0, Math.min(1, (clientX - rect.left) / rect.width))
+        return Math.round(ratio * (n - 1))
+      }
+
+      useEffect(() => {
+        if (!drag) return undefined
+        const move = (e) => {
+          const idx = indexAt(e.clientX)
+          const start = range[0]
+          const finish = range[1]
+          if (drag.mode === 'start') onChange([Math.min(idx, finish - 1), finish])
+          else if (drag.mode === 'end') onChange([start, Math.max(idx, start + 1)])
+          else {
+            const delta = idx - drag.startIndex
+            let ns = drag.startRange[0] + delta
+            let nf = drag.startRange[1] + delta
+            if (ns < 0) { nf -= ns; ns = 0 }
+            if (nf > n - 1) { ns -= nf - (n - 1); nf = n - 1 }
+            onChange([Math.max(0, ns), Math.min(n - 1, nf)])
+          }
+        }
+        const up = () => setDrag(null)
+        window.addEventListener('mousemove', move)
+        window.addEventListener('mouseup', up)
+        return () => {
+          window.removeEventListener('mousemove', move)
+          window.removeEventListener('mouseup', up)
+        }
+      }, [drag, range, n])
+
+      if (n < 2) return null
+      const left = pct(range[0])
+      const right = pct(range[1])
+      const vals = points.map((r) => Number(r[primary]))
+      const minV = Math.min.apply(null, vals)
+      const maxV = Math.max.apply(null, vals)
+      const span = maxV - minV || 1
+      const spark = vals.map((v, i) => (i === 0 ? 'M' : 'L') + (i / (n - 1) * 1000).toFixed(1) + ' ' + (60 - ((v - minV) / span) * 54).toFixed(1)).join(' ')
+
+      return h('div', { className: 'pos-timeline' },
+        h('div', { className: 'pos-timeline-track', ref: trackRef },
+          h('svg', { viewBox: '0 0 1000 64', preserveAspectRatio: 'none', className: 'pos-timeline-spark' },
+            h('path', { d: spark, fill: 'none', stroke: '#c7d2e5', strokeWidth: 1 })),
+          h('div', {
+            className: 'pos-timeline-window',
+            style: { left: left + '%', width: Math.max(0.5, right - left) + '%' },
+            onMouseDown: (e) => {
+              if (e.target.dataset.edge) return
+              e.preventDefault()
+              setDrag({ mode: 'move', startIndex: indexAt(e.clientX), startRange: [range[0], range[1]] })
+            }
+          },
+            h('span', {
+              className: 'pos-window-edge left', 'data-edge': 'start',
+              onMouseDown: (e) => { e.preventDefault(); e.stopPropagation(); setDrag({ mode: 'start' }) }
+            }),
+            h('span', {
+              className: 'pos-window-edge right', 'data-edge': 'end',
+              onMouseDown: (e) => { e.preventDefault(); e.stopPropagation(); setDrag({ mode: 'end' }) }
+            })
+          )
+        ),
+        h('div', { className: 'pos-timeline-labels' },
+          h('span', null, points[range[0]] ? points[range[0]].date : ''),
+          h('span', { className: 'pos-muted' }, '拖动框左右移动 · 拖两侧改宽度 · 共 ' + (range[1] - range[0] + 1) + ' 条'),
+          h('span', null, points[range[1]] ? points[range[1]].date : ''))
+      )
+    }
+
+    function expandWorkdays(points) {
+      if (!points.length) return []
+      const map = new Map(points.map((p) => [p.date, p]))
+      const start = new Date(points[0].date + 'T00:00:00Z')
+      const end = new Date(points[points.length - 1].date + 'T00:00:00Z')
+      const out = []
+      let last = null
+      for (let d = new Date(start.getTime()); d.getTime() <= end.getTime(); d.setUTCDate(d.getUTCDate() + 1)) {
+        const day = d.getUTCDay()
+        if (day === 0 || day === 6) continue
+        const key = d.toISOString().slice(0, 10)
+        if (map.has(key)) {
+          last = map.get(key)
+          out.push(last)
+        } else if (last) {
+          out.push(Object.assign({}, last, { date: key, filled: true }))
+        }
+      }
+      return out
     }
 
     function ChartModal(props) {
       const { stock, state, onClose, onPatch } = props
-      const saved = (state.charts && state.charts[stock.name]) || { primary: 'cost', compare: 'none', type: 'line' }
-      const [primary, setPrimary] = useState(saved.primary)
-      const [compare, setCompare] = useState(saved.compare)
-      const [type, setType] = useState(saved.type)
+      const saved = (state.charts && state.charts[stock.name]) || {}
+      const [primary, setPrimary] = useState(saved.primary || 'cost')
+      const [primaryType, setPrimaryType] = useState(saved.primaryType || 'line')
+      const [secondary, setSecondary] = useState(saved.secondary || 'none')
+      const [secondaryType, setSecondaryType] = useState(saved.secondaryType || 'bar')
       const [imported, setImported] = useState([])
       const [importText, setImportText] = useState('')
       const [note, setNote] = useState('')
+
+      const [windowSize, setWindowSize] = useState(saved.windowSize || 30)
+      const [windowText, setWindowText] = useState(String(saved.windowSize || 30))
+      const commitWindow = (raw) => {
+        const v = Math.max(5, Math.min(200, Math.round(Number(raw) || 30)))
+        setWindowSize(v)
+        setWindowText(String(v))
+      }
+      const [workdays, setWorkdays] = useState(saved.workdays === true)
+      const source = stock.rawRecords || stock.records || []
+      const all = calcRecords(source, stock.category)
+      const points = all.filter((r) => !r.excluded)
+      const displayPoints = workdays ? expandWorkdays(points) : points
+      const [range, setRange] = useState(() => {
+        const n = points.length
+        const size = Math.min(n, 30)
+        return [Math.max(0, n - size), Math.max(0, n - 1)]
+      })
+
+      useEffect(() => {
+        const n = displayPoints.length
+        const size = Math.min(n, windowSize)
+        setRange([Math.max(0, n - size), Math.max(0, n - 1)])
+      }, [workdays, windowSize, displayPoints.length])
 
       const parseImported = () => {
         const list = String(importText || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
@@ -916,44 +1217,66 @@ window.__ModuleLoader__.load({
           return { date: cells[0], value: Number(cells[1]) }
         }).filter((p) => /^\d{4}-\d{2}-\d{2}/.test(p.date) && Number.isFinite(p.value))
         setImported(list)
-        setNote(list.length ? '对比数据 ' + list.length + ' 个点，将与本次数据按日期取重合部分' : '没有解析到对比数据，格式：日期,数值')
+        setNote(list.length ? '对比数据 ' + list.length + ' 个点，按日期取重合部分' : '没有解析到对比数据，格式：日期,数值')
       }
 
-      return h(Modal, { title: stock.name + ' · 图表', onClose, maxWidth: 900 },
-        h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', alignItems: 'center', marginBottom: 10 } },
+      const start = Math.min(range[0], range[1])
+      const finish = Math.max(range[0], range[1])
+      const typeSelect = (value, onChange) => h('select', { className: 'pos-select', value, onChange: (e) => onChange(e.target.value) },
+        CHART_TYPES.map((t) => h('option', { key: t.key, value: t.key }, t.label)))
+
+      return h(Modal, { title: stock.name + ' · 图表', onClose, maxWidth: 940 },
+        h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 } },
           h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '主指标'),
           h('select', { className: 'pos-select', value: primary, onChange: (e) => setPrimary(e.target.value) },
             METRICS.map((m) => h('option', { key: m.key, value: m.key }, m.label))),
-          h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '图表类型'),
-          h('select', { className: 'pos-select', value: type, onChange: (e) => setType(e.target.value) },
-            h('option', { value: 'line' }, '折线图'), h('option', { value: 'bar' }, '柱状图'), h('option', { value: 'area' }, '面积图')),
-          h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '对比'),
-          h('select', { className: 'pos-select', value: compare, onChange: (e) => setCompare(e.target.value) },
-            h('option', { value: 'none' }, '不对比'),
-            METRICS.filter((m) => m.key !== primary).map((m) => h('option', { key: m.key, value: m.key }, '同股票：' + m.label)),
-            h('option', { value: 'imported' }, '导入数据（如大盘）'))
+          typeSelect(primaryType, setPrimaryType),
+          h('span', { className: 'pos-muted', style: { fontSize: 12, marginLeft: 8 } }, '副指标'),
+          h('select', { className: 'pos-select', value: secondary, onChange: (e) => setSecondary(e.target.value) },
+            h('option', { value: 'none' }, '不显示'),
+            METRICS.filter((m) => m.key !== primary).map((m) => h('option', { key: m.key, value: m.key }, m.label)),
+            h('option', { value: 'imported' }, '导入数据')),
+          typeSelect(secondaryType, setSecondaryType),
+          h('span', { className: 'pos-muted', style: { fontSize: 12, marginLeft: 8 } }, '一屏'),
+          h('input', {
+            type: 'number', className: 'pos-input num', style: { width: 64 },
+            value: windowText,
+            onChange: (e) => setWindowText(e.target.value),
+            onBlur: () => commitWindow(windowText),
+            onKeyDown: (e) => { if (e.key === 'Enter') commitWindow(windowText) }
+          }),
+          h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '条'),
+          h('button', {
+            className: 'pos-mini' + (workdays ? ' on' : ''),
+            onClick: () => setWorkdays(!workdays),
+            title: '按工作日展开，没有记录的工作日沿用前一天'
+          }, '全工作日展示')
         ),
 
-        compare === 'imported'
-          ? h('div', { style: { marginBottom: 10 } },
+        secondary === 'imported'
+          ? h('div', { style: { marginBottom: 8 } },
               h('textarea', {
-                className: 'pos-input', style: { width: '100%', height: 70, padding: 8 },
-                placeholder: '每行：日期,数值\n2027-01-05,3200.5\n2027-02-10,3180.2',
+                className: 'pos-input', style: { width: '100%', height: 64, padding: 8 },
+                placeholder: '每行：日期,数值\n2027-01-05,3200.5',
                 value: importText, onChange: (e) => setImportText(e.target.value)
               }),
-              h('div', { style: { display: 'flex', gap: 8, marginTop: 6 } },
+              h('div', { style: { display: 'flex', gap: 8, marginTop: 4 } },
                 h('button', { className: 'pos-mini', onClick: parseImported }, '解析对比数据'),
-                h('span', { className: 'pos-muted', style: { fontSize: 12 } }, note)
-              )
+                h('span', { className: 'pos-muted', style: { fontSize: 12 } }, note))
             )
           : null,
 
-        h(ChartSvg, { records: stock.records, primary, compare, type, imported }),
+        h(ChartSvg, { points: displayPoints, primary, primaryType, secondary, secondaryType, imported, range: [start, finish] }),
+        h(TimelineRange, { points: displayPoints, primary, range: [start, finish], onChange: setRange }),
+
+        h('p', { className: 'pos-note' }, '勾选「未计入图表」的记录只从图上隐藏，累计值仍按全部记录计算。'),
 
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
-          note && compare !== 'imported' ? h('span', { className: 'pos-muted', style: { fontSize: 12, marginRight: 'auto' } }, note) : null,
           h('button', { className: 'pos-btn', onClick: onClose }, '关闭'),
-          h('button', { className: 'pos-btn primary', onClick: async () => { await onPatch('setChart', { name: stock.name, chart: { primary, compare, type } }); setNote('图表配置已保存') } }, '保存配置')
+          h('button', { className: 'pos-btn primary', onClick: async () => {
+            await onPatch('setChart', { name: stock.name, chart: { primary, primaryType, secondary, secondaryType, windowSize, workdays } })
+            setNote('图表配置已保存')
+          } }, '保存配置')
         )
       )
     }
@@ -1184,11 +1507,40 @@ window.__ModuleLoader__.load({
       const setRow = (i, patch) => setRows((prev) => prev.map((r, idx) => (idx === i ? Object.assign({}, r, patch) : r)))
       const unmatched = rows.filter((r) => !r.invalid && !r.name).length
 
+      const [tab, setTab] = useState('input')
+      const todayStr = today()
+      const todayRows = []
+      ;(state.stocks || []).forEach((stock) => {
+        ;(stock.records || []).forEach((r) => { if (r.date === todayStr) todayRows.push({ stock: stock.name, r }) })
+      })
+      const todayCount = todayRows.length
+      const todayView = h('div', null,
+        h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
+          '今天（' + todayStr + '）共 ' + todayCount + ' 条记录，只读。'),
+        todayCount === 0
+          ? h('div', { className: 'pos-empty', style: { padding: 24 } }, '今天还没有记录')
+          : h('table', { className: 'pos-list' },
+              h('thead', null, h('tr', null, ['股票', '方向', '价格/金额', '数量', '费用', '类型'].map((t, i) => h('th', { key: i }, t)))),
+              h('tbody', null, todayRows.map(({ stock, r }, i) => h('tr', { key: i },
+                h('td', null, stock),
+                h('td', null, r.side),
+                h('td', null, (r.side === '分红' || r.side === '红利税') ? Number(r.amount || 0).toFixed(2) : fmtPrice(r.price)),
+                h('td', null, (r.side === '分红' || r.side === '红利税') ? '—' : r.qty),
+                h('td', null, r.feeOverride != null ? Number(r.feeOverride).toFixed(2) : '—'),
+                h('td', null, '实际成交')
+              )))
+            )
+      )
       const requestClose = () => {
         if (rows.length && !window.confirm('还有 ' + rows.length + ' 条没有导入，确定关闭？')) return
         onClose()
       }
       return h(Modal, { title: '录入成交', onClose: requestClose, maxWidth: 900 },
+        h('div', { style: { display: 'flex', gap: 6, marginBottom: 8 } },
+          h('button', { className: 'pos-mini' + (tab === 'input' ? ' on' : ''), onClick: () => setTab('input') }, '录入'),
+          h('button', { className: 'pos-mini' + (tab === 'today' ? ' on' : ''), onClick: () => setTab('today') }, '今日记录 ' + todayCount)),
+        tab === 'today' ? todayView : null,
+        h('div', { style: { display: tab === 'input' ? 'block' : 'none' } },
         h('div', { className: 'pos-netrow' },
           h('button', {
             className: 'pos-switch' + (enabled ? ' on' : ''),
@@ -1389,6 +1741,7 @@ window.__ModuleLoader__.load({
           unmatched ? h('span', { className: 'pos-error', style: { marginRight: 'auto' } }, '还有 ' + unmatched + ' 行未匹配') : null,
           h('button', { className: 'pos-btn', onClick: onClose }, '取消'),
           h('button', { className: 'pos-btn primary', disabled: !rows.length || unmatched > 0 || busy, onClick: () => onImport(rows) }, '确认导入')
+        )
         )
       )
     }
@@ -1710,12 +2063,13 @@ window.__ModuleLoader__.load({
         if (!state) return null
         const stocks = state.stocks.map((s) => {
           const category = resolveCategory(rule, s)
+          const rawRecords = s.records
           const records = calcRecords(s.records, category)
           const last = records.length ? records[records.length - 1] : null
           const cumQty = last ? last.cumQty : 0
           const cumInvest = last ? last.cumInvest : 0
           const mv = Number(s.price || 0) * cumQty
-          return Object.assign({}, s, { records, cumQty, cumInvest, last, mv, category })
+          return Object.assign({}, s, { records, rawRecords, cumQty, cumInvest, last, mv, category })
         })
         const visible = stocks.filter((s) => !s.archived)
         const totalMv = visible.reduce((sum, s) => sum + s.mv, 0)
@@ -1793,6 +2147,11 @@ window.__ModuleLoader__.load({
         colorSides: state.ui ? state.ui.colorSides !== false : true,
         onToggleColor: (on) => act('setUi', { colorSides: on }),
         onMoveRecord: (name, index, dir) => act('moveRecord', { name, index, dir }),
+        onToggleExcluded: (name, index, excluded) => act('toggleExcluded', { name, index, excluded }),
+        onUpdateRecord: (name, index, patch) => act('updateRecord', { name, index, patch }),
+        onSetRecordColor: (name, index, color) => act('setRecordColor', { name, index, color }),
+        ledgerLimit: state.ui ? state.ui.ledgerLimit : 50,
+        onSetLedgerLimit: (n) => act('setUi', { ledgerLimit: n }),
         onSave: (rows) => act('saveCalc', { name: s.name, rows }),
         onDeleteRecord: (name, row) => act('deleteRecord', { name, index: rawIndexOf(state, name, row), match: { date: row.date, side: row.side, price: row.price, qty: row.qty } })
       })
@@ -1818,7 +2177,7 @@ window.__ModuleLoader__.load({
             h('div', { className: 'pos-head-actions' },
               h('button', { className: 'pos-btn', onClick: () => setFeeOpen(true) }, '费率'),
               h('button', { className: 'pos-btn', onClick: () => setDataOpen(true) }, '数据互通'),
-              h('button', { className: 'pos-btn', onClick: load, disabled: busy }, '刷新')
+              h('button', { className: 'pos-btn', onClick: load, disabled: busy }, '重新读取')
             )
           ),
 
