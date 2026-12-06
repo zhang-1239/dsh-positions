@@ -1,6 +1,6 @@
 {
   "name": "@zhangxij/dsh-positions",
-  "version": "0.3.8",
+  "version": "0.14.8",
   "description": "持仓成本台：记持仓、记成交，测算买卖之后的成本、仓位与保本价。不含行情、不联网。",
   "private": false,
   "type": "module",
@@ -14,7 +14,9 @@
     "url": "https://github.com/zhang-1239/dsh-positions/issues"
   },
   "scripts": {
-    "test": "node test/server.test.mjs"
+    "test": "node test/server.test.mjs && node test/client.smoke.mjs",
+    "test:server": "node test/server.test.mjs",
+    "test:client": "node test/client.smoke.mjs"
   },
   "keywords": [
     "dsh",

@@ -1,0 +1,403 @@
+/**
+ * 理论库页面渲染冒烟测试（无 React / 无 DOM）
+ *
+ * 用最小 hook 运行时直接调用 TheoryPage，验证「策略卡 ↔ 交易日志」联动的
+ * 关键输出与点击路径，避免改完客户端只靠肉眼看。
+ *
+ * 运行：node test/client.smoke.mjs
+ */
+import assert from 'node:assert'
+
+/* ---------------------------------------------------------------- 假 React */
+
+let factory = null
+globalThis.window = {
+  __ModuleLoader__: { load: (mod) => { factory = mod.factory } },
+  confirm: () => true
+}
+await import('../client.js')
+assert.ok(factory, 'client.js 未调用 window.__ModuleLoader__.load')
+
+const hook = { states: [], effects: new Set(), cursor: 0 }
+
+function useState(init) {
+  const i = hook.cursor++
+  if (!(i in hook.states)) hook.states[i] = typeof init === 'function' ? init() : init
+  const set = (v) => { hook.states[i] = typeof v === 'function' ? v(hook.states[i]) : v }
+  return [hook.states[i], set]
+}
+function useEffect(fn) {
+  const i = hook.cursor++
+  if (!hook.effects.has(i)) { hook.effects.add(i); fn() }
+}
+
+const React = {
+  createElement: (type, props, ...children) => ({ type, props: props || {}, children: children.flat(Infinity) }),
+  useState,
+  useEffect,
+  useMemo: (fn) => fn(),
+  useRef: (value) => ({ current: value })
+}
+
+/* ---------------------------------------------------------------- 假数据 */
+
+const theory = {
+  version: 3,
+  items: [],
+  values: {},
+  inbox: [{ id: 'in-1', text: '别在涨停板上追高', tag: 'avoid', convertedTo: '', createdAt: '2026-12-03T10:00:00.000Z' }],
+  standards: [
+    { id: 'std-1', name: '均线多头', tag: '均线', kind: 'text', logic: 'MA5>MA20', output: '均线多头', content: '', note: '' },
+    {
+      id: 'std-band-vol', name: '量比档', kind: 'band',
+      inputs: [{ key: 'vol', label: '量比', type: 'number' }],
+      outputs: [{ key: 'band', label: '档位', type: 'enum', options: ['低', '中', '高'] }],
+      engine: { mode: 'constant', thresholds: { low: 0.8, mid: 3 } }
+    },
+    {
+      id: 'std-band-turn', name: '换手档', kind: 'band',
+      inputs: [{ key: 'turn', label: '换手率', type: 'number' }, { key: 'industry', label: '行业', type: 'enum' }],
+      outputs: [{ key: 'band', label: '档位', type: 'enum', options: ['低', '中', '高'] }],
+      engine: {
+        mode: 'industry', industryInput: 'industry',
+        industries: [{ name: '银行', low: 1, mid: 3 }, { name: '默认', low: 3, mid: 7 }]
+      }
+    },
+    {
+      id: 'std-band-amp', name: '振幅档', kind: 'band',
+      inputs: [{ key: 'amp', label: '振幅', type: 'number' }, { key: 'industry', label: '行业', type: 'enum' }],
+      outputs: [{ key: 'band', label: '档位', type: 'enum', options: ['低', '中', '高'] }],
+      engine: {
+        mode: 'industry', industryInput: 'industry',
+        industries: [{ name: '银行', low: 1, mid: 3 }, { name: '默认', low: 2, mid: 4 }]
+      }
+    },
+    {
+      id: 'std-27', name: '27组合评价', kind: 'combo',
+      inputs: [
+        { key: 'volBand', label: '量比档', type: 'standard', ref: 'std-band-vol', refOutput: 'band' },
+        { key: 'turnBand', label: '换手档', type: 'standard', ref: 'std-band-turn', refOutput: 'band' },
+        { key: 'ampBand', label: '振幅档', type: 'standard', ref: 'std-band-amp', refOutput: 'band' }
+      ],
+      outputs: [
+        { key: 'id', label: '组合编号', type: 'number' },
+        { key: 'meaning', label: '市场含义', type: 'text' }
+      ],
+      engine: { combos: [{ id: 4, vol: '低', turn: '中', amp: '低', meaning: '缩量横盘，方向不明', value: '⭐⭐ 等待', score: 2 }] }
+    }
+  ],
+  cards: [{ id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察' }],
+  datasets: [{
+    id: 'ds-1',
+    name: '板块强度',
+    note: '测试数据集',
+    fields: [
+      { key: 'f1', label: '市值', type: 'number', unit: '亿', options: [] },
+      { key: 'f2', label: '强弱', type: 'enum', unit: '', options: ['大', '中', '小'] }
+    ],
+    rows: [{ id: 'row-1', date: '2026-12-01', values: { f1: 1200, f2: '大' }, tags: ['机构'], updatedAt: '' }],
+    derived: [{ key: 'd1', label: '强弱判断', rules: [{ when: [{ key: 'f1', op: '>', value: 1000 }], output: '强' }], otherwise: '弱' }],
+    createdAt: '',
+    updatedAt: ''
+  }, {
+    id: 'ds-2',
+    kind: 'eval27',
+    standardId: 'std-27',
+    name: '27组合评价',
+    note: '',
+    fields: [
+      { key: 'f_stock', label: '股票', type: 'text', unit: '', options: [] },
+      { key: 'f_industry', label: '行业', type: 'enum', unit: '', options: ['银行', '默认'] },
+      { key: 'f_vol', label: '量比', type: 'number', unit: '', options: [] },
+      { key: 'f_turn', label: '换手率', type: 'number', unit: '%', options: [] },
+      { key: 'f_amp', label: '振幅', type: 'number', unit: '%', options: [] }
+    ],
+    derived: [],
+    rows: [{
+      id: 'row-e1',
+      date: '2026-12-03',
+      values: { f_stock: '示例银行', f_industry: '银行', f_vol: 0.5, f_turn: 2, f_amp: 1 },
+      tags: [],
+      updatedAt: ''
+    }],
+    createdAt: '',
+    updatedAt: ''
+  }],
+  eval27: {
+    volume: { low: 0.8, mid: 3 },
+    industries: [
+      { name: '银行', aliases: [], turnLow: 1, turnMid: 3, ampLow: 1, ampMid: 3 },
+      { name: '默认', aliases: [], turnLow: 3, turnMid: 7, ampLow: 2, ampMid: 4 }
+    ],
+    combos: [
+      { id: 4, vol: '低', turn: '中', amp: '低', meaning: '缩量横盘，方向不明', value: '⭐⭐ 等待', score: 2 }
+    ]
+  },
+  logs: [
+    {
+      id: 'log-1', date: '2026-12-01', symbol: '示例股票A', stage: '回踩期', cardId: 'card-1',
+      entryReason: '缩量回踩未破 MA20', emotionBefore: '冷静', emotionAfter: '踏实',
+      planned: true, deviation: '', pnl: 120, pnlRatio: 2.5, maxDrawdown: 0, review: ''
+    },
+    {
+      id: 'log-2', date: '2026-12-02', symbol: '示例股票B', stage: '突破期', cardId: 'gone',
+      entryReason: '追高', emotionBefore: 'FOMO', emotionAfter: '后悔',
+      planned: false, deviation: '没等回踩', pnl: -80, pnlRatio: 0.6, maxDrawdown: 0, review: ''
+    }
+  ]
+}
+
+const calls = []
+globalThis.fetch = async (url, opts = {}) => {
+  calls.push({ url, opts })
+  if (opts.method === 'POST') {
+    const body = JSON.parse(opts.body || '{}')
+    if (body.type === 'saveDataset' && body.payload && body.payload.dataset) {
+      const ds = body.payload.dataset
+      theory.datasets = theory.datasets.filter((d) => d.id !== ds.id).concat([ds])
+    }
+  }
+  return { ok: true, status: 200, json: async () => ({ ok: true, theory }) }
+}
+
+/* ---------------------------------------------------------------- 渲染工具 */
+
+const mod = factory((id) => (id === 'react' ? React : {}))
+assert.ok(mod.__test && mod.__test.TheoryPage, 'client.js 需要导出 __test.TheoryPage')
+const { TheoryPage } = mod.__test
+
+async function render() {
+  hook.cursor = 0
+  const tree = TheoryPage({})
+  await new Promise((r) => setTimeout(r, 10))
+  hook.cursor = 0
+  return TheoryPage({})
+}
+
+function texts(node, out = []) {
+  if (node === null || node === undefined || node === false || node === true) return out
+  if (Array.isArray(node)) { for (const n of node) texts(n, out); return out }
+  if (typeof node === 'string' || typeof node === 'number') { out.push(String(node)); return out }
+  if (typeof node.type === 'function') return texts(node.type(node.props || {}), out)
+  return texts(node.children, out)
+}
+
+function walk(node, visit) {
+  if (node === null || node === undefined || typeof node !== 'object') return
+  if (Array.isArray(node)) { node.forEach((n) => walk(n, visit)); return }
+  if (typeof node.type === 'function') { walk(node.type(node.props || {}), visit); return }
+  visit(node)
+  walk(node.children, visit)
+}
+
+function findButton(label) {
+  let hit = null
+  walk(tree, (n) => {
+    if (hit || n.type !== 'button') return
+    if (texts(n).join('').includes(label)) hit = n
+  })
+  return hit
+}
+
+function findNode(pred) {
+  let hit = null
+  walk(tree, (n) => { if (!hit && pred(n)) hit = n })
+  return hit
+}
+
+function findButtonExact(label) {
+  return findNode((n) => n.type === 'button' && texts(n).join('').trim() === label)
+}
+
+async function clickExact(label) {
+  const btn = findButtonExact(label)
+  assert.ok(btn, '找不到按钮：' + label)
+  await btn.props.onClick()
+  tree = await render()
+}
+
+async function click(label) {
+  const btn = findButton(label)
+  assert.ok(btn, '找不到按钮：' + label)
+  await btn.props.onClick()
+  tree = await render()
+}
+
+async function clickCardHeader(name) {
+  let hit = null
+  walk(tree, (n) => {
+    if (hit || n.type !== 'div' || !n.props.onClick) return
+    const t = texts(n).join('')
+    if (t.includes(name) && t.includes('验证')) hit = n
+  })
+  assert.ok(hit, '找不到策略卡头：' + name)
+  hit.props.onClick()
+  tree = await render()
+}
+
+/* ---------------------------------------------------------------- 断言 */
+
+let tree = await render()
+let all = texts(tree).join('\n')
+
+// 策略卡：统计口径
+assert.ok(all.includes('缩量反抽'), '应显示策略卡名')
+assert.ok(all.includes('均线'), '应显示策略卡自定义标签')
+assert.ok(all.includes('验证 1 次'), '印证次数应为 1')
+assert.ok(all.includes('胜率 100%（1/1）'), '胜率应带分子分母')
+assert.ok(all.includes('平均盈亏比 2.50'), '平均盈亏比应来自关联日志')
+assert.ok(all.includes('按计划 100%'), '应显示按计划比例')
+assert.ok(all.includes('最近 2026-12-01'), '应显示最近验证日期')
+assert.ok(!all.includes('(已删除)'), '策略卡视图不应出现孤儿日志')
+assert.ok(all.includes('卖出'), '策略卡应显示「卖出」状态标签')
+assert.ok(all.includes('全部 1') && all.includes('买入 0') && all.includes('等待 0'), '应有状态筛选与数量')
+const cardTab = findButton('策略卡')
+assert.ok(String(cardTab.props.className).includes('pos-theory-tab'), '理论库页签应使用加大样式')
+console.log('OK 策略卡统计：验证 1 次 / 胜率 100%（1/1）/ 盈亏比 2.50 / 按计划 100% / 最近日期')
+console.log('OK 量化状态：卖出小点标签 + 全部/买入/卖出/等待 筛选')
+
+// 状态筛选：没有买入卡时给出空态，再切回全部
+await click('买入 0')
+all = texts(tree).join('\n')
+assert.ok(all.includes('这个状态下还没有策略卡'), '筛选空态应提示')
+await click('买入 0')
+
+// 灵感：新分类「避雷」可显示、可提交
+await click('灵感')
+all = texts(tree).join('\n')
+assert.ok(all.includes('避雷'), '灵感应支持避雷分类')
+assert.ok(all.includes('别在涨停板上追高'), '避雷条目应渲染')
+console.log('OK 灵感：避雷分类显示')
+
+// 数据库：数据集 / 字段（含单位、单选）/ 派生判断列 / CSV 导入 / 保存
+await click('数据库')
+await click('板块强度')
+all = texts(tree).join('\n')
+assert.ok(all.includes('市值（亿）'), '数值字段表头应带单位')
+assert.ok(all.includes('强弱'), '单选字段应显示')
+assert.ok(all.includes('强弱判断（判断）'), '派生判断列应出现在表头')
+assert.ok(all.includes('共 1 行'), '应显示行数')
+assert.ok(all.includes('日期'), '行应带 as-of 日期列')
+
+// CSV 粘贴导入：表头对字段名，日期列写「日期」
+await click('粘贴导入')
+const area = findNode((n) => n.type === 'textarea' && String(n.props.placeholder || '').includes('日期'))
+assert.ok(area, '应打开粘贴导入框')
+area.props.onChange({ target: { value: '日期\t市值\t强弱\n2026-12-03\t900\t小' } })
+tree = await render()
+await click('解析并追加')
+all = texts(tree).join('\n')
+assert.ok(all.includes('共 2 行'), '导入后应追加一行')
+
+await click('+ 添加行')
+all = texts(tree).join('\n')
+assert.ok(all.includes('共 3 行'), '添加行后行数应更新')
+await click('保存数据集')
+const dsPost = calls.filter((c) => String(c.url).includes('/theory/action') && c.opts && c.opts.method === 'POST' && String(c.opts.body).includes('saveDataset'))
+assert.ok(dsPost.length, '应发出 saveDataset 请求')
+const dsBody = JSON.parse(dsPost[dsPost.length - 1].opts.body)
+assert.strictEqual(dsBody.payload.dataset.id, 'ds-1')
+assert.strictEqual(dsBody.payload.dataset.fields.length, 2)
+assert.strictEqual(dsBody.payload.dataset.derived.length, 1, '判断列应一起提交')
+assert.strictEqual(dsBody.payload.dataset.rows.length, 3, '应提交完整草稿（含导入行与新增行）')
+assert.ok(dsBody.payload.dataset.rows.some((r) => r.date === '2026-12-03'), '导入行应保留日期')
+console.log('OK 数据库：字段 / 判断列 / as-of 日期 / CSV 导入 / 保存整表')
+
+// 27 组合评价：数据页只放数据（规则已挪到字段）
+await clickExact('27组合评价（1）')
+all = texts(tree).join('\n')
+assert.ok(all.includes('量比档'), '评价表应显示档位列')
+assert.ok(all.includes('缩量横盘，方向不明'), '应按银行阈值算出组合 #4')
+assert.ok(all.includes('⭐⭐ 等待'), '应显示实战价值')
+assert.ok(all.includes('试算'), '应有试算卡')
+assert.ok(!all.includes('规则设置'), '数据库页不应再有规则设置')
+console.log('OK 27 组合评价：数据页只放数据 + 试算')
+
+// 模板：股票档案（游资/机构分类）
+await clickExact('股票档案')
+all = texts(tree).join('\n')
+assert.ok(all.includes('代码') && all.includes('分类') && all.includes('依据'), '股票档案模板应带 代码/分类/依据 字段')
+assert.ok(!all.includes('量比档'), '股票档案不应带评价列')
+console.log('OK 模板：股票档案（游资/机构）')
+
+// 字段标准：一列字段，点行展开详情
+await click('字段标准')
+all = texts(tree).join('\n')
+assert.ok(all.includes('分档标准（可执行）'), '分档标准应显示类型')
+assert.ok(all.includes('组合标准（可执行）'), '组合标准应显示类型')
+assert.ok(all.includes('量比档') && all.includes('换手档') && all.includes('振幅档'), '应有三个分档标准')
+assert.ok(all.includes('27组合评价'), '应有组合标准')
+assert.ok(!all.includes('查看/编辑规则'), '不应再有「查看/编辑规则」链接')
+
+const stdRow = findNode((n) => n.type === 'div' && typeof n.props.onClick === 'function' &&
+  texts(n).join('').includes('27组合评价') && texts(n).join('').includes('输出：'))
+assert.ok(stdRow, '应能点到字段行')
+stdRow.props.onClick()
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('输入字段'), '详情应写清「输入字段」')
+assert.ok(all.includes('输出字段'), '详情应写清「输出字段」')
+assert.ok(all.includes('规则摘要'), '详情应写清「规则摘要」')
+console.log('OK 字段标准：点行展开详情（输入/输出/规则都有标题）')
+
+// 字段可编辑：27 组合的含义直接在字段里改
+await click('编辑')
+all = texts(tree).join('\n')
+assert.ok(all.includes('配置规则'), '字段详情里应能打开规则配置')
+assert.ok(all.includes('市场含义'), '27 组合表应有市场含义列')
+assert.ok(all.includes('色阶'), '应有 27 组合矩阵')
+const meaningInput = findNode((n) => n.type === 'input' && String(n.props.value || '').includes('缩量横盘'))
+assert.ok(meaningInput, '应能编辑 27 组合含义')
+meaningInput.props.onChange({ target: { value: '缩量横盘（改过）' } })
+tree = await render()
+await click('保存规则')
+const stdPost = calls.filter((c) => String(c.url).includes('/theory/action') && c.opts && String(c.opts.body || '').includes('saveStandards'))
+assert.ok(stdPost.length, '应发 saveStandards')
+const stdBody = JSON.parse(stdPost[stdPost.length - 1].opts.body)
+assert.strictEqual(stdBody.payload.standards[0].id, 'std-27')
+assert.strictEqual(stdBody.payload.standards[0].engine.combos[0].meaning, '缩量横盘（改过）', '27 组合含义应随字段保存')
+console.log('OK 字段可编辑：27 组合含义在字段里改，saveStandards 保存')
+
+await click('策略卡')
+
+// 交易日志：孤儿日志不再隐藏，并新增阶段、盈亏比列
+await click('交易日志')
+all = texts(tree).join('\n')
+assert.ok(all.includes('阶段'), '日志表应有阶段列')
+assert.ok(all.includes('盈亏比'), '日志表应有盈亏比列')
+assert.ok(all.includes('回踩期'), '阶段值应展示')
+assert.ok(all.includes('(已删除)'), '卡被删的日志应显示「(已删除)」')
+assert.ok(all.includes('1 条日志所属的策略卡已删除'), '应提示孤儿日志条数')
+console.log('OK 交易日志：阶段 / 盈亏比 / 孤儿日志提示')
+
+// 回到策略卡并展开：新增「记录一笔验证」与关联日志明细
+await click('策略卡')
+await clickCardHeader('缩量反抽')
+all = texts(tree).join('\n')
+assert.ok(all.includes('记录一笔验证'), '展开卡应有「记录一笔验证」')
+assert.ok(all.includes('减仓一半'), '展开卡应显示 THEN 内容')
+assert.ok(all.includes('仅删卡，保留日志'), '有关联日志时应提供保留日志的删除方式')
+assert.ok(all.includes('回踩期'), '关联日志表应显示阶段')
+console.log('OK 策略卡展开：记录一笔验证 / 关联日志明细 / 删除选项')
+
+// 从卡片记一笔：预填该卡 + 显示 IF/THEN/ELSE 对照
+await click('记录一笔验证')
+all = texts(tree).join('\n')
+assert.ok(all.includes('本次对照策略：'), '日志表单应显示所属策略卡对照')
+assert.ok(all.includes('IF'), '对照块应显示 IF')
+assert.ok(all.includes('缩量且跌破 MA5'), '对照块应显示卡片 IF 内容')
+assert.ok(all.includes('阶段：突破期'), '日志表单应有阶段下拉')
+console.log('OK 从卡片记一笔：预填卡 + IF/THEN/ELSE 对照 + 阶段下拉')
+
+// 保存后回到卡片
+await click('保存')
+all = texts(tree).join('\n')
+const posted = calls.filter((c) => String(c.url).includes('/theory/action') && c.opts && c.opts.method === 'POST')
+assert.ok(posted.length, '应发出 saveLog 请求')
+const body = JSON.parse(posted[posted.length - 1].opts.body)
+assert.strictEqual(body.type, 'saveLog')
+assert.strictEqual(body.payload.log.cardId, 'card-1')
+assert.ok(all.includes('记录一笔验证'), '保存后应回到策略卡展开视图')
+console.log('OK 保存联动：saveLog 带上 cardId，保存后回到卡片')
+
+console.log('\nCLIENT SMOKE PASS')

@@ -1,0 +1,300 @@
+import http from 'node:http'
+import { mkdtempSync, existsSync, readFileSync, rmSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import assert from 'node:assert'
+import { apply } from '../index.js'
+
+const dir = mkdtempSync(join(tmpdir(), 'positions-test-'))
+const routes = []
+const ctx = {
+  effect: (fn) => fn(),
+  logger: { info: () => {}, warn: () => {} },
+  webServer: { register: (route) => { routes.push(route) } }
+}
+
+apply(ctx, { dataDir: dir })
+const registered = routes.find((r) => r.path === '/positions')
+assert.ok(registered, 'webServer.register 未被调用')
+assert.strictEqual(registered.path, '/positions')
+assert.strictEqual(registered.kind, 'prefix')
+assert.ok(routes.some((r) => r.path === '/theory'), '理论库路由应已注册')
+
+const server = http.createServer((req, res) => {
+  const hit = routes.find((r) => String(req.url || '').startsWith(r.path))
+  if (!hit) { res.writeHead(404, { 'content-type': 'application/json' }); res.end('{"ok":false}'); return }
+  hit.handler(req, res)
+})
+await new Promise((r) => server.listen(0, '127.0.0.1', r))
+const base = `http://127.0.0.1:${server.address().port}`
+
+const get = async (path) => {
+  const res = await fetch(base + path)
+  return { status: res.status, body: await res.json() }
+}
+const post = async (path, body, headers = {}) => {
+  const res = await fetch(base + path, {
+    method: 'POST',
+    headers: Object.assign({ 'content-type': 'application/json' }, headers),
+    body: JSON.stringify(body)
+  })
+  return { status: res.status, body: await res.json() }
+}
+
+try {
+  // 1. 首次启动自举示例数据
+  const first = await get('/positions/state')
+  assert.strictEqual(first.status, 200)
+  assert.ok(first.body.ok)
+  assert.strictEqual(first.body.state.stocks.length, 5, '示例数据应有 5 只')
+  assert.strictEqual(first.body.state.feeRate, 0.0003)
+  assert.ok(existsSync(join(dir, 'state.json')), 'state.json 应已落盘')
+  console.log('OK 首次启动自举：5 只示例，state.json 已写入')
+
+  // 2. 记一笔（已有股票）
+  const before = first.body.state.stocks.find((s) => s.name === '示例股票A').records.length
+  const add = await post('/positions/action', {
+    type: 'addTrade',
+    payload: { name: '示例股票A', date: '2027-04-20', side: '买入', price: 10.5, qty: 200, feeOverride: 0.63 }
+  })
+  assert.strictEqual(add.status, 200)
+  const after = add.body.state.stocks.find((s) => s.name === '示例股票A').records.length
+  assert.strictEqual(after, before + 1)
+  console.log('OK 记一笔：示例股票A 成交', before, '→', after)
+
+  // 3. 新股票 + 分组 + 现价
+  await post('/positions/action', { type: 'addTrade', payload: { name: '测试股票Z', date: '2027-04-20', side: '买入', price: 8, qty: 100 } })
+  await post('/positions/action', { type: 'setGroup', payload: { name: '测试股票Z', group: '观察' } })
+  const priced = await post('/positions/action', { type: 'setPrice', payload: { name: '测试股票Z', price: 9.2 } })
+  const z = priced.body.state.stocks.find((s) => s.name === '测试股票Z')
+  assert.strictEqual(z.group, '观察')
+  assert.strictEqual(z.price, 9.2)
+  console.log('OK 新股票/分组/现价：', z.name, z.group, z.price)
+
+  // 4. 测算保存
+  const saved = await post('/positions/action', {
+    type: 'saveCalc',
+    payload: { name: '示例股票A', rows: [{ side: '买入', price: 10.5, qty: 200 }, { side: '卖出', price: '', qty: '' }] }
+  })
+  assert.strictEqual(saved.body.state.calc['示例股票A'].length, 2)
+  console.log('OK 测算保存：2 组')
+
+  // 5. 筛选标签
+  await post('/positions/action', { type: 'addTag', payload: { label: '自定义维度' } })
+  const toggled = await post('/positions/action', { type: 'toggleTag', payload: { label: '自定义维度' } })
+  assert.ok(toggled.body.state.activeTags.includes('自定义维度'))
+  console.log('OK 标签：新增并激活')
+
+  // 6. 落盘内容可读回
+  const disk = JSON.parse(readFileSync(join(dir, 'state.json'), 'utf8'))
+  assert.ok(disk.stocks.some((s) => s.name === '测试股票Z'))
+  assert.strictEqual(disk.calc['示例股票A'].length, 2)
+  console.log('OK 落盘：磁盘上有', disk.stocks.length, '只股票')
+
+  // 7. 错误处理
+  const badAction = await post('/positions/action', { type: 'nope' })
+  assert.strictEqual(badAction.status, 400)
+  const badTrade = await post('/positions/action', { type: 'addTrade', payload: { name: 'X', date: 'bad', side: '买入', price: 1, qty: 1 } })
+  assert.strictEqual(badTrade.status, 400)
+  const badJson = await fetch(base + '/positions/action', { method: 'POST', headers: { 'content-type': 'application/json' }, body: '{oops' })
+  assert.strictEqual(badJson.status, 400)
+  const crossSite = await post('/positions/action', { type: 'setFeeRate', payload: { feeRate: 0.001 } }, { origin: 'https://evil.example' })
+  assert.strictEqual(crossSite.status, 403)
+  const notFound = await get('/positions/nope')
+  assert.strictEqual(notFound.status, 404)
+  console.log('OK 错误处理：未知操作 400 / 非法成交 400 / 坏 JSON 400 / 跨站 403 / 404')
+
+  // 8. 重启后数据还在
+  const reloaded = await get('/positions/state')
+  assert.ok(reloaded.body.state.stocks.some((s) => s.name === '测试股票Z'))
+  console.log('OK 重新读取：数据仍在', reloaded.body.state.stocks.length, '只')
+
+  // 9. 归档 / 恢复
+  const archived = await post('/positions/action', { type: 'archiveStock', payload: { name: '示例股票E' } })
+  assert.strictEqual(archived.status, 200)
+  assert.strictEqual(archived.body.state.stocks.find((s) => s.name === '示例股票E').archived, true)
+  const restored = await post('/positions/action', { type: 'unarchiveStock', payload: { name: '示例股票E' } })
+  assert.strictEqual(restored.body.state.stocks.find((s) => s.name === '示例股票E').archived, false)
+  console.log('OK 归档 / 恢复')
+
+  // 10. 费率规则
+  const feeState = await post('/positions/action', {
+    type: 'saveFeeRule',
+    payload: { rule: { id: 'test-broker', name: '测试券商', commissionRate: 0.0001, minCommission: 1, stampDutyRate: 0.0005, transferFeeRate: 0.00001, otherFixed: 0, note: 'x', image: '' } }
+  })
+  assert.strictEqual(feeState.status, 200)
+  assert.strictEqual(feeState.body.state.feeRules.length, 2)
+  const activated = await post('/positions/action', { type: 'setActiveFeeRule', payload: { id: 'test-broker' } })
+  assert.strictEqual(activated.body.state.activeFeeRule, 'test-broker')
+  const removed = await post('/positions/action', { type: 'deleteFeeRule', payload: { id: 'test-broker' } })
+  assert.strictEqual(removed.body.state.feeRules.length, 1)
+  assert.strictEqual(removed.body.state.activeFeeRule, 'eastmoney')
+  console.log('OK 费率规则：新增 / 切换 / 删除 / 至少保留一条')
+
+  // 11. 分红记录
+  const dividend = await post('/positions/action', {
+    type: 'addTrade',
+    payload: { name: '示例股票A', date: '2027-06-01', side: '分红', price: 0.25, qty: 1200 }
+  })
+  assert.strictEqual(dividend.status, 200)
+  const lastRecord = dividend.body.state.stocks.find((s) => s.name === '示例股票A').records.slice(-1)[0]
+  assert.strictEqual(lastRecord.side, '分红')
+  console.log('OK 分红记录：每股 0.25 × 1200 股')
+
+  // 12. 理论库：策略卡 ↔ 交易日志联动
+  const t0 = await get('/theory/state')
+  assert.strictEqual(t0.status, 200)
+  assert.strictEqual(t0.body.theory.cards.length, 0)
+  assert.ok(t0.body.theory.standards.some((s) => s.id === 'std-27'), '应自动生成 27 组合标准')
+  assert.ok(t0.body.theory.standards.some((s) => s.id === 'std-band-vol'), '应自动生成量比档标准')
+  assert.strictEqual(
+    t0.body.theory.standards.find((s) => s.id === 'std-27').inputs.filter((i) => i.type === 'standard').length,
+    3,
+    '组合标准应引用三个分档标准'
+  )
+
+  await post('/theory/action', { type: 'addInbox', payload: { text: '缩量反抽先减仓', tag: 'idea' } })
+  const inbox1 = (await get('/theory/state')).body.theory.inbox
+  assert.strictEqual(inbox1.length, 1)
+  const converted = await post('/theory/action', { type: 'convertInbox', payload: { id: inbox1[0].id, to: 'card' } })
+  const cardId = converted.body.theory.cards[0].id
+  assert.strictEqual(converted.body.theory.inbox[0].convertedTo, 'card')
+
+  // 自定义标签（来自字段标准）不能被白名单吞成默认值
+  await post('/theory/action', {
+    type: 'saveStandard',
+    payload: { standard: { name: '均线多头', tag: '均线', logic: 'MA5>MA20', output: '均线多头' } }
+  })
+  const tagSaved = await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: cardId, name: '缩量反抽', tag: '均线', ifText: '缩量', thenText: '减仓', elseText: '持有' } }
+  })
+  assert.strictEqual(tagSaved.body.theory.cards[0].tag, '均线', '策略卡标签应保留原值')
+
+  // 量化状态：买入 / 卖出 / 等待；非法值回落为等待
+  const actionSaved = await post('/theory/action', { type: 'saveCard', payload: { card: { id: cardId, name: '缩量反抽', tag: '均线', action: 'sell' } } })
+  assert.strictEqual(actionSaved.body.theory.cards[0].action, 'sell')
+  const actionBad = await post('/theory/action', { type: 'saveCard', payload: { card: { id: cardId, name: '缩量反抽', action: '暴涨' } } })
+  assert.strictEqual(actionBad.body.theory.cards[0].action, 'wait', '非法状态应回落为等待')
+
+  // 灵感新增「避雷」分类
+  await post('/theory/action', { type: 'addInbox', payload: { text: '别在涨停板上追高', tag: 'avoid' } })
+  const avoidItem = (await get('/theory/state')).body.theory.inbox.find((i) => i.tag === 'avoid')
+  assert.ok(avoidItem, '灵感应支持避雷分类')
+
+  // 日志带阶段字段 + 必填校验
+  const logRes = await post('/theory/action', {
+    type: 'saveLog',
+    payload: { log: { date: '2026-12-01', symbol: '示例股票A', stage: '回踩期', cardId, planned: true, pnl: 120, pnlRatio: 2.5 } }
+  })
+  assert.strictEqual(logRes.status, 200)
+  assert.strictEqual(logRes.body.theory.logs[0].stage, '回踩期')
+  const badLog = await post('/theory/action', { type: 'saveLog', payload: { log: { date: '2026-12-01', symbol: '', cardId } } })
+  assert.strictEqual(badLog.status, 400)
+
+  // 只删卡保留日志：日志不再被静默丢弃，重读后仍在
+  const kept = await post('/theory/action', { type: 'deleteCard', payload: { id: cardId, keepLogs: true } })
+  assert.strictEqual(kept.body.theory.cards.length, 0)
+  assert.strictEqual(kept.body.theory.logs.length, 1)
+  const reloadTheory = await get('/theory/state')
+  assert.strictEqual(reloadTheory.body.theory.logs.length, 1, '孤儿日志不应在加载时被丢弃')
+
+  // 孤儿日志仍可编辑保存，但不能新建挂到已删除的卡上
+  const orphanLog = reloadTheory.body.theory.logs[0]
+  const editedOrphan = await post('/theory/action', {
+    type: 'saveLog',
+    payload: { log: Object.assign({}, orphanLog, { pnl: 200, review: '补记' }) }
+  })
+  assert.strictEqual(editedOrphan.status, 200)
+  assert.strictEqual(editedOrphan.body.theory.logs[0].pnl, 200)
+  const deadCardNewLog = await post('/theory/action', {
+    type: 'saveLog',
+    payload: { log: { date: '2026-12-05', symbol: '示例股票C', cardId } }
+  })
+  assert.strictEqual(deadCardNewLog.status, 400)
+
+  // 数据库：数据集 / 字段 / 行 / 标签
+  const dsSaved = await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-test',
+        name: '板块强度',
+        note: '测试',
+        kind: 'eval27',
+        fields: [
+          { key: 'f1', label: '市值', type: 'number', unit: '亿' },
+          { key: 'f2', label: '强弱', type: 'enum', options: ['大', '中', '小'] },
+          { key: 'f3', label: '备注', type: 'text' }
+        ],
+        rows: [
+          { id: 'r1', date: '2026-12-01', values: { f1: '1200', f2: '大', f3: '主力流入' }, tags: ['机构', '白酒'] },
+          { id: 'r2', date: '2026/1/1', values: { f1: 'abc' }, tags: [] }
+        ],
+        derived: [
+          {
+            key: 'd1',
+            label: '强弱判断',
+            rules: [
+              { when: [{ key: 'f1', op: '>', value: '1000' }], output: '强' },
+              { when: [{ key: 'zzz', op: '>', value: 1 }], output: '错' }
+            ],
+            otherwise: '弱'
+          }
+        ]
+      }
+    }
+  })
+  assert.strictEqual(dsSaved.status, 200)
+  const ds = dsSaved.body.theory.datasets.find((d) => d.id === 'ds-test')
+  assert.strictEqual(ds.fields.length, 3)
+  assert.strictEqual(ds.rows[0].values.f1, 1200, '数值字段应转成数字')
+  assert.deepStrictEqual(ds.rows[0].tags, ['机构', '白酒'])
+  assert.strictEqual(ds.rows[0].date, '2026-12-01', 'as-of 日期应保留')
+  assert.strictEqual(ds.rows[1].date, '', '非法日期应清空而不是存脏值')
+  assert.strictEqual(ds.rows[1].values.f1, undefined, '非数字不落脏值')
+  assert.strictEqual(ds.derived.length, 1)
+  assert.strictEqual(ds.derived[0].rules.length, 1, '引用不存在字段的规则应剔除')
+  assert.strictEqual(ds.derived[0].otherwise, '弱')
+  assert.strictEqual(ds.kind, 'eval27', '数据集类型应保留')
+
+  // 27 组合评价规则：默认齐全、可改阈值、缺默认行业自动补
+  const ev0 = (await get('/theory/state')).body.theory.eval27
+  assert.strictEqual(ev0.combos.length, 27, '默认应有 27 条组合')
+  assert.ok(ev0.industries.some((i) => i.name === '银行'), '默认应含银行阈值')
+  const rulesSaved = await post('/theory/action', {
+    type: 'saveEval27',
+    payload: { rules: { volume: { low: 0.5, mid: 2 }, industries: [{ name: '测试行业', turnLow: 2, turnMid: 5, ampLow: 1, ampMid: 2 }], combos: [] } }
+  })
+  assert.strictEqual(rulesSaved.status, 200)
+  const ev1 = rulesSaved.body.theory.eval27
+  assert.strictEqual(ev1.volume.low, 0.5)
+  assert.ok(ev1.industries.some((i) => i.name === '测试行业'))
+  assert.ok(ev1.industries.some((i) => i.name === '默认'), '缺少默认行业时应自动补')
+  assert.strictEqual(ev1.combos.length, 27, '组合为空时回落到内置 27 条')
+  console.log('OK 27 组合评价：默认 27 条 / 阈值可改 / 默认行业兜底')
+  const dsBad = await post('/theory/action', { type: 'saveDataset', payload: { dataset: { name: '   ' } } })
+  assert.strictEqual(dsBad.status, 400)
+  const dsDel = await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-test' } })
+  assert.strictEqual(dsDel.body.theory.datasets.length, 0)
+  console.log('OK 数据库：数据集 / 字段类型 / 数值转换 / 标签 / 删除')
+
+  // 默认删卡：连关联日志一起删
+  await post('/theory/action', { type: 'addInbox', payload: { text: '再建一张', tag: 'idea' } })
+  const inbox2 = (await get('/theory/state')).body.theory.inbox
+  const again = await post('/theory/action', { type: 'convertInbox', payload: { id: inbox2[0].id, to: 'card' } })
+  const card2 = again.body.theory.cards[0].id
+  await post('/theory/action', {
+    type: 'saveLog',
+    payload: { log: { date: '2026-12-02', symbol: '示例股票B', cardId: card2, planned: false, deviation: '追高', pnl: -80 } }
+  })
+  const wiped = await post('/theory/action', { type: 'deleteCard', payload: { id: card2 } })
+  assert.strictEqual(wiped.body.theory.cards.length, 0)
+  assert.strictEqual(wiped.body.theory.logs.length, 1)
+  console.log('OK 理论库联动：转化草稿 / 自定义标签保留 / 阶段字段 / 删卡可保留日志 / 孤儿日志不再被丢')
+
+  console.log('\nALL PASS')
+} finally {
+  server.close()
+  rmSync(dir, { recursive: true, force: true })
+}
