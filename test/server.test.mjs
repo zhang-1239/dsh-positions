@@ -14,7 +14,13 @@ const ctx = {
     if (typeof disposer === 'function') disposers.push(disposer)
   },
   logger: { info: () => {}, warn: () => {} },
-  webServer: { register: (route) => { routes.push(route) } }
+  webServer: { register: (route) => { routes.push(route) } },
+  llm: {
+    stream: async () => ({
+      text: '结论：偏多（短线）。\n依据：MA5 上穿 MA10，量比 1.2，RSI6 58。\n支撑 10.20，压力 11.00。'
+    })
+  },
+  agentDefaultModel: { currentSelection: () => ({ provider: 'test-provider', model: 'test-model' }) }
 }
 
 apply(ctx, { dataDir: dir })
@@ -23,6 +29,7 @@ assert.ok(registered, 'webServer.register 未被调用')
 assert.strictEqual(registered.path, '/positions')
 assert.strictEqual(registered.kind, 'prefix')
 assert.ok(routes.some((r) => r.path === '/theory'), '理论库路由应已注册')
+assert.ok(routes.some((r) => r.path === '/ai'), 'AI 分析路由应已注册')
 
 const server = http.createServer((req, res) => {
   const hit = routes.find((r) => String(req.url || '').startsWith(r.path))
@@ -45,6 +52,7 @@ const post = async (path, body, headers = {}) => {
   return { status: res.status, body: await res.json() }
 }
 const getDataset = async (id) => (await post('/theory/action', { type: 'getDataset', payload: { id } })).body.theory.dataset
+let aiRealFetch = null
 
 try {
   // 1. 首次启动自举示例数据
@@ -353,8 +361,19 @@ try {
   const dsBad = await post('/theory/action', { type: 'saveDataset', payload: { dataset: { name: '   ' } } })
   assert.strictEqual(dsBad.status, 400)
   const dsDel = await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-test' } })
-  assert.strictEqual(dsDel.body.theory.datasets.length, 0)
+  assert.ok(!dsDel.body.theory.datasets.some((d) => d.id === 'ds-test'), '删除后不应再有 ds-test')
+  assert.ok(dsDel.body.theory.datasets.some((d) => d.id === 'ds-positions'), '应自动生成「持仓」表')
   console.log('OK 数据库：数据集 / 字段类型 / 数值转换 / 标签 / 删除')
+
+  // 持仓表：由持仓页自动生成，最后一列归档
+  const posTable = (await get('/theory/state')).body.theory.datasets.find((d) => d.id === 'ds-positions')
+  assert.ok(posTable, '应自动生成「持仓」表')
+  assert.ok(posTable.fields.some((f) => f.label === '归档'), '持仓表应有归档列')
+  const posState = (await get('/positions/state')).body.state
+  const posFull = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-positions' } })).body.theory.dataset
+  const ledgerCount = (posState.stocks || []).reduce((n, s) => n + ((s.records || []).length), 0)
+  assert.strictEqual(posFull.rows.length, ledgerCount, '持仓表行数应与成交记录一致')
+  console.log('OK 持仓表：自动生成 / 含归档列')
 
   // 1b. 库结构 + 只读 SQL
   const inspected = await post('/theory/action', { type: 'inspectDb' })
@@ -513,7 +532,7 @@ try {
   // 策略卡回测：条件 + 未来 N 日收益
   await post('/theory/action', {
     type: 'saveCard',
-    payload: { card: { id: 'card-bt', name: '回测用卡', action: '卖出', ifText: '价格 > 10', thenText: '卖出', elseText: '' } }
+    payload: { card: { id: 'card-bt', name: '回测用卡', action: 'buy', ifText: '价格 > 10', conditions: [{ field: 'f_price', op: '>', value: 10 }] } }
   })
   const cardId2 = 'card-bt'
   await post('/theory/action', {
@@ -529,17 +548,64 @@ try {
   const btCard = await post('/theory/action', {
     type: 'runBacktest',
     payload: {
-      cardId: cardId2, datasetId: 'ds-bt2', priceField: 'f_price', direction: 'buy', holdDays: 1,
-      conditions: [{ field: 'f_price', op: '>', value: 10 }]
+      cardId: cardId2, datasetId: 'ds-bt2', priceField: 'f_price', direction: 'buy', holdDays: 1
     }
   })
   const cardRun = btCard.body.theory.backtests[0]
   assert.strictEqual(cardRun.mode, 'card')
   assert.strictEqual(cardRun.summary.signals, 1, '只有 11→12 这一笔有未来 1 日')
   assert.ok(Math.abs(cardRun.summary.avgReturn - (12 / 11 - 1)) < 1e-9, '收益应为 12/11-1')
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: 'card-sell', name: '卖出信号卡', action: 'sell', conditions: [{ field: 'f_price', op: '>', value: 10 }] } }
+  })
+  const btSell = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-sell', datasetId: 'ds-bt2', priceField: 'f_price', holdDays: 1 }
+  })
+  const sellRun = btSell.body.theory.backtests[0]
+  assert.strictEqual(sellRun.direction, 'sell')
+  assert.ok(Math.abs(sellRun.summary.avgReturn + (12 / 11 - 1)) < 1e-9, '卖出信号测试：涨了算错')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-sell', keepLogs: true } })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: 'card-open', name: '开仓卡', action: 'buy', conditions: [{ field: 'f_price', op: '>=', value: 10 }] } }
+  })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: 'card-close', name: '平仓卡', action: '卖出', conditions: [{ field: 'f_price', op: '<', value: 11 }] } }
+  })
+  const btPair = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { pairOpenCardId: 'card-open', pairCloseCardId: 'card-close', datasetId: 'ds-bt2', priceField: 'f_price' }
+  })
+  assert.strictEqual(btPair.body.theory.backtests[0].mode, 'pair')
+  assert.ok(btPair.body.theory.backtests[0].summary.trades >= 1, '配对回测应有交易')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-open', keepLogs: true } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-close', keepLogs: true } })
+  console.log('OK 配对回测：开仓卡 → 平仓卡')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-bt2' } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-bt', keepLogs: true } })
   console.log('OK 策略卡回测：条件求值 + 未来 N 日收益')
+
+  // 策略卡多组标签：先选字段再选值
+  const cardTags = await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: 'card-tags', name: '标签卡', action: 'wait', tags: [{ standardId: 'std-band-amp', value: '游资' }, { standardId: '', value: '机构' }] } }
+  })
+  assert.strictEqual(cardTags.body.theory.cards.find((c) => c.id === 'card-tags').tags.length, 2, '多组标签应保存')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-tags', keepLogs: true } })
+  console.log('OK 策略卡：多组字段标签')
+
+  // 回测草稿：保存 / 删除（回测页的条目，不动策略卡）
+  const draftSaved = await post('/theory/action', {
+    type: 'saveDraft',
+    payload: { draft: { id: 'draft-test', cardId: 'card-bt', datasetId: 'ds-bt2', priceField: 'f_price', direction: 'sell', holdDays: 30, conditions: [{ field: 'f_price', op: '>', value: 10 }] } }
+  })
+  assert.ok(draftSaved.body.theory.drafts.some((d) => d.id === 'draft-test'), '草稿应保存')
+  const draftDeleted = await post('/theory/action', { type: 'deleteDraft', payload: { id: 'draft-test' } })
+  assert.ok(!draftDeleted.body.theory.drafts.some((d) => d.id === 'draft-test'), '草稿应删除')
+  console.log('OK 回测草稿：保存 / 删除')
 
   // 处理规则：存在表上，可复用
   await post('/theory/action', {
@@ -630,9 +696,113 @@ try {
   assert.strictEqual(wiped.body.theory.logs.length, 1)
   console.log('OK 理论库联动：转化草稿 / 自定义标签保留 / 阶段字段 / 删卡可保留日志 / 孤儿日志不再被丢')
 
+  // ===== AI 分析：搜索 / 添加 / 拉行情 / 模型分析 / 追问 / 提示词 =====
+  aiRealFetch = globalThis.fetch
+  const testBars = []
+  for (let i = 0; i < 70; i++) {
+    const date = new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10)
+    const close = 10 + i * 0.1
+    testBars.push([date, (close - 0.05).toFixed(2), close.toFixed(2), (close + 0.1).toFixed(2),
+      (close - 0.1).toFixed(2), String(1000 + i), '0', '1.5', '1.0', '0.1', '0.5'].join(','))
+  }
+  const testTrends = Array.from({ length: 30 }, (_, i) => {
+    const minutes = 30 + i
+    const hh = String(9 + Math.floor(minutes / 60)).padStart(2, '0')
+    const mm = String(minutes % 60).padStart(2, '0')
+    const price = (10 + Math.sin(i / 4) * 0.05).toFixed(2)
+    return ['2026-12-08 ' + hh + ':' + mm, price, price, price, price, '100', '100000', '10.02'].join(',')
+  })
+  globalThis.fetch = async (url, opts) => {
+    const target = String(url)
+    if (target.includes('searchapi.eastmoney.com')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({
+          QuotationCodeTable: {
+            Data: [
+              { Code: '600000', Name: '浦发银行', QuoteID: '1.600000', SecurityTypeName: '沪A', Classify: 'AStock' },
+              { Code: '600000', Name: '浦发银行', QuoteID: '1.600000', SecurityTypeName: '沪A', Classify: 'AStock' }
+            ]
+          }
+        })
+      }
+    }
+    if (target.includes('/kline/get')) {
+      return { ok: true, status: 200, json: async () => ({ data: { name: '浦发银行', klines: testBars } }) }
+    }
+    if (target.includes('/trends2/get')) {
+      return {
+        ok: true, status: 200,
+        json: async () => ({ data: { name: '浦发银行', preClose: 10, decimal: 2, trends: testTrends } })
+      }
+    }
+    return aiRealFetch(url, opts)
+  }
+
+  const aiFirst = await get('/ai/state')
+  assert.ok(aiFirst.body.ok, 'AI 状态应可读')
+  assert.strictEqual(aiFirst.body.ai.stocks.length, 0)
+  assert.ok(aiFirst.body.ai.prompts.daily.includes('日线'), '日线提示词应有默认值')
+
+  const aiSearch = await post('/ai/action', { type: 'searchStock', payload: { q: '浦发' } })
+  assert.strictEqual(aiSearch.status, 200)
+  assert.strictEqual(aiSearch.body.ai.search.results.length, 1, '搜索结果应按 quoteId 去重')
+  assert.strictEqual(aiSearch.body.ai.search.results[0].quoteId, '1.600000')
+
+  const aiAdded = await post('/ai/action', {
+    type: 'addStock',
+    payload: { code: '600000', name: '浦发银行', quoteId: '1.600000', market: '沪A' }
+  })
+  assert.strictEqual(aiAdded.body.ai.stocks.length, 1)
+  const aiId = aiAdded.body.ai.stocks[0].id
+  assert.ok(existsSync(join(dir, 'ai.json')), 'ai.json 应落盘')
+
+  const aiDaily = await post('/ai/action', { type: 'analyze', payload: { id: aiId, period: 'daily' } })
+  const dailyMessages = aiDaily.body.ai.stocks[0].messages
+  assert.strictEqual(dailyMessages.length, 1, '不带文字时只新增一条 AI 回复')
+  assert.strictEqual(dailyMessages[0].role, 'assistant')
+  assert.ok(dailyMessages[0].text.includes('偏多'), '应保存模型结论')
+  assert.ok(dailyMessages[0].snapshot, '应保存行情快照')
+  assert.ok(dailyMessages[0].snapshot.indicators.ma60 !== null, '70 根日线应能算 MA60')
+  assert.ok(dailyMessages[0].snapshot.indicators.rsi6 !== null, '应算 RSI6')
+
+  const aiMinute = await post('/ai/action', { type: 'analyze', payload: { id: aiId, period: 'minute', text: '重点看 RSI' } })
+  const minuteMessages = aiMinute.body.ai.stocks[0].messages
+  assert.strictEqual(minuteMessages.length, 3, '带文字时应先记用户消息')
+  assert.strictEqual(minuteMessages[1].role, 'user')
+  assert.strictEqual(minuteMessages[1].text, '重点看 RSI')
+  assert.strictEqual(minuteMessages[2].snapshot.period, 'minute')
+  assert.strictEqual(minuteMessages[2].snapshot.asOf, '2026-12-08 09:59', '分时 asOf 应是最新分钟，不是开盘时间')
+  assert.ok(minuteMessages[2].snapshot.indicators.rsi6 !== null, '分时应算分钟 RSI')
+
+  const aiPrompts = await post('/ai/action', { type: 'savePrompts', payload: { prompts: { minute: '只关注 RSI' } } })
+  assert.strictEqual(aiPrompts.body.ai.prompts.minute, '只关注 RSI')
+  assert.strictEqual(aiPrompts.body.ai.prompts.daily, aiFirst.body.ai.prompts.daily, '没改的周期保持原样')
+  const aiPromptReset = await post('/ai/action', { type: 'resetPrompts' })
+  assert.ok(aiPromptReset.body.ai.prompts.minute.includes('RSI'), '恢复默认应回到内置提示词')
+
+  const aiAsk = await post('/ai/action', { type: 'ask', payload: { id: aiId, text: '那支撑位呢' } })
+  const askedMessages = aiAsk.body.ai.stocks[0].messages
+  assert.ok(askedMessages.length >= 5, '追问应追加用户和助手消息')
+  assert.strictEqual(askedMessages[askedMessages.length - 1].role, 'assistant')
+
+  // 模型失败时不留白：错误写进对话
+  const workingLlm = ctx.llm
+  ctx.llm = { stream: async () => { throw new Error('模型超时') } }
+  const aiFailed = await post('/ai/action', { type: 'analyze', payload: { id: aiId, period: 'daily' } })
+  ctx.llm = workingLlm
+  const failedLast = aiFailed.body.ai.stocks[0].messages.slice(-1)[0]
+  assert.strictEqual(failedLast.failed, true)
+  assert.ok(failedLast.text.includes('模型超时'))
+
+  const aiRemoved = await post('/ai/action', { type: 'removeStock', payload: { id: aiId } })
+  assert.strictEqual(aiRemoved.body.ai.stocks.length, 0)
+  console.log('OK AI 分析：搜索 / 添加 / 日线+分时行情 / 模型分析 / 追问 / 提示词 / 失败落提示')
+
   console.log('\nALL PASS')
 } finally {
   server.close()
+  if (aiRealFetch) globalThis.fetch = aiRealFetch
   for (const dispose of disposers.reverse()) {
     try { dispose() } catch { /* ignore */ }
   }

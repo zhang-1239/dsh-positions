@@ -93,7 +93,7 @@ const theory = {
       engine: { combos: [{ id: 4, vol: '低', turn: '中', amp: '低', meaning: '缩量横盘，方向不明', value: '⭐⭐ 等待', score: 2 }] }
     }
   ],
-  cards: [{ id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察' }],
+  cards: [{ id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察', conditions: [{ field: 'f1', op: '>', value: 1 }] }],
   datasets: [{
     id: 'ds-1',
     name: '板块强度',
@@ -286,6 +286,7 @@ async function clickCardHeader(name) {
 /* ---------------------------------------------------------------- 断言 */
 
 let tree = await render()
+await click('数据库')
 let all = texts(tree).join('\n')
 assert.ok(all.includes('数据来源') && all.includes('数据表') && all.includes('字段'), '数据库应有三个子页')
 assert.ok(all.includes('数据文件夹'), '数据库默认应落在数据表')
@@ -484,34 +485,60 @@ assert.ok(all.includes('(已删除)'), '卡被删的日志应显示「(已删除
 assert.ok(all.includes('1 条日志所属的策略卡已删除'), '应提示孤儿日志条数')
 console.log('OK 交易日志：阶段 / 盈亏比 / 孤儿日志提示')
 
-// 回到策略卡并展开：新增「记录一笔验证」与关联日志明细
+// 策略卡改为表格：行内展示标签/统计/操作
 await click('策略卡')
-await clickCardHeader('缩量反抽')
 all = texts(tree).join('\n')
-assert.ok(all.includes('记录一笔验证'), '展开卡应有「记录一笔验证」')
-assert.ok(all.includes('减仓一半'), '展开卡应显示 THEN 内容')
-assert.ok(all.includes('仅删卡，保留日志'), '有关联日志时应提供保留日志的删除方式')
-assert.ok(all.includes('回踩期'), '关联日志表应显示阶段')
-console.log('OK 策略卡展开：记录一笔验证 / 关联日志明细 / 删除选项')
+assert.ok(all.includes('缩量反抽'), '表格应显示策略卡名')
+assert.ok(all.includes('信号测试-卖出'), '卖出卡应标「信号测试-卖出」')
+assert.ok(all.includes('编辑'), '表格每行应有编辑')
+assert.ok(all.includes('删除'), '表格每行应有删除')
+console.log('OK 策略卡表格：名称/标签/操作')
 
-// 从卡片记一笔：预填该卡 + 显示 IF/THEN/ELSE 对照
-await click('记录一笔验证')
-all = texts(tree).join('\n')
-assert.ok(all.includes('本次对照策略：'), '日志表单应显示所属策略卡对照')
-assert.ok(all.includes('IF'), '对照块应显示 IF')
-assert.ok(all.includes('缩量且跌破 MA5'), '对照块应显示卡片 IF 内容')
-assert.ok(all.includes('阶段：突破期'), '日志表单应有阶段下拉')
-console.log('OK 从卡片记一笔：预填卡 + IF/THEN/ELSE 对照 + 阶段下拉')
-
-// 保存后回到卡片
-await click('保存')
-all = texts(tree).join('\n')
-const posted = calls.filter((c) => String(c.url).includes('/theory/action') && c.opts && c.opts.method === 'POST')
-assert.ok(posted.length, '应发出 saveLog 请求')
-const body = JSON.parse(posted[posted.length - 1].opts.body)
-assert.strictEqual(body.type, 'saveLog')
-assert.strictEqual(body.payload.log.cardId, 'card-1')
-assert.ok(all.includes('记录一笔验证'), '保存后应回到策略卡展开视图')
-console.log('OK 保存联动：saveLog 带上 cardId，保存后回到卡片')
+// AI 分析页：股票列表 + 新增弹窗（选股 / 周期 / 对话输入）
+const { AiPage } = mod.__test
+const aiState = {
+  stocks: [{
+    id: 'ai-1',
+    code: '600000',
+    name: '浦发银行',
+    quoteId: '1.600000',
+    market: '沪A',
+    createdAt: '2026-12-08T09:00:00.000Z',
+    messages: [
+      { id: 'm1', role: 'user', period: '', text: '重点看 RSI', at: '2026-12-08T10:00:00.000Z', failed: false, snapshot: null },
+      {
+        id: 'm2', role: 'assistant', period: 'daily', text: '结论：偏多。', at: '2026-12-08T10:00:05.000Z', failed: false,
+        snapshot: { price: 10.5, changePct: 1.2, asOf: '2026-12-08', indicators: { ma20: 10.1, rsi6: 55, rsi12: 50 } }
+      }
+    ]
+  }],
+  prompts: { minute: '', daily: '', weekly: '', monthly: '' }
+}
+const previousFetchAI = globalThis.fetch
+globalThis.fetch = async () => ({ ok: true, status: 200, json: async () => ({ ok: true, ai: aiState }) })
+hook.states = []
+hook.effects = new Set()
+hook.cursor = 0
+let aiTree = AiPage({})
+await new Promise((r) => setTimeout(r, 10))
+hook.cursor = 0
+aiTree = AiPage({})
+let aiText = texts(aiTree).join('\n')
+assert.ok(aiText.includes('AI分析'), '页面应有 AI分析 页签')
+assert.ok(aiText.includes('新增一只股票'), '应有新增一只股票按钮')
+assert.ok(aiText.includes('浦发银行'), '左侧应列出股票')
+assert.ok(aiText.includes('结论：偏多'), '应渲染历史分析')
+assert.ok(aiText.includes('点周期直接分析'), '输入框上方应说明可直接点周期')
+const addAiBtn = findButtonIn(aiTree, '新增一只股票')
+assert.ok(addAiBtn, '找不到新增股票按钮')
+addAiBtn.props.onClick()
+hook.cursor = 0
+aiTree = AiPage({})
+aiText = texts(aiTree).join('\n')
+assert.ok(aiText.includes('选择股票'), '新增弹窗应有选择股票框')
+assert.ok(aiText.includes('让 AI 分析'), '新增弹窗应有 AI 分析框')
+assert.ok(aiText.includes('开始分析'), '新增弹窗应有开始分析')
+globalThis.fetch = previousFetchAI
+console.log('OK AI 分析页：股票列表 + 新增弹窗（选股 / 周期 / 对话输入）')
 
 console.log('\nCLIENT SMOKE PASS')

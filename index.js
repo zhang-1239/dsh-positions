@@ -1071,7 +1071,7 @@ function matchIndustryBoards(ourName, boards) {
   return boards.filter((b) => hints.some((h) => b.name.includes(h) || h.includes(b.name)))
 }
 
-async function askHarnessText(ctx, prompt) {
+async function askHarnessText(ctx, prompt, options = {}) {
   const llm = ctx.llm
   if (!llm || typeof llm.stream !== 'function') return { ok: false, error: '当前 Harness 没有可用的模型服务' }
   const sel = ctx.agentDefaultModel && typeof ctx.agentDefaultModel.currentSelection === 'function'
@@ -1082,8 +1082,8 @@ async function askHarnessText(ctx, prompt) {
     provider: sel.provider,
     model: sel.model,
     sessionId: 'dsh-positions',
-    temperature: 0,
-    reasoningEffort: 'off',
+    temperature: Number.isFinite(options.temperature) ? options.temperature : 0,
+    reasoningEffort: str(options.reasoningEffort, 'off') || 'off',
     messages: [{
       role: 'user',
       source: { kind: 'user' },
@@ -1723,6 +1723,30 @@ function computeStandardValue(standards, id, values, seen) {
   return {}
 }
 
+function normalizeConditionList(list, limit) {
+  return Array.isArray(list)
+    ? list.filter(isObject).map((c) => ({
+        field: str(c.field).trim().slice(0, 40),
+        op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
+        value: c.value === undefined || c.value === null ? '' : String(c.value).slice(0, 40),
+        refField: str(c.refField).trim().slice(0, 40),
+        refFactor: Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1
+      })).filter((c) => c.field).slice(0, limit || 20)
+    : []
+}
+
+function cardLabel(card) {
+  const entry = (card.conditions || []).length
+  const exit = (card.exitConditions || []).length
+  const filters = (card.filters || []).length
+  if (card.action === 'sell') return '信号测试-卖出'
+  if (entry && exit) return '实盘策略'
+  if (entry) return '信号测试-买入'
+  if (exit) return '信号测试-卖出'
+  if (filters) return '过滤信号'
+  return '空策略'
+}
+
 function normalizeCard(raw) {
   if (!isObject(raw)) return null
   const name = str(raw.name).trim()
@@ -1731,6 +1755,17 @@ function normalizeCard(raw) {
     id: str(raw.id).trim() || 'card-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6),
     name: name.slice(0, 60),
     tag: str(raw.tag).trim().slice(0, 20),
+    tags: Array.isArray(raw.tags)
+      ? raw.tags.filter(isObject).map((t) => ({
+          standardId: str(t.standardId).trim().slice(0, 40),
+          value: str(t.value).trim().slice(0, 30)
+        })).filter((t) => t.value).slice(0, 10)
+      : [],
+    conditions: normalizeConditionList(raw.conditions),
+    exitConditions: normalizeConditionList(raw.exitConditions),
+    filters: normalizeConditionList(raw.filters),
+    stopConditions: normalizeConditionList(raw.stopConditions),
+    holdDays: Math.max(0, Math.min(250, Math.round(num(raw.holdDays, 30)))),
     action: CARD_ACTIONS.includes(raw.action) ? raw.action : 'wait',
     ifText: str(raw.ifText).slice(0, 500),
     thenText: str(raw.thenText).slice(0, 500),
@@ -2001,7 +2036,11 @@ function normalizeTheoryStore(raw) {
     ? data.backtests.filter(isObject).slice(0, 20).map((run) => ({
         id: str(run.id),
         at: str(run.at),
-        mode: str(run.mode) === 'card' ? 'card' : 'standard',
+        mode: ['card', 'pair'].includes(str(run.mode)) ? str(run.mode) : 'standard',
+        pairOpenCardId: str(run.pairOpenCardId),
+        pairCloseCardId: str(run.pairCloseCardId),
+        holdMax: Math.max(0, Math.round(num(run.holdMax, 0))),
+        trades: Array.isArray(run.trades) ? run.trades.filter(isObject).slice(0, 200) : [],
         cardId: str(run.cardId),
         cardName: str(run.cardName),
         standardId: str(run.standardId),
@@ -2010,6 +2049,13 @@ function normalizeTheoryStore(raw) {
         datasetId: str(run.datasetId),
         datasetName: str(run.datasetName),
         rows: Math.max(0, Math.round(num(run.rows, 0))),
+        stockField: str(run.stockField),
+        stockValue: str(run.stockValue),
+        rangeMode: str(run.rangeMode) || 'all',
+        dateFrom: str(run.dateFrom),
+        dateTo: str(run.dateTo),
+        rowStart: Math.max(1, Math.round(num(run.rowStart, 1))),
+        rowEnd: Math.max(1, Math.round(num(run.rowEnd, 1000000))),
         holdDays: Math.max(1, Math.round(num(run.holdDays, 5))),
         direction: str(run.direction) === 'sell' ? 'sell' : 'buy',
         priceField: str(run.priceField),
@@ -2019,7 +2065,36 @@ function normalizeTheoryStore(raw) {
         sample: Array.isArray(run.sample) ? run.sample.slice(0, 50) : []
       }))
     : []
-  return { version: 6, items, values, inbox, standards, cards, logs, datasets, chat, eval27, backtests }
+  const drafts = Array.isArray(data.drafts)
+    ? data.drafts.filter(isObject).slice(0, 50).map((d) => ({
+        id: str(d.id).trim() || 'draft-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6),
+        cardId: str(d.cardId),
+        datasetId: str(d.datasetId),
+        stockField: str(d.stockField),
+        stockValue: str(d.stockValue),
+        rangeMode: ['all', 'date', 'rows'].includes(str(d.rangeMode)) ? str(d.rangeMode) : 'all',
+        dateFrom: str(d.dateFrom),
+        dateTo: str(d.dateTo),
+        rowStart: Math.max(1, Math.round(num(d.rowStart, 1))),
+        rowEnd: Math.max(1, Math.round(num(d.rowEnd, 1000000))),
+        priceField: str(d.priceField),
+        direction: str(d.direction) === 'sell' ? 'sell' : 'buy',
+        holdDays: Math.max(0, Math.min(250, Math.round(num(d.holdDays, 30)))),
+        pairOpenCardId: str(d.pairOpenCardId),
+        pairCloseCardId: str(d.pairCloseCardId),
+        conditions: Array.isArray(d.conditions)
+          ? d.conditions.filter(isObject).map((c) => ({
+              field: str(c.field),
+              op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
+              value: c.value === undefined || c.value === null ? '' : String(c.value),
+              refField: str(c.refField),
+              refFactor: Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1
+            })).filter((c) => c.field)
+          : [],
+        savedAt: str(d.savedAt) || new Date().toISOString()
+      }))
+    : []
+  return { version: 6, items, values, inbox, standards, cards, logs, datasets, chat, eval27, backtests, drafts }
 }
 
 /* -------------------------------------------------------------------- HTTP */
@@ -2073,6 +2148,466 @@ function readJson(req) {
   })
 }
 
+/* ------------------------------------------------------------------ AI 分析 */
+
+const ROUTE_AI = '/ai'
+const AI_TIMEOUT_MS = 12000
+const AI_MAX_STOCKS = 50
+const AI_MAX_MESSAGES = 30
+
+const AI_PERIODS = {
+  minute: { key: 'minute', label: '分时', kind: 'minute' },
+  daily: { key: 'daily', label: '日线', kind: 'kline', klt: 101, bars: 120 },
+  weekly: { key: 'weekly', label: '周线', kind: 'kline', klt: 102, bars: 60 },
+  monthly: { key: 'monthly', label: '月线', kind: 'kline', klt: 103, bars: 36 }
+}
+
+const AI_PROMPT_DEFAULTS = {
+  minute: '重点分析今天的盘中分时：现价与均价线（VWAP）的位置关系、分时量能变化、RSI(6/12) 是否超买超卖、上午/尾盘的强弱；给出今天剩余时间的观察点和操作建议。',
+  daily: '重点分析日线趋势与量价：MA5/10/20/60 的排列、RSI(6/12/24)、MACD、近 20 日支撑压力、换手与量能；给出未来 1-2 周的走势判断和操作建议。',
+  weekly: '重点分析周线中期趋势：周线均线排列、周线 RSI、量能变化、阶段高低点；给出未来 1-3 个月的判断和仓位建议。',
+  monthly: '重点分析月线长期趋势与位置：月线均线、历史区间分位、量能；给出长期趋势判断和风险提示。'
+}
+
+function aiNowId(prefix = 'm') {
+  return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+}
+
+function aiPeriodKey(value) {
+  const key = str(value).trim()
+  return AI_PERIODS[key] ? key : 'daily'
+}
+
+function aiNumberOrNull(value) {
+  const n = Number(value)
+  return Number.isFinite(n) ? n : null
+}
+
+function normalizeAiSnapshot(raw) {
+  if (!isObject(raw)) return null
+  try {
+    const text = JSON.stringify(raw)
+    if (text.length > 6000) {
+      return {
+        source: str(raw.source).slice(0, 20),
+        asOf: str(raw.asOf).slice(0, 40),
+        price: aiNumberOrNull(raw.price),
+        changePct: aiNumberOrNull(raw.changePct)
+      }
+    }
+    return JSON.parse(text)
+  } catch {
+    return null
+  }
+}
+
+function normalizeAiMessage(raw) {
+  if (!isObject(raw)) return null
+  const role = raw.role === 'user' ? 'user' : raw.role === 'assistant' ? 'assistant' : ''
+  if (!role) return null
+  const text = str(raw.text).slice(0, 8000).trim()
+  if (!text) return null
+  return {
+    id: /^[A-Za-z0-9_-]{1,40}$/.test(str(raw.id)) ? str(raw.id) : aiNowId(),
+    role,
+    period: role === 'assistant' && raw.period ? aiPeriodKey(raw.period) : '',
+    text,
+    at: str(raw.at).slice(0, 40) || new Date().toISOString(),
+    failed: raw.failed === true,
+    snapshot: role === 'assistant' ? normalizeAiSnapshot(raw.snapshot) : null
+  }
+}
+
+function normalizeAiStock(raw) {
+  if (!isObject(raw)) return null
+  const code = str(raw.code).trim().slice(0, 12)
+  const name = str(raw.name).trim().slice(0, 32)
+  const quoteId = str(raw.quoteId).trim()
+  if (!code || !name || !/^\d+\.[A-Za-z0-9]+$/.test(quoteId)) return null
+  const messages = Array.isArray(raw.messages)
+    ? raw.messages.map(normalizeAiMessage).filter(Boolean).slice(-AI_MAX_MESSAGES)
+    : []
+  return {
+    id: /^[A-Za-z0-9_-]{1,40}$/.test(str(raw.id)) ? str(raw.id) : 'ai' + code,
+    code,
+    name,
+    quoteId,
+    market: str(raw.market).trim().slice(0, 20),
+    createdAt: str(raw.createdAt).slice(0, 40) || new Date().toISOString(),
+    messages
+  }
+}
+
+function normalizeAiStore(raw) {
+  const src = isObject(raw) ? raw : {}
+  const srcPrompts = isObject(src.prompts) ? src.prompts : {}
+  const prompts = {}
+  for (const key of Object.keys(AI_PERIODS)) {
+    const text = str(srcPrompts[key]).trim()
+    prompts[key] = (text || AI_PROMPT_DEFAULTS[key]).slice(0, 2000)
+  }
+  const seen = new Set()
+  const stocks = []
+  if (Array.isArray(src.stocks)) {
+    for (const item of src.stocks) {
+      const stock = normalizeAiStock(item)
+      if (!stock) continue
+      const mark = stock.quoteId || stock.code
+      if (seen.has(mark)) continue
+      seen.add(mark)
+      stocks.push(stock)
+      if (stocks.length >= AI_MAX_STOCKS) break
+    }
+  }
+  return { stocks, prompts }
+}
+
+async function aiFetchJson(url) {
+  const controller = new AbortController()
+  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+  try {
+    const res = await fetch(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://quote.eastmoney.com/', accept: 'application/json' },
+      signal: controller.signal
+    })
+    if (!res.ok) throw new Error('HTTP ' + res.status)
+    return await res.json()
+  } catch (error) {
+    if (error && error.name === 'AbortError') throw new Error('行情接口超时（12 秒）')
+    throw error
+  } finally {
+    clearTimeout(timer)
+  }
+}
+
+async function aiSearchStocks(query) {
+  const url = 'https://searchapi.eastmoney.com/api/suggest/get?input=' + encodeURIComponent(query)
+    + '&type=14&token=D43BF722C8E33BDC906FB84D85E326E8&count=12'
+  const json = await aiFetchJson(url)
+  const list = json && json.QuotationCodeTable && Array.isArray(json.QuotationCodeTable.Data)
+    ? json.QuotationCodeTable.Data
+    : []
+  const seen = new Set()
+  const results = []
+  for (const item of list) {
+    const code = str(item.Code).trim()
+    const name = str(item.Name).trim()
+    const quoteId = str(item.QuoteID).trim()
+    if (!code || !name || !/^\d+\.[A-Za-z0-9]+$/.test(quoteId) || seen.has(quoteId)) continue
+    seen.add(quoteId)
+    results.push({
+      code,
+      name,
+      quoteId,
+      market: str(item.SecurityTypeName).trim().slice(0, 20),
+      classify: str(item.Classify).trim().slice(0, 20)
+    })
+    if (results.length >= 10) break
+  }
+  return results
+}
+
+async function aiKlineData(stock, period) {
+  const url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + encodeURIComponent(stock.quoteId)
+    + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61'
+    + '&klt=' + period.klt + '&fqt=1&end=20500101&lmt=' + period.bars
+  const json = await aiFetchJson(url)
+  const data = json && json.data
+  if (!data || !Array.isArray(data.klines) || !data.klines.length) {
+    throw new Error('行情接口没有返回数据（可能停牌、代码无效或市场未开盘）')
+  }
+  const bars = data.klines.map((line) => {
+    const parts = String(line).split(',')
+    return {
+      date: str(parts[0]).slice(0, 10),
+      open: Number(parts[1]),
+      close: Number(parts[2]),
+      high: Number(parts[3]),
+      low: Number(parts[4]),
+      volume: Number(parts[5]),
+      amount: Number(parts[6]),
+      amplitude: Number(parts[7]),
+      changePct: Number(parts[8]),
+      change: Number(parts[9]),
+      turnover: Number(parts[10])
+    }
+  }).filter((bar) => Number.isFinite(bar.close))
+  if (!bars.length) throw new Error('行情数据解析失败')
+  return { name: str(data.name), bars }
+}
+
+async function aiTrendsData(stock) {
+  const url = 'https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=' + encodeURIComponent(stock.quoteId)
+    + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13'
+    + '&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=1&iscr=0'
+  const json = await aiFetchJson(url)
+  const data = json && json.data
+  if (!data || !Array.isArray(data.trends) || !data.trends.length) {
+    throw new Error('行情接口没有返回分时数据（可能停牌或市场未开盘）')
+  }
+  const points = data.trends.map((line) => {
+    const parts = String(line).split(',')
+    return {
+      time: str(parts[0]).slice(0, 16),
+      open: Number(parts[1]),
+      price: Number(parts[2]),
+      high: Number(parts[3]),
+      low: Number(parts[4]),
+      volume: Number(parts[5]),
+      amount: Number(parts[6]),
+      avg: Number(parts[7])
+    }
+  }).filter((point) => Number.isFinite(point.price))
+  if (!points.length) throw new Error('分时数据解析失败')
+  return {
+    name: str(data.name),
+    points,
+    preClose: Number(data.preClose),
+    decimal: Number(data.decimal)
+  }
+}
+
+function aiSma(values, period) {
+  const list = (values || []).map(Number).filter((v) => Number.isFinite(v))
+  if (period <= 0 || list.length < period) return null
+  const slice = list.slice(-period)
+  return slice.reduce((sum, value) => sum + value, 0) / slice.length
+}
+
+function aiRsi(values, period) {
+  const list = (values || []).map(Number).filter((v) => Number.isFinite(v))
+  if (period <= 0 || list.length < period + 1) return null
+  let gain = 0
+  let loss = 0
+  for (let i = 1; i <= period; i++) {
+    const diff = list[i] - list[i - 1]
+    if (diff >= 0) gain += diff
+    else loss -= diff
+  }
+  let avgGain = gain / period
+  let avgLoss = loss / period
+  for (let i = period + 1; i < list.length; i++) {
+    const diff = list[i] - list[i - 1]
+    avgGain = (avgGain * (period - 1) + Math.max(diff, 0)) / period
+    avgLoss = (avgLoss * (period - 1) + Math.max(-diff, 0)) / period
+  }
+  if (avgLoss === 0) return avgGain === 0 ? 50 : 100
+  return 100 - 100 / (1 + avgGain / avgLoss)
+}
+
+function aiEmaSeries(values, period) {
+  const list = (values || []).map(Number)
+  if (!list.length) return []
+  const k = 2 / (period + 1)
+  const out = []
+  let prev = list[0]
+  for (let i = 0; i < list.length; i++) {
+    prev = i === 0 ? list[0] : list[i] * k + prev * (1 - k)
+    out.push(prev)
+  }
+  return out
+}
+
+function aiMacd(closes) {
+  if (!Array.isArray(closes) || closes.length < 35) return null
+  const fast = aiEmaSeries(closes, 12)
+  const slow = aiEmaSeries(closes, 26)
+  const dif = fast.map((value, i) => value - slow[i])
+  const dea = aiEmaSeries(dif, 9)
+  const last = dif.length - 1
+  return { dif: dif[last], dea: dea[last], hist: (dif[last] - dea[last]) * 2 }
+}
+
+function aiFmt(value, digits = 2) {
+  const n = Number(value)
+  return Number.isFinite(n) ? n.toFixed(digits) : '—'
+}
+
+function aiPct(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n)) return '—'
+  return (n > 0 ? '+' : '') + n.toFixed(2) + '%'
+}
+
+function aiMoney(value) {
+  const n = Number(value)
+  if (!Number.isFinite(n) || n <= 0) return '—'
+  if (n >= 100000000) return (n / 100000000).toFixed(2) + ' 亿'
+  if (n >= 10000) return (n / 10000).toFixed(1) + ' 万'
+  return n.toFixed(0)
+}
+
+function aiKlineAnalysis(period, data) {
+  const bars = data.bars || []
+  const last = bars[bars.length - 1]
+  const prev = bars.length > 1 ? bars[bars.length - 2] : null
+  const closes = bars.map((bar) => bar.close)
+  const volumes = bars.map((bar) => bar.volume)
+  const range = (n) => {
+    const slice = bars.slice(-n)
+    const highs = slice.map((bar) => bar.high).filter((value) => Number.isFinite(value))
+    const lows = slice.map((bar) => bar.low).filter((value) => Number.isFinite(value))
+    return {
+      high: highs.length ? Math.max(...highs) : null,
+      low: lows.length ? Math.min(...lows) : null
+    }
+  }
+  const range20 = range(20)
+  const range60 = range(60)
+  const macd = aiMacd(closes)
+  const volMa5 = aiSma(volumes.slice(0, -1), 5)
+  const volRatio = volMa5 && volMa5 > 0 ? last.volume / volMa5 : null
+  const snapshot = {
+    source: 'eastmoney',
+    period: period.key,
+    periodLabel: period.label,
+    fetchedAt: new Date().toISOString(),
+    asOf: last.date,
+    price: last.close,
+    changePct: last.changePct,
+    open: last.open,
+    high: last.high,
+    low: last.low,
+    prevClose: prev ? prev.close : null,
+    volume: last.volume,
+    amount: last.amount,
+    turnover: last.turnover,
+    points: bars.length,
+    indicators: {
+      ma5: aiSma(closes, 5),
+      ma10: aiSma(closes, 10),
+      ma20: aiSma(closes, 20),
+      ma60: aiSma(closes, 60),
+      rsi6: aiRsi(closes, 6),
+      rsi12: aiRsi(closes, 12),
+      rsi24: aiRsi(closes, 24),
+      macdDif: macd ? macd.dif : null,
+      macdDea: macd ? macd.dea : null,
+      macdHist: macd ? macd.hist : null,
+      volMa5,
+      volRatio
+    },
+    range: { high20: range20.high, low20: range20.low, high60: range60.high, low60: range60.low }
+  }
+  const rows = bars.slice(-12)
+  const block = [
+    '【最新】收盘 ' + aiFmt(last.close) + '，涨跌幅 ' + aiPct(last.changePct) + '，开盘 ' + aiFmt(last.open)
+      + '，最高 ' + aiFmt(last.high) + '，最低 ' + aiFmt(last.low) + '，成交量 ' + aiFmt(last.volume, 0)
+      + ' 手，成交额 ' + aiMoney(last.amount) + '，换手率 ' + aiFmt(last.turnover) + '%',
+    '【均线】MA5 ' + aiFmt(snapshot.indicators.ma5) + ' / MA10 ' + aiFmt(snapshot.indicators.ma10)
+      + ' / MA20 ' + aiFmt(snapshot.indicators.ma20) + ' / MA60 ' + aiFmt(snapshot.indicators.ma60),
+    '【指标】RSI6 ' + aiFmt(snapshot.indicators.rsi6, 1) + ' / RSI12 ' + aiFmt(snapshot.indicators.rsi12, 1)
+      + ' / RSI24 ' + aiFmt(snapshot.indicators.rsi24, 1)
+      + '；MACD DIF ' + aiFmt(snapshot.indicators.macdDif) + ' / DEA ' + aiFmt(snapshot.indicators.macdDea)
+      + ' / 柱 ' + aiFmt(snapshot.indicators.macdHist)
+      + '；量比（对 5 均量）' + aiFmt(volRatio, 2),
+    '【区间】近 20 根 高 ' + aiFmt(range20.high) + ' / 低 ' + aiFmt(range20.low)
+      + '；近 60 根 高 ' + aiFmt(range60.high) + ' / 低 ' + aiFmt(range60.low),
+    '【最近 12 根 K 线】日期,开盘,最高,最低,收盘,成交量(手),涨跌幅%',
+    ...rows.map((bar) => [bar.date, aiFmt(bar.open), aiFmt(bar.high), aiFmt(bar.low), aiFmt(bar.close), aiFmt(bar.volume, 0), aiPct(bar.changePct)].join(','))
+  ].join('\n')
+  return { snapshot, block }
+}
+
+function aiMinuteAnalysis(data) {
+  const points = data.points || []
+  const last = points[points.length - 1]
+  const first = points[0]
+  const prices = points.map((point) => point.price)
+  const highs = points.map((point) => point.high).filter((value) => Number.isFinite(value))
+  const lows = points.map((point) => point.low).filter((value) => Number.isFinite(value))
+  const high = highs.length ? Math.max(...highs) : null
+  const low = lows.length ? Math.min(...lows) : null
+  const volume = points.reduce((sum, point) => sum + (Number(point.volume) || 0), 0)
+  const amount = points.reduce((sum, point) => sum + (Number(point.amount) || 0), 0)
+  const last5Volume = points.slice(-5).reduce((sum, point) => sum + (Number(point.volume) || 0), 0)
+  const preClose = Number.isFinite(data.preClose) && data.preClose > 0 ? data.preClose : first.open
+  const changePct = preClose ? (last.price / preClose - 1) * 100 : null
+  const avgDev = last.avg ? (last.price / last.avg - 1) * 100 : null
+  const rsi6 = aiRsi(prices, 6)
+  const rsi12 = aiRsi(prices, 12)
+  const snapshot = {
+    source: 'eastmoney',
+    period: 'minute',
+    periodLabel: '分时',
+    fetchedAt: new Date().toISOString(),
+    asOf: String(last.time).slice(0, 16),
+    price: last.price,
+    changePct,
+    open: first.price,
+    high,
+    low,
+    prevClose: preClose,
+    volume,
+    amount,
+    avgPrice: last.avg,
+    points: points.length,
+    indicators: { rsi6, rsi12, avgDev }
+  }
+  const tail = points.slice(-15)
+  const block = [
+    '【分时概况】' + first.time + ' ~ ' + last.time + '，共 ' + points.length + ' 个分钟点',
+    '【最新】现价 ' + aiFmt(last.price) + '，涨跌幅 ' + aiPct(changePct) + '，均价线 ' + aiFmt(last.avg)
+      + '，今开 ' + aiFmt(first.price) + '，最高 ' + aiFmt(high) + '，最低 ' + aiFmt(low) + '，昨收 ' + aiFmt(preClose),
+    '【量能】累计成交量 ' + aiFmt(volume, 0) + ' 手，成交额 ' + aiMoney(amount) + '；最后 5 分钟成交量 ' + aiFmt(last5Volume, 0) + ' 手',
+    '【指标】分时 RSI6 ' + aiFmt(rsi6, 1) + ' / RSI12 ' + aiFmt(rsi12, 1) + '；现价相对均价线 ' + aiPct(avgDev),
+    '【最后 15 分钟】时间,现价,均价,成交量(手)',
+    ...tail.map((point) => [point.time, aiFmt(point.price), aiFmt(point.avg), aiFmt(point.volume, 0)].join(','))
+  ].join('\n')
+  return { snapshot, block }
+}
+
+function aiTemplateText(template, stock, period) {
+  return str(template)
+    .replace(/\{股票\}/g, stock.name)
+    .replace(/\{代码\}/g, stock.code)
+    .replace(/\{周期\}/g, period.label)
+}
+
+function buildAiPrompt(stock, period, analysis, template, extra) {
+  return [
+    '你是 A 股技术分析助手，服务对象是个人投资者。只根据下面给出的行情数据分析，不要编造新闻、公告、资金流向、业绩或基本面数据。',
+    '',
+    '【股票】' + stock.name + '（' + stock.code + (stock.market ? ' · ' + stock.market : '') + '）',
+    '【周期】' + period.label + '（数据截至 ' + analysis.snapshot.asOf + '，来源：东方财富公开行情）',
+    '',
+    analysis.block,
+    '',
+    '【用户的分析要求】',
+    aiTemplateText(template, stock, period),
+    extra ? '\n【本次补充要求】\n' + extra : '',
+    '',
+    '【输出要求】',
+    '1. 第一句给结论：偏多 / 偏空 / 震荡，并说明偏短线还是偏中线；',
+    '2. 分点给依据（趋势、量能、指标、关键价位），每个判断都要引用上面的具体数字；',
+    '3. 给出关键支撑位和压力位；',
+    '4. 给操作建议：已持有、未持有分别怎么办，写清触发条件；',
+    '5. 说明风险与失效条件；',
+    '6. 中文，300~600 字，分点简短，不要写免责声明。'
+  ].join('\n')
+}
+
+function buildAiFollowPrompt(stock, snapshot, transcript, text) {
+  return [
+    '你是 A 股技术分析助手。下面是「' + stock.name + '（' + stock.code + '）」最近的行情快照和分析对话。回答追问时沿用这些数据，不要编造新数据；数据不够就直接说明需要重新拉取。',
+    '',
+    '【最近行情快照】',
+    JSON.stringify(snapshot),
+    '',
+    '【对话记录】',
+    transcript,
+    '',
+    '【用户追问】',
+    text,
+    '',
+    '要求：中文，分点，先给结论，200 字以内优先，引用具体数字。'
+  ].join('\n')
+}
+
+function pushAiMessage(stock, message) {
+  stock.messages = (stock.messages || []).concat([message]).slice(-AI_MAX_MESSAGES)
+}
+
 export function apply(ctx, config) {
   const dataDir = resolveDataDir(config)
   const stateFile = join(dataDir, 'state.json')
@@ -2113,6 +2648,90 @@ export function apply(ctx, config) {
     const fields = ds.fields || []
     const hit = fields.find((f) => f.label === '股票' || f.key === 'f_stock')
     return hit ? hit.key : (fields[0] ? fields[0].key : '')
+  }
+
+  let lastPositionsSync = ''
+  function syncPositionsDatasetIfChanged() {
+    let count = 0
+    let tail = ''
+    for (const stock of state.stocks || []) {
+      for (const record of stock.records || []) {
+        count++
+        tail = record.id + ':' + (record.updatedAt || '')
+      }
+    }
+    const fingerprint = count + '|' + (state.stocks || []).length + '|' + tail
+    if (fingerprint === lastPositionsSync) return
+    lastPositionsSync = fingerprint
+    syncPositionsDataset()
+  }
+
+  function syncPositionsDataset() {
+    const stocks = state.stocks || []
+    const archivedMap = new Map(stocks.map((s) => [s.name, s.archived === true]))
+    const ledger = []
+    for (const stock of stocks) {
+      for (const record of stock.records || []) ledger.push(Object.assign({}, record, { stock: stock.name }))
+    }
+    ledger.sort((a, b) => String((a.date || '') + (a.time || '')).localeCompare(String((b.date || '') + (b.time || ''))))
+    const running = new Map()
+    const rows = ledger.map((r) => {
+      const stock = String(r.stock || '')
+      const cur = running.get(stock) || { qty: 0, invest: 0 }
+      const price = Number(r.price) || 0
+      const qty = Number(r.qty) || 0
+      const fee = Number(r.fee) || 0
+      if (r.side === '买入') { cur.qty += qty; cur.invest += price * qty + fee }
+      else if (r.side === '卖出') { cur.qty -= qty; cur.invest -= price * qty - fee }
+      else { cur.invest += Number(r.amount) || 0 }
+      running.set(stock, cur)
+      const cost = cur.qty > 0 ? cur.invest / cur.qty : 0
+      return {
+        id: newRowId(),
+        date: String(r.date || ''),
+        values: {
+          f_date: String(r.date || ''),
+          f_stock: stock,
+          f_side: String(r.side || ''),
+          f_price: price,
+          f_qty: qty,
+          f_fee: fee,
+          f_qty_total: cur.qty,
+          f_invest: Math.round(cur.invest * 100) / 100,
+          f_cost: Math.round(cost * 1000) / 1000,
+          f_note: String(r.note || ''),
+          f_archived: archivedMap.get(stock) ? '是' : '否'
+        },
+        tags: []
+      }
+    })
+    const dataset = {
+      id: 'ds-positions',
+      kind: 'table',
+      name: '持仓',
+      note: '由持仓页自动生成（含历史），请勿手改；最后一列是归档标识',
+      fields: [
+        { key: 'f_date', label: '日期', type: 'text', unit: '', options: [] },
+        { key: 'f_stock', label: '股票', type: 'text', unit: '', options: [] },
+        { key: 'f_side', label: '方向', type: 'text', unit: '', options: [] },
+        { key: 'f_price', label: '价格', type: 'number', unit: '', options: [] },
+        { key: 'f_qty', label: '数量', type: 'number', unit: '', options: [] },
+        { key: 'f_fee', label: '费用', type: 'number', unit: '', options: [] },
+        { key: 'f_qty_total', label: '累计数量', type: 'number', unit: '', options: [] },
+        { key: 'f_invest', label: '累计投入', type: 'number', unit: '', options: [] },
+        { key: 'f_cost', label: '累计成本', type: 'number', unit: '', options: [] },
+        { key: 'f_note', label: '备注', type: 'text', unit: '', options: [] },
+        { key: 'f_archived', label: '归档', type: 'text', unit: '', options: [] }
+      ],
+      derived: [],
+      rows
+    }
+    try {
+      dbSaveDataset(dataset)
+      return true
+    } catch {
+      return false
+    }
   }
 
   function buildPublishedValues() {
@@ -2160,6 +2779,7 @@ export function apply(ctx, config) {
 
     try {
       if (req.method === 'GET' && (suffix === '/state' || suffix === '/')) {
+        setTimeout(() => { try { syncPositionsDatasetIfChanged() } catch { /* ignore */ } }, 0)
         const published = buildPublishedValues()
         const stocks = state.stocks.map((s) => Object.assign({}, s, { published: published[s.name] || {} }))
         send(res, 200, { ok: true, dataDir, state: Object.assign({}, state, { stocks }) })
@@ -2409,6 +3029,7 @@ export function apply(ctx, config) {
         }
         state = action(state, isObject(body.payload) ? body.payload : {})
         persist(state)
+        setTimeout(() => { try { syncPositionsDatasetIfChanged() } catch { /* ignore */ } }, 0)
         send(res, 200, { ok: true, state })
         return
       }
@@ -2563,7 +3184,7 @@ export function apply(ctx, config) {
     try { dbRead.close() } catch { /* ignore */ }
   })
 
-  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio']
+  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg']
 
   function findFieldByLabel(dataset, label) {
     const key = str(label).trim()
@@ -2682,21 +3303,28 @@ export function apply(ctx, config) {
         const vols = rows.map((row) => numOf(row, step.source))
         if (mode === 'sameMinute') {
           const days = Math.max(1, Math.min(30, Math.round(num(step.days, 5))))
-          const minuteOf = (row) => {
+          const intradayIndex = new Array(rows.length)
+          let dayCount = 0
+          let currentDay = null
+          for (let i = 0; i < rows.length; i++) {
+            const day = dateOf(rows[i])
+            if (day !== currentDay) { currentDay = day; dayCount = 0 }
+            intradayIndex[i] = dayCount++
+          }
+          const minuteOf = (row, i) => {
             const raw = timeField ? String(row.values[timeField.key] || '') : ''
             const hit = raw.match(/(\d{1,2}:\d{2})/)
-            return hit ? hit[1].padStart(5, '0') : ''
+            return hit ? hit[1].padStart(5, '0') : 'bar' + intradayIndex[i]
           }
           const byMinute = new Map()
           for (let i = 0; i < rows.length; i++) {
             if (vols[i] === null) continue
-            const key = minuteOf(rows[i])
-            if (!key) continue
+            const key = minuteOf(rows[i], i)
             if (!byMinute.has(key)) byMinute.set(key, [])
             byMinute.get(key).push({ day: dateOf(rows[i]), vol: vols[i], index: i })
           }
           for (let i = 0; i < rows.length; i++) {
-            const key = minuteOf(rows[i])
+            const key = minuteOf(rows[i], i)
             const list = byMinute.get(key) || []
             const day = dateOf(rows[i])
             const prev = list.filter((x) => x.day < day).slice(-days)
@@ -2721,6 +3349,21 @@ export function apply(ctx, config) {
           }
         }
         added.push(str(step.out) || '量比')
+      } else if (op === 'volavg') {
+        const outField = ensureCalcField(dataset, str(step.out) || '量均', '')
+        const sourceKey = findFieldByLabel(dataset, step.source)
+        if (!sourceKey) throw bad('找不到列：' + step.source)
+        const period = Math.max(2, Math.min(240, Math.round(num(step.period, 20))))
+        const vols = rows.map((row) => numOf(row, step.source))
+        for (let i = 0; i < rows.length; i++) {
+          let out
+          if (i >= period) {
+            const prev = vols.slice(i - period, i).filter((v) => v !== null)
+            if (prev.length === period) out = Math.round((prev.reduce((a, b) => a + b, 0) / prev.length) * 100) / 100
+          }
+          rows[i].values[outField] = out
+        }
+        added.push(str(step.out) || '量均')
       }
     }
     return added
@@ -2736,15 +3379,39 @@ export function apply(ctx, config) {
     const priceField = str(payload?.priceField).trim()
     const fieldKeys = new Set((ds.fields || []).map((f) => f.key))
     if (!fieldKeys.has(priceField)) throw bad('价格列不存在')
-    const conditions = Array.isArray(payload?.conditions) ? payload.conditions.filter(isObject) : []
-    if (!conditions.length) throw bad('至少加一个条件')
-    for (const c of conditions) {
+    const conditions = Array.isArray(payload?.conditions) && payload.conditions.length
+      ? payload.conditions.filter(isObject)
+      : (card.conditions || []).filter(isObject)
+    const labelToKey = new Map((ds.fields || []).map((f) => [f.label, f.key]))
+    const resolved = conditions.map((c) => {
+      const field = str(c.field)
+      const refField = str(c.refField)
+      return Object.assign({}, c, {
+        field: labelToKey.get(field) || field,
+        refField: refField ? (labelToKey.get(refField) || refField) : ''
+      })
+    })
+    if (!resolved.length) throw bad('策略卡还没有结构化条件：先在卡片里加条件，或用 AI 解析')
+    for (const c of resolved) {
       if (!fieldKeys.has(str(c.field))) throw bad('条件列不存在：' + c.field)
       if (!['>', '<', '>=', '<=', '==', '!='].includes(str(c.op))) throw bad('不支持的运算符：' + c.op)
-      if (c.value === undefined || c.value === null || String(c.value).trim() === '') throw bad('条件缺比较值')
+      if (str(c.refField)) {
+        if (!fieldKeys.has(str(c.refField))) throw bad('比较列「' + c.refField + '」在表里找不到，请改成表里的列名（如 量均20），或换一张表')
+      } else if (c.value === undefined || c.value === null || String(c.value).trim() === '') {
+        throw bad('条件缺比较值')
+      }
     }
-    const holdDays = Math.max(1, Math.min(250, Math.round(num(payload?.holdDays, 5))))
+    const holdDays = Math.max(0, Math.min(250, Math.round(num(payload?.holdDays, 5))))
     const direction = str(payload?.direction) === 'sell' ? 'sell' : 'buy'
+    const stockField = str(payload?.stockField).trim()
+    const stockValue = str(payload?.stockValue).trim()
+    const rangeMode = ['all', 'date', 'rows'].includes(str(payload?.rangeMode)) ? str(payload?.rangeMode) : 'all'
+    const dateFrom = str(payload?.dateFrom).trim()
+    const dateTo = str(payload?.dateTo).trim()
+    const rowStart = Math.max(1, Math.round(num(payload?.rowStart, 1)))
+    const rowEnd = Math.max(rowStart, Math.round(num(payload?.rowEnd, 1000000)))
+    if (stockField && !fieldKeys.has(stockField)) throw bad('股票列不存在')
+    if (rangeMode === 'date' && !dateFrom && !dateTo) throw bad('时间范围要填起止日期')
 
     const rows = []
     for (const row of dbRead.prepare('SELECT date, values_json FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').iterate(datasetId)) {
@@ -2753,6 +3420,22 @@ export function apply(ctx, config) {
       rows.push({ date: row.date || '', values })
     }
     if (!rows.length) throw bad('数据集没有行')
+    // 先按股票 / 时间范围 / 行范围过滤（整段数据）
+    let scoped = rows
+    if (stockField && stockValue) {
+      scoped = scoped.filter((row) => String(row.values[stockField] || '').includes(stockValue))
+    }
+    if (rangeMode === 'date') {
+      scoped = scoped.filter((row) => {
+        if (!row.date) return true
+        if (dateFrom && row.date < dateFrom) return false
+        if (dateTo && row.date > dateTo) return false
+        return true
+      })
+    } else if (rangeMode === 'rows') {
+      scoped = scoped.slice(rowStart - 1, rowEnd)
+    }
+    if (!scoped.length) throw bad('筛选后没有数据')
     const priceOf = (r) => Number(r.values[priceField])
     const hits = []
     let signals = 0
@@ -2760,13 +3443,21 @@ export function apply(ctx, config) {
     const returns = []
     let best = null
     let worst = null
-    for (let i = 0; i < rows.length; i++) {
-      const r = rows[i]
+    for (let i = 0; i < scoped.length; i++) {
+      const r = scoped[i]
       let ok = true
-      for (const c of conditions) {
+      for (const c of resolved) {
         const raw = r.values[str(c.field)]
         const n = Number(raw)
-        const cmp = Number(c.value)
+        const refField = str(c.refField)
+        let cmp
+        if (refField) {
+          const factor = Number(c.refFactor)
+          const base = Number(r.values[refField])
+          cmp = base * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
+        } else {
+          cmp = Number(c.value)
+        }
         const useNum = Number.isFinite(n) && Number.isFinite(cmp)
         let res
         if (useNum) {
@@ -2778,7 +3469,7 @@ export function apply(ctx, config) {
           else res = n !== cmp
         } else {
           const a = String(raw === undefined ? '' : raw)
-          const b = String(c.value)
+          const b = refField ? String(r.values[refField] === undefined ? '' : r.values[refField]) : String(c.value)
           if (c.op === '==') res = a === b
           else if (c.op === '!=') res = a !== b
           else res = false
@@ -2786,10 +3477,10 @@ export function apply(ctx, config) {
         if (!res) { ok = false; break }
       }
       if (!ok) continue
-      const j = i + holdDays
-      if (j >= rows.length) continue
+      const j = holdDays === 0 ? scoped.length - 1 : i + holdDays
+      if (j >= scoped.length) continue
       const p0 = priceOf(r)
-      const p1 = priceOf(rows[j])
+      const p1 = priceOf(scoped[j])
       if (!Number.isFinite(p0) || !Number.isFinite(p1) || p0 <= 0) continue
       let ret = p1 / p0 - 1
       if (direction === 'sell') ret = -ret
@@ -2802,7 +3493,7 @@ export function apply(ctx, config) {
     }
     const summary = {
       mode: 'card',
-      rows: rows.length,
+      rows: scoped.length,
       signals,
       wins,
       winRate: signals ? wins / signals : 0,
@@ -2811,6 +3502,13 @@ export function apply(ctx, config) {
       worst: worst === null ? 0 : worst
     }
     const run = {
+      stockField,
+      stockValue,
+      rangeMode,
+      dateFrom,
+      dateTo,
+      rowStart,
+      rowEnd,
       id: 'bt-' + Date.now(),
       at: new Date().toISOString(),
       mode: 'card',
@@ -2818,13 +3516,314 @@ export function apply(ctx, config) {
       cardName: card.name,
       datasetId: ds.id,
       datasetName: ds.name,
-      rows: rows.length,
+      rows: scoped.length,
       holdDays,
       direction,
       priceField,
-      conditions: conditions.map((c) => ({ field: str(c.field), op: str(c.op), value: c.value })),
+      conditions: resolved.map((c) => ({ field: str(c.field), op: str(c.op), value: c.value, refField: str(c.refField), refFactor: Number(c.refFactor) || 1 })),
       summary,
       sample: hits
+    }
+    state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+    state.lastBacktest = run.id
+    return state
+  }
+
+  function runPairBacktest(state, payload) {
+    const datasetId = str(payload?.datasetId)
+    const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+    if (!ds) throw bad('找不到数据集')
+    const openCard = (state.cards || []).find((c) => c.id === str(payload?.pairOpenCardId))
+    const closeCard = (state.cards || []).find((c) => c.id === str(payload?.pairCloseCardId))
+    if (!openCard) throw bad('找不到开仓策略卡')
+    if (!closeCard) throw bad('找不到平仓策略卡')
+    const fields = Array.isArray(ds.fields) ? ds.fields : []
+    const fieldKeys = new Set(fields.map((f) => f.key))
+    const labelToKey = new Map(fields.map((f) => [f.label, f.key]))
+    const resolveConds = (list) => (Array.isArray(list) ? list.filter(isObject) : []).map((c) => {
+      const field = str(c.field)
+      const refField = str(c.refField)
+      return Object.assign({}, c, {
+        field: labelToKey.get(field) || field,
+        refField: refField ? (labelToKey.get(refField) || refField) : ''
+      })
+    }).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
+    const openConds = resolveConds(openCard.conditions)
+    const closeConds = resolveConds(closeCard.conditions)
+    if (!openConds.length) throw bad('开仓卡没有结构化条件')
+    if (!closeConds.length) throw bad('平仓卡没有结构化条件')
+    if (openConds.length !== (openCard.conditions || []).length) throw bad('开仓卡有条件列不在表里')
+    if (closeConds.length !== (closeCard.conditions || []).length) throw bad('平仓卡有条件列不在表里')
+
+    const priceField = str(payload?.priceField)
+    if (!priceField || !fieldKeys.has(priceField)) throw bad('价格列不对')
+    const stockField = str(payload?.stockField)
+    const stockValue = str(payload?.stockValue)
+    const rangeMode = ['all', 'date', 'rows'].includes(str(payload?.rangeMode)) ? str(payload.rangeMode) : 'all'
+    const holdMax = Math.max(0, Math.min(10000, Math.round(num(payload?.holdMax, 0))))
+
+    const rows = []
+    for (const row of dbRead.prepare('SELECT date, values_json FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').iterate(datasetId)) {
+      let values
+      try { values = JSON.parse(row.values_json) || {} } catch { values = {} }
+      rows.push({ date: row.date || '', values })
+    }
+    let scoped = rows
+    if (stockField && stockValue) scoped = scoped.filter((row) => String(row.values[stockField] || '').includes(stockValue))
+    if (rangeMode === 'date') {
+      const from = str(payload?.dateFrom)
+      const to = str(payload?.dateTo)
+      scoped = scoped.filter((row) => (!from || !row.date || row.date >= from) && (!to || !row.date || row.date <= to))
+    } else if (rangeMode === 'rows') {
+      const a = Math.max(1, Math.round(num(payload?.rowStart, 1)))
+      const b = Math.max(a, Math.round(num(payload?.rowEnd, 1000000)))
+      scoped = scoped.slice(a - 1, b)
+    }
+    if (scoped.length < 3) throw bad('筛选后数据太少')
+
+    const priceOf = (row) => Number(row.values[priceField])
+    const match = (row, conds) => conds.every((c) => {
+      const left = Number(row.values[c.field])
+      let right
+      if (c.refField) {
+        const factor = Number(c.refFactor)
+        right = Number(row.values[c.refField]) * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
+      } else {
+        right = Number(c.value)
+      }
+      if (!Number.isFinite(left) || !Number.isFinite(right)) {
+        const a = String(row.values[c.field] === undefined ? '' : row.values[c.field])
+        const b = c.refField ? String(row.values[c.refField] === undefined ? '' : row.values[c.refField]) : String(c.value)
+        if (c.op === '==') return a === b
+        if (c.op === '!=') return a !== b
+        return false
+      }
+      if (c.op === '>') return left > right
+      if (c.op === '<') return left < right
+      if (c.op === '>=') return left >= right
+      if (c.op === '<=') return left <= right
+      if (c.op === '==') return left === right
+      return left !== right
+    })
+
+    const trades = []
+    let i = 0
+    while (i < scoped.length - 2 && trades.length < 2000) {
+      if (!match(scoped[i], openConds)) { i += 1; continue }
+      const entryIdx = i + 1
+      if (entryIdx >= scoped.length) break
+      const entryPrice = priceOf(scoped[entryIdx])
+      if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
+      const lastIdx = scoped.length - 1
+      const limit = holdMax > 0 ? Math.min(lastIdx, entryIdx + holdMax) : lastIdx
+      let exitIdx = -1
+      for (let j = entryIdx + 1; j <= limit; j += 1) {
+        if (match(scoped[j], closeConds)) { exitIdx = Math.min(j + 1, lastIdx); break }
+      }
+      if (exitIdx < 0) exitIdx = limit
+      const exitPrice = priceOf(scoped[exitIdx])
+      if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
+      trades.push({
+        openDate: scoped[entryIdx].date,
+        openPrice: Math.round(entryPrice * 1000) / 1000,
+        closeDate: scoped[exitIdx].date,
+        closePrice: Math.round(exitPrice * 1000) / 1000,
+        bars: exitIdx - entryIdx,
+        ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000
+      })
+      i = exitIdx + 1
+    }
+    if (!trades.length) throw bad('没有出现完整的配对交易')
+
+    const rets = trades.map((t) => t.ret)
+    const wins = rets.filter((r) => r > 0).length
+    const summary = {
+      rows: scoped.length,
+      computed: trades.length,
+      trades: trades.length,
+      wins,
+      winRate: wins / trades.length,
+      avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length,
+      best: Math.max.apply(null, rets),
+      worst: Math.min.apply(null, rets),
+      avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length)
+    }
+    const run = {
+      id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
+      at: new Date().toISOString(),
+      mode: 'pair',
+      cardId: openCard.id,
+      cardName: openCard.name + ' → ' + closeCard.name,
+      pairOpenCardId: openCard.id,
+      pairCloseCardId: closeCard.id,
+      holdMax,
+      datasetId: ds.id,
+      datasetName: ds.name,
+      rows: scoped.length,
+      stockField,
+      stockValue,
+      rangeMode,
+      dateFrom: str(payload?.dateFrom),
+      dateTo: str(payload?.dateTo),
+      rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))),
+      rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
+      holdDays: holdMax || 0,
+      direction: 'buy',
+      priceField,
+      conditions: openConds,
+      summary,
+      sample: trades.slice(0, 50),
+      trades: trades.slice(0, 200)
+    }
+    state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+    state.lastBacktest = run.id
+    return state
+  }
+
+  function runCardStrategy(state, payload) {
+    const ds = dbLoadDatasets().find((d) => d.id === str(payload?.datasetId))
+    if (!ds) throw bad('找不到数据集')
+    const card = (state.cards || []).find((c) => c.id === str(payload?.cardId))
+    if (!card) throw bad('找不到策略卡')
+    const fields = Array.isArray(ds.fields) ? ds.fields : []
+    const fieldKeys = new Set(fields.map((f) => f.key))
+    const labelToKey = new Map(fields.map((f) => [f.label, f.key]))
+    const resolve = (list) => normalizeConditionList(list).map((c) => Object.assign({}, c, {
+      field: labelToKey.get(c.field) || c.field,
+      refField: c.refField ? (labelToKey.get(c.refField) || c.refField) : ''
+    })).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
+    const entry = resolve(card.conditions)
+    const exitC = resolve(card.exitConditions)
+    const filters = resolve(card.filters)
+    const stopC = resolve(card.stopConditions)
+    const isSellCard = card.action === 'sell'
+    if (!entry.length && !exitC.length) throw bad('这张卡还没有入场/出场信号，只有过滤不能回测')
+    if (entry.length !== (card.conditions || []).length) throw bad('入场条件有列不在表里')
+    if (exitC.length !== (card.exitConditions || []).length) throw bad('出场条件有列不在表里')
+    if (filters.length !== (card.filters || []).length) throw bad('过滤条件有列不在表里')
+
+    const priceField = str(payload?.priceField)
+    if (!priceField || !fieldKeys.has(priceField)) throw bad('价格列不对')
+    const holdDays = Math.max(0, Math.round(num(payload?.holdDays, card.holdDays || 30)))
+    const rows = []
+    for (const row of dbRead.prepare('SELECT date, values_json FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').iterate(ds.id)) {
+      let values
+      try { values = JSON.parse(row.values_json) || {} } catch { values = {} }
+      rows.push({ date: row.date || '', values })
+    }
+    let scoped = rows
+    const stockField = str(payload?.stockField)
+    const stockValue = str(payload?.stockValue)
+    if (stockField && stockValue) scoped = scoped.filter((row) => String(row.values[stockField] || '').includes(stockValue))
+    const rangeMode = ['all', 'date', 'rows'].includes(str(payload?.rangeMode)) ? str(payload.rangeMode) : 'all'
+    if (rangeMode === 'date') {
+      const from = str(payload?.dateFrom)
+      const to = str(payload?.dateTo)
+      scoped = scoped.filter((row) => (!from || !row.date || row.date >= from) && (!to || !row.date || row.date <= to))
+    } else if (rangeMode === 'rows') {
+      const a = Math.max(1, Math.round(num(payload?.rowStart, 1)))
+      const b = Math.max(a, Math.round(num(payload?.rowEnd, 1000000)))
+      scoped = scoped.slice(a - 1, b)
+    }
+    if (scoped.length < 3) throw bad('筛选后数据太少')
+
+    const priceOf = (row) => Number(row.values[priceField])
+    const matchCond = (row, c) => {
+      const left = Number(row.values[c.field])
+      let right
+      if (c.refField) {
+        const factor = Number(c.refFactor)
+        right = Number(row.values[c.refField]) * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
+      } else right = Number(c.value)
+      if (!Number.isFinite(left) || !Number.isFinite(right)) {
+        const a = String(row.values[c.field] === undefined ? '' : row.values[c.field])
+        const b = c.refField ? String(row.values[c.refField] === undefined ? '' : row.values[c.refField]) : String(c.value)
+        if (c.op === '==') return a === b
+        if (c.op === '!=') return a !== b
+        return false
+      }
+      if (c.op === '>') return left > right
+      if (c.op === '<') return left < right
+      if (c.op === '>=') return left >= right
+      if (c.op === '<=') return left <= right
+      if (c.op === '==') return left === right
+      return left !== right
+    }
+    const matchAll = (row, list) => list.every((c) => matchCond(row, c))
+    const passFilter = (row) => filters.every((c) => matchCond(row, c))
+
+    let trades = []
+    if (!isSellCard && entry.length && exitC.length) {
+      if (stopC.length !== (card.stopConditions || []).length) throw bad('兜底/止损条件有列不在表里')
+      let i = 0
+      while (i < scoped.length - 2 && trades.length < 2000) {
+        if (!matchAll(scoped[i], entry) || !passFilter(scoped[i])) { i += 1; continue }
+        const entryIdx = i + 1
+        if (entryIdx >= scoped.length) break
+        const entryPrice = priceOf(scoped[entryIdx])
+        if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
+        const lastIdx = scoped.length - 1
+        const limit = holdDays > 0 ? Math.min(lastIdx, entryIdx + holdDays) : lastIdx
+        let exitIdx = -1
+        let reason = 'maxHold'
+        for (let j = entryIdx + 1; j <= limit; j += 1) {
+          if (stopC.length && matchAll(scoped[j], stopC)) { exitIdx = Math.min(j + 1, lastIdx); reason = 'stop'; break }
+          if (matchAll(scoped[j], exitC)) { exitIdx = Math.min(j + 1, lastIdx); reason = 'exit'; break }
+        }
+        if (exitIdx < 0) { exitIdx = limit; reason = 'maxHold' }
+        const exitPrice = priceOf(scoped[exitIdx])
+        if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
+        trades.push({ openDate: scoped[entryIdx].date, openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closePrice: Math.round(exitPrice * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000, reason })
+        i = exitIdx + 1
+      }
+      if (!trades.length) throw bad('没有出现完整的配对交易')
+      const rets = trades.map((t) => t.ret)
+      const wins = rets.filter((r) => r > 0).length
+      const run = {
+        id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
+        at: new Date().toISOString(), mode: 'pair', cardId: card.id, cardName: card.name,
+        datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
+        stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
+        rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
+        holdDays, direction: 'buy', priceField, conditions: entry.concat(exitC),
+        summary: { rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length, avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets), avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length), stopExits: trades.filter((t) => t.reason === 'stop').length },
+        sample: trades.slice(0, 50), trades: trades.slice(0, 200)
+      }
+      state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+      state.lastBacktest = run.id
+      return state
+    }
+
+    const signalList = entry.length ? entry : exitC
+    const direction = isSellCard ? 'sell' : (entry.length ? 'buy' : 'sell')
+    let signals = 0
+    const samples = []
+    const rets = []
+    for (let i = 0; i < scoped.length - 1; i += 1) {
+      if (!matchAll(scoped[i], signalList) || (entry.length && !passFilter(scoped[i]))) continue
+      const baseIdx = i
+      const j = holdDays === 0 ? scoped.length - 1 : Math.min(scoped.length - 1, i + holdDays)
+      if (j <= baseIdx) continue
+      const p0 = priceOf(scoped[baseIdx])
+      const p1 = priceOf(scoped[j])
+      if (!Number.isFinite(p0) || !Number.isFinite(p1) || p0 <= 0) continue
+      let ret = p1 / p0 - 1
+      if (direction === 'sell') ret = -ret
+      signals += 1
+      rets.push(ret)
+      if (samples.length < 50) samples.push({ date: scoped[baseIdx].date, price: Math.round(p0 * 1000) / 1000, next: Math.round(p1 * 1000) / 1000, ret: Math.round(ret * 1000000) / 1000000 })
+    }
+    if (!signals) throw bad('没有触发信号')
+    const wins = rets.filter((r) => r > 0).length
+    const run = {
+      id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
+      at: new Date().toISOString(), mode: 'card', cardId: card.id, cardName: card.name,
+      datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
+      stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
+      rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
+      holdDays, direction, priceField, conditions: signalList,
+      summary: { rows: scoped.length, computed: signals, signals, wins, winRate: wins / signals, avgReturn: rets.reduce((a, b) => a + b, 0) / signals, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets) },
+      sample: samples
     }
     state.backtests = [run].concat(state.backtests || []).slice(0, 20)
     state.lastBacktest = run.id
@@ -2893,6 +3892,40 @@ export function apply(ctx, config) {
       return state
     },
 
+    saveDraft(state, payload) {
+      const raw = payload?.draft
+      if (!isObject(raw)) throw bad('草稿内容不对')
+      const id = str(raw.id).trim() || 'draft-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6)
+      const draft = {
+        id,
+        cardId: str(raw.cardId),
+        datasetId: str(raw.datasetId),
+        stockField: str(raw.stockField),
+        stockValue: str(raw.stockValue),
+        rangeMode: ['all', 'date', 'rows'].includes(str(raw.rangeMode)) ? str(raw.rangeMode) : 'all',
+        dateFrom: str(raw.dateFrom),
+        dateTo: str(raw.dateTo),
+        rowStart: Math.max(1, Math.round(num(raw.rowStart, 1))),
+        rowEnd: Math.max(1, Math.round(num(raw.rowEnd, 1000000))),
+        priceField: str(raw.priceField),
+        direction: str(raw.direction) === 'sell' ? 'sell' : 'buy',
+        holdDays: Math.max(0, Math.min(250, Math.round(num(raw.holdDays, 30)))),
+        pairOpenCardId: str(raw.pairOpenCardId),
+        pairCloseCardId: str(raw.pairCloseCardId),
+        conditions: Array.isArray(raw.conditions) ? raw.conditions.filter(isObject) : [],
+        savedAt: new Date().toISOString()
+      }
+      state.drafts = state.drafts || []
+      const index = state.drafts.findIndex((d) => d.id === id)
+      if (index >= 0) state.drafts[index] = draft
+      else state.drafts.push(draft)
+      return state
+    },
+    deleteDraft(state, payload) {
+      const id = str(payload?.id).trim()
+      state.drafts = (state.drafts || []).filter((d) => d.id !== id)
+      return state
+    },
     saveCard(state, payload) {
       const card = normalizeCard(payload?.card)
       if (!card) throw bad('策略卡名称不能为空')
@@ -2905,6 +3938,8 @@ export function apply(ctx, config) {
       const id = str(payload?.id).trim()
       state.cards = state.cards.filter((c) => c.id !== id)
       if (payload?.keepLogs !== true) state.logs = state.logs.filter((l) => l.cardId !== id)
+      state.backtests = (state.backtests || []).filter((r) => r.cardId !== id && r.pairOpenCardId !== id && r.pairCloseCardId !== id)
+      state.drafts = (state.drafts || []).filter((d) => d.cardId !== id)
       return state
     },
     saveLog(state, payload) {
@@ -3106,7 +4141,8 @@ export function apply(ctx, config) {
       return state
     },
     runBacktest(state, payload) {
-      if (str(payload?.cardId).trim()) return runCardBacktest(state, payload)
+      if (str(payload?.pairOpenCardId) && str(payload?.pairCloseCardId)) return runPairBacktest(state, payload)
+      if (str(payload?.cardId).trim()) return runCardStrategy(state, payload)
       const standardId = str(payload?.standardId).trim()
       const datasetId = str(payload?.datasetId).trim()
       const std = (state.standards || []).find((s) => s.id === standardId)
@@ -3276,6 +4312,57 @@ export function apply(ctx, config) {
       state.datasets = dbLoadDatasets({ withRows: false })
       return state
     },
+    async parseConditions(state, payload) {
+      const card = (state.cards || []).find((c) => c.id === str(payload?.cardId).trim())
+      if (!card) throw bad('找不到策略卡')
+      const ds = dbLoadDatasets({ withRows: false }).find((d) => d.id === str(payload?.datasetId).trim())
+      if (!ds) throw bad('找不到数据集')
+      const labels = (ds.fields || []).map((f) => f.label)
+      const prompt = [
+        '把下面这段交易条件翻译成结构化条件行。',
+        '可用列（必须原样使用）：' + JSON.stringify(labels),
+        '运算符只能是 > < >= <= == != 之一。',
+        '只输出 JSON 数组，不要解释：',
+        '[{"field":"列名","op":">","value":75}]',
+        '条件文字：' + (card.ifText || '')
+      ].join('\n')
+      const result = await askHarnessText(ctx, prompt)
+      if (!result.ok) throw bad(result.error || '模型不可用')
+      const match = String(result.text || '').match(/\[[\s\S]*\]/)
+      if (!match) throw bad('模型没有返回条件数组')
+      let list
+      try { list = JSON.parse(match[0]) } catch { throw bad('模型返回的不是合法 JSON') }
+      const ops = ['>', '<', '>=', '<=', '==', '!=']
+      const conditions = (Array.isArray(list) ? list : []).map((c) => ({
+        field: str(c?.field).trim(),
+        op: ops.includes(str(c?.op)) ? str(c.op) : '>',
+        value: c?.value === undefined ? '' : String(c.value)
+      })).filter((c) => labels.includes(c.field))
+      if (!conditions.length) throw bad('解析出来的列都不在表里')
+      state.parsedConditions = conditions
+      return state
+    },
+    applyColumn(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const step = {
+        op: str(payload?.op),
+        source: str(payload?.source),
+        amount: str(payload?.amount),
+        volume: str(payload?.volume),
+        unit: str(payload?.unit),
+        mode: str(payload?.mode),
+        days: num(payload?.days, 5),
+        period: num(payload?.period, 20),
+        out: str(payload?.out)
+      }
+      const added = applyRuleToDataset(ds, { logic: JSON.stringify({ steps: [step] }) })
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      state.lastRule = { datasetId: ds.id, added, at: new Date().toISOString() }
+      return state
+    },
     applyRule(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
       const ds = dbLoadDatasets().find((d) => d.id === datasetId)
@@ -3360,6 +4447,227 @@ export function apply(ctx, config) {
     }
   }
 
+  /* ---------------------------------------------------------------- AI 分析 */
+
+  const aiFile = join(dataDir, 'ai.json')
+  function loadAi() {
+    try {
+      return normalizeAiStore(JSON.parse(readFileSync(aiFile, 'utf8')))
+    } catch {
+      return normalizeAiStore({})
+    }
+  }
+  function persistAi(data) {
+    const tmp = aiFile + '.tmp'
+    writeFileSync(tmp, JSON.stringify(data, null, 2), 'utf8')
+    renameSync(tmp, aiFile)
+  }
+  let ai = loadAi()
+
+  const aiActions = {
+    async searchStock(state, payload) {
+      const q = str(payload?.q).trim().slice(0, 32)
+      if (!q) {
+        state.search = { q: '', results: [], at: new Date().toISOString() }
+        return state
+      }
+      let results = []
+      try {
+        results = await aiSearchStocks(q)
+      } catch (error) {
+        const err = new Error('搜索股票失败：' + (error?.message || error))
+        err.status = 502
+        throw err
+      }
+      state.search = { q, results, at: new Date().toISOString() }
+      return state
+    },
+
+    addStock(state, payload) {
+      const code = str(payload?.code).trim().slice(0, 12)
+      const name = str(payload?.name).trim().slice(0, 32)
+      const quoteId = str(payload?.quoteId).trim()
+      const market = str(payload?.market).trim().slice(0, 20)
+      if (!code || !name || !/^\d+\.[A-Za-z0-9]+$/.test(quoteId)) throw bad('先选择一只股票')
+      const existing = state.stocks.find((stock) => stock.quoteId === quoteId || stock.code === code)
+      if (existing) {
+        existing.name = name
+        if (market) existing.market = market
+        return state
+      }
+      if (state.stocks.length >= AI_MAX_STOCKS) throw bad('最多 ' + AI_MAX_STOCKS + ' 只，先删掉一些再加')
+      state.stocks.unshift({
+        id: aiNowId('ai'),
+        code,
+        name,
+        quoteId,
+        market,
+        createdAt: new Date().toISOString(),
+        messages: []
+      })
+      return state
+    },
+
+    removeStock(state, payload) {
+      const id = str(payload?.id).trim()
+      const next = state.stocks.filter((stock) => stock.id !== id)
+      if (next.length === state.stocks.length) throw bad('找不到这只股票')
+      state.stocks = next
+      return state
+    },
+
+    clearThread(state, payload) {
+      const stock = state.stocks.find((item) => item.id === str(payload?.id).trim())
+      if (!stock) throw bad('找不到这只股票')
+      stock.messages = []
+      return state
+    },
+
+    savePrompts(state, payload) {
+      const source = isObject(payload?.prompts) ? payload.prompts : {}
+      for (const key of Object.keys(AI_PERIODS)) {
+        if (source[key] === undefined) continue
+        const text = str(source[key]).trim()
+        state.prompts[key] = (text || AI_PROMPT_DEFAULTS[key]).slice(0, 2000)
+      }
+      return state
+    },
+
+    resetPrompts(state) {
+      state.prompts = Object.assign({}, AI_PROMPT_DEFAULTS)
+      return state
+    },
+
+    async analyze(state, payload) {
+      const stock = state.stocks.find((item) => item.id === str(payload?.id).trim())
+      if (!stock) throw bad('找不到这只股票')
+      const periodKey = aiPeriodKey(payload?.period)
+      const period = AI_PERIODS[periodKey]
+      const extra = str(payload?.text).trim().slice(0, 1000)
+      if (extra) {
+        pushAiMessage(stock, {
+          id: aiNowId(),
+          role: 'user',
+          period: '',
+          text: extra,
+          at: new Date().toISOString(),
+          failed: false,
+          snapshot: null
+        })
+      }
+      try {
+        const data = period.kind === 'minute'
+          ? await aiTrendsData(stock)
+          : await aiKlineData(stock, period)
+        const analysis = period.kind === 'minute' ? aiMinuteAnalysis(data) : aiKlineAnalysis(period, data)
+        const template = state.prompts[periodKey] || AI_PROMPT_DEFAULTS[periodKey]
+        const prompt = buildAiPrompt(stock, period, analysis, template, extra)
+        const result = await askHarnessText(ctx, prompt, { temperature: 0.3 })
+        if (!result.ok) throw new Error(result.error || '模型不可用')
+        const text = String(result.text || '').trim()
+        if (!text) throw new Error('模型没有返回内容')
+        pushAiMessage(stock, {
+          id: aiNowId(),
+          role: 'assistant',
+          period: periodKey,
+          text,
+          at: new Date().toISOString(),
+          failed: false,
+          snapshot: analysis.snapshot
+        })
+      } catch (error) {
+        pushAiMessage(stock, {
+          id: aiNowId(),
+          role: 'assistant',
+          period: periodKey,
+          text: '分析失败：' + (error?.message || error),
+          at: new Date().toISOString(),
+          failed: true,
+          snapshot: null
+        })
+      }
+      return state
+    },
+
+    async ask(state, payload) {
+      const stock = state.stocks.find((item) => item.id === str(payload?.id).trim())
+      if (!stock) throw bad('找不到这只股票')
+      const text = str(payload?.text).trim().slice(0, 1000)
+      if (!text) throw bad('先说一句想问什么')
+      const lastSnapshot = stock.messages.slice().reverse().find((message) => message.role === 'assistant' && message.snapshot)
+      if (!lastSnapshot) return aiActions.analyze(state, { id: stock.id, period: 'daily', text })
+      pushAiMessage(stock, {
+        id: aiNowId(),
+        role: 'user',
+        period: '',
+        text,
+        at: new Date().toISOString(),
+        failed: false,
+        snapshot: null
+      })
+      const transcript = stock.messages.slice(-8)
+        .map((message) => (message.role === 'user' ? '用户：' : '助手：') + message.text)
+        .join('\n')
+      try {
+        const result = await askHarnessText(ctx, buildAiFollowPrompt(stock, lastSnapshot.snapshot, transcript, text), { temperature: 0.3 })
+        if (!result.ok) throw new Error(result.error || '模型不可用')
+        const answer = String(result.text || '').trim()
+        if (!answer) throw new Error('模型没有返回内容')
+        pushAiMessage(stock, {
+          id: aiNowId(),
+          role: 'assistant',
+          period: '',
+          text: answer,
+          at: new Date().toISOString(),
+          failed: false,
+          snapshot: null
+        })
+      } catch (error) {
+        pushAiMessage(stock, {
+          id: aiNowId(),
+          role: 'assistant',
+          period: '',
+          text: '回答失败：' + (error?.message || error),
+          at: new Date().toISOString(),
+          failed: true,
+          snapshot: null
+        })
+      }
+      return state
+    }
+  }
+
+  async function aiHandler(req, res) {
+    if (!sameOrigin(req)) {
+      send(res, 403, { ok: false, error: '跨站请求被拒绝' })
+      return
+    }
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const suffix = url.pathname.slice(ROUTE_AI.length) || '/'
+    try {
+      if (req.method === 'GET' && (suffix === '/state' || suffix === '/')) {
+        send(res, 200, { ok: true, dataDir, ai })
+        return
+      }
+      if (req.method === 'POST' && suffix === '/action') {
+        const body = await readJson(req)
+        const action = aiActions[str(body?.type)]
+        if (!action) { send(res, 400, { ok: false, error: '未知操作' }); return }
+        ai = await action(ai, isObject(body.payload) ? body.payload : {})
+        persistAi(Object.assign({}, ai, { search: null }))
+        send(res, 200, { ok: true, ai })
+        return
+      }
+      send(res, 404, { ok: false, error: 'not found' })
+    } catch (error) {
+      const status = typeof error?.status === 'number' ? error.status : 500
+      if (status >= 500) ctx.logger?.warn?.('positions: ai ' + (error?.message ?? String(error)))
+      send(res, status, { ok: false, error: error?.message ?? 'internal error' })
+    }
+  }
+
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_AI, handler: aiHandler }))
+
   async function theoryHandler(req, res) {
     if (!sameOrigin(req)) { send(res, 403, { ok: false, error: '跨站请求被拒绝' }); return }
     const url = new URL(req.url || '/', 'http://127.0.0.1')
@@ -3379,7 +4687,7 @@ export function apply(ctx, config) {
         theory = await action(theory, isObject(body.payload) ? body.payload : {})
         theory.datasets = dbLoadDatasets({ withRows: false })
         theory.eval27 = eval27FromStandards(theory.standards)
-        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, dataFolder: '', aiDraft: null, netProbe: null, dataset: null }))
+        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
         send(res, 200, { ok: true, theory })
         return
       }
