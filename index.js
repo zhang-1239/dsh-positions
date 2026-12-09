@@ -2263,20 +2263,42 @@ function normalizeAiStore(raw) {
 }
 
 async function aiFetchJson(url) {
-  const controller = new AbortController()
-  const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+  const attempt = async () => {
+    const controller = new AbortController()
+    const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
+    try {
+      const res = await fetch(url, {
+        headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://quote.eastmoney.com/', accept: 'application/json' },
+        signal: controller.signal
+      })
+      if (!res.ok) throw new Error('HTTP ' + res.status)
+      return await res.json()
+    } finally {
+      clearTimeout(timer)
+    }
+  }
   try {
-    const res = await fetch(url, {
-      headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://quote.eastmoney.com/', accept: 'application/json' },
-      signal: controller.signal
-    })
-    if (!res.ok) throw new Error('HTTP ' + res.status)
-    return await res.json()
+    try {
+      return await attempt()
+    } catch (error) {
+      const code = String(error?.cause?.code || error?.cause?.errno || '')
+      if (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET') return await attempt()
+      throw error
+    }
   } catch (error) {
-    if (error && error.name === 'AbortError') throw new Error('行情接口超时（12 秒）')
-    throw error
-  } finally {
-    clearTimeout(timer)
+    if (error && error.name === 'AbortError') throw new Error('行情接口超时（12 秒）：网络慢或被拦截')
+    const code = String(error?.cause?.code || error?.cause?.errno || '')
+    let hint = ''
+    if (code === 'ENOTFOUND') hint = 'DNS 解析失败，检查网络/代理'
+    else if (code === 'ECONNREFUSED') hint = '连接被拒绝，检查代理/防火墙'
+    else if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') hint = '连接超时，检查网络/代理'
+    else if (code === 'ECONNRESET') hint = '连接被重置，可能被限流/拦截'
+    else if (code === 'UND_ERR_SOCKET') hint = '连接被对端关闭（已重试一次仍失败），稍后再试或检查代理'
+    else if (/^CERT_|SELF_SIGNED/.test(code)) hint = '证书校验失败，可能是公司代理拦截'
+    const message = code
+      ? '网络不通（' + code + '）' + (hint ? '：' + hint : '')
+      : '网络请求失败（' + (error?.message || String(error)) + '）'
+    throw new Error(message)
   }
 }
 
@@ -4535,6 +4557,17 @@ export function apply(ctx, config) {
 
     resetPrompts(state) {
       state.prompts = Object.assign({}, AI_PROMPT_DEFAULTS)
+      return state
+    },
+
+    async probe(state) {
+      const t0 = Date.now()
+      try {
+        await aiFetchJson('https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=1.600519&klt=101&fqt=1&lmt=5&end=20500101&fields1=f1,f2,f3&fields2=f51,f53')
+        state.netProbe = { ok: true, ms: Date.now() - t0, at: new Date().toISOString() }
+      } catch (e) {
+        state.netProbe = { ok: false, ms: Date.now() - t0, error: e.message, at: new Date().toISOString() }
+      }
       return state
     },
 

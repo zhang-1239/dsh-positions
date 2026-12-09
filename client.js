@@ -5962,7 +5962,20 @@ window.__ModuleLoader__.load({
                   stocks.length ? null : h('div', { style: { fontSize: 11, color: '#98a2b3', padding: '8px 2px', lineHeight: 1.7 } },
                     '点上面的按钮，输入代码或名称，选好后让 AI 分析。'),
                   h('div', { style: { marginTop: 'auto', paddingTop: 10, borderTop: '1px solid #eef1f6' } },
-                    h('button', { className: 'pos-link', onClick: openPrompts }, '分析提示词设置'))
+                    h('button', { className: 'pos-link', onClick: openPrompts }, '分析提示词设置'),
+                    h('button', {
+                      className: 'pos-link', style: { marginLeft: 10 },
+                      onClick: async () => {
+                        try {
+                          const r = await act('probe')
+                          const p = r && r.ai && r.ai.netProbe
+                          if (!p) { showToast('自检完成'); return }
+                          showToast(p.ok ? '网络正常（' + p.ms + 'ms）' : '网络异常：' + p.error)
+                        } catch (err) {
+                          showToast('自检失败：' + (err.message || err))
+                        }
+                      }
+                    }, '网络自检'))
                 ),
                 current
                   ? renderThread()
