@@ -386,6 +386,7 @@ try {
   const scan = await post('/theory/action', { type: 'scanDir', payload: { dir: filesDir } })
   assert.ok(scan.body.theory.lastScan.files.some((f) => f.name === 'test.csv'), '扫描应找到 csv')
   const created = await post('/theory/action', { type: 'createFileDataset', payload: { path: csvPath, name: '文件测试' } })
+  if (!created.body.theory) console.log('IMPORT ERR', JSON.stringify(created.body))
   const fileDs = created.body.theory.datasets.find((d) => d.name === '文件测试')
   assert.ok(fileDs, '应建出文件源数据集')
   assert.strictEqual(fileDs.fields.length, 3)
@@ -446,6 +447,34 @@ try {
   await post('/theory/action', { type: 'deleteDataset', payload: { id: dupList[0].id } })
   console.log('OK 去重：同路径多张表合并为一张')
   console.log('OK 文件源：扫描 / 建表 / 改文件后同步')
+
+  // 2c. 数据库页「选择文件导入」：浏览器选文件 → 落数据文件夹 → 建表
+  const pickedCsv = Buffer.from('时间,收盘,最低,总手\n2026-10-08 09:31,1,1,10\n2026-10-08 09:32,2,2,10\n', 'utf8')
+  const picked = await post('/theory/action', {
+    type: 'importPickedFile',
+    payload: { name: '选择导入.csv', data: 'data:text/csv;base64,' + pickedCsv.toString('base64') }
+  })
+  assert.ok(picked.status === 200 && picked.body.theory, '选择文件导入应成功：' + JSON.stringify(picked.body).slice(0, 200))
+  const pickedFolder = (await get('/theory/state')).body.theory.dataFolder
+  const pickedInfo = picked.body.theory.lastImport
+  assert.ok(pickedInfo && pickedInfo.path.indexOf(pickedFolder) === 0, '原文件应存进数据文件夹')
+  assert.ok(existsSync(pickedInfo.path), '原文件应落盘')
+  assert.ok(pickedInfo.datasetId, '应返回新建的表 id')
+  const pickedDs = (await post('/theory/action', { type: 'getDataset', payload: { id: pickedInfo.datasetId } })).body.theory.dataset
+  assert.strictEqual(pickedDs.rows.length, 2, '应导入 2 行')
+  assert.strictEqual(pickedDs.rows[0].date, '2026-10-08', '应从时间列解析出日期')
+  const picked2 = await post('/theory/action', {
+    type: 'importPickedFile',
+    payload: { name: '选择导入.csv', data: Buffer.from('时间,收盘,最低,总手\n2026-10-09 09:31,3,3,10\n', 'utf8').toString('base64') }
+  })
+  const sameName = picked2.body.theory.datasets.filter((d) => d.name === '选择导入.csv')
+  assert.strictEqual(sameName.length, 1, '同名文件再导不应多建表')
+  assert.strictEqual(sameName[0].id, pickedInfo.datasetId, '应复用同一张表')
+  assert.strictEqual(sameName[0].rowCount, 1, '行数应换成最新内容')
+  const pickedBad = await post('/theory/action', { type: 'importPickedFile', payload: { name: 'x.exe', data: 'AAAA' } })
+  assert.strictEqual(pickedBad.status, 400, '不支持的扩展名应报错')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: pickedInfo.datasetId } })
+  console.log('OK 选择文件导入：落数据文件夹 / 建表 / 同名覆盖 / 拒绝非法扩展名')
 
   // 2b. 字段输出 → 数据库 → 持仓表头
   await post('/theory/action', {

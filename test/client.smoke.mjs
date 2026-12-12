@@ -271,6 +271,21 @@ async function click(label) {
   tree = await render()
 }
 
+// 顶部大页签（持仓成本台 / 策略卡 / AI分析）与页面里的子页签可能重名，
+// 点理论库子页签时按 pos-theory-tab 样式找，避免点到大页签。
+function findTheoryTab(label) {
+  return findNode((n) => n.type === 'button' &&
+    String((n.props && n.props.className) || '').includes('pos-theory-tab') &&
+    texts(n).join('').trim() === label)
+}
+
+async function clickTheoryTab(label) {
+  const btn = findTheoryTab(label)
+  assert.ok(btn, '找不到子页签：' + label)
+  await btn.props.onClick()
+  tree = await render()
+}
+
 async function clickCardHeader(name) {
   let hit = null
   walk(tree, (n) => {
@@ -302,7 +317,7 @@ assert.ok(all.includes('理论页允许联网') && all.includes('持仓页允许
 await click('关闭')
 
 // 策略卡：统计口径
-await click('策略卡')
+await clickTheoryTab('策略卡')
 all = texts(tree).join('\n')
 assert.ok(all.includes('缩量反抽'), '应显示策略卡名')
 assert.ok(all.includes('均线'), '应显示策略卡自定义标签')
@@ -314,7 +329,7 @@ assert.ok(all.includes('最近 2026-12-01'), '应显示最近验证日期')
 assert.ok(!all.includes('(已删除)'), '策略卡视图不应出现孤儿日志')
 assert.ok(all.includes('卖出'), '策略卡应显示「卖出」状态标签')
 assert.ok(all.includes('全部 1') && all.includes('买入 0') && all.includes('等待 0'), '应有状态筛选与数量')
-const cardTab = findButton('策略卡')
+const cardTab = findTheoryTab('策略卡')
 assert.ok(String(cardTab.props.className).includes('pos-theory-tab'), '理论库页签应使用加大样式')
 console.log('OK 策略卡统计：验证 1 次 / 胜率 100%（1/1）/ 盈亏比 2.50 / 按计划 100% / 最近日期')
 console.log('OK 量化状态：卖出小点标签 + 全部/买入/卖出/等待 筛选')
@@ -473,7 +488,7 @@ assert.strictEqual(impBody.payload.standards[0].engine.combos[0].meaning, '导�
 assert.strictEqual(impBody.payload.standards[0].source.mode, 'import', '导入后来源应标为 import')
 console.log('OK 规则导入：粘贴 JSON → 校验 → 应用 → 保存（来源标 import）')
 
-await click('策略卡')
+await clickTheoryTab('策略卡')
 
 // 交易日志：孤儿日志不再隐藏，并新增阶段、盈亏比列
 await click('交易日志')
@@ -486,7 +501,7 @@ assert.ok(all.includes('1 条日志所属的策略卡已删除'), '应提示孤�
 console.log('OK 交易日志：阶段 / 盈亏比 / 孤儿日志提示')
 
 // 策略卡改为表格：行内展示标签/统计/操作
-await click('策略卡')
+await clickTheoryTab('策略卡')
 all = texts(tree).join('\n')
 assert.ok(all.includes('缩量反抽'), '表格应显示策略卡名')
 assert.ok(all.includes('信号测试-卖出'), '卖出卡应标「信号测试-卖出」')

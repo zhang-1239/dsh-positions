@@ -9,6 +9,12 @@
  * 没有联网、没有行情、没有遥测。
  */
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, statSync, unlinkSync, writeFileSync } from 'node:fs'
+import { setDefaultResultOrder } from 'node:dns'
+import http from 'node:http'
+import https from 'node:https'
+// 东方财富的部分 IPv6 节点会连上后立刻断开（ECONNRESET/UND_ERR_SOCKET），
+// 让本进程优先解析 IPv4，避免 fetch 默认优先走 v6。
+try { setDefaultResultOrder('ipv4first') } catch { /* ignore */ }
 import { DatabaseSync } from 'node:sqlite'
 import { spawn, spawnSync } from 'node:child_process'
 import { homedir, tmpdir } from 'node:os'
@@ -19,7 +25,7 @@ import seed from './seed.js'
 
 const ROUTE = '/positions'
 const ROUTE_THEORY = '/theory'
-const MAX_BODY_BYTES = 8 * 1024 * 1024
+const MAX_BODY_BYTES = 32 * 1024 * 1024
 const HERE = dirname(fileURLToPath(import.meta.url))
 
 export const inject = ['webServer', 'llm', 'agentDefaultModel', 'attachments']
@@ -398,12 +404,18 @@ function decodeTextBuffer(buffer) {
 
 function readTableFile(filePath) {
   const ext = extname(filePath).toLowerCase()
+  const buf = readFileSync(filePath)
+  const isZip = buf.length > 1 && buf[0] === 0x50 && buf[1] === 0x4b
+  const isOle = buf.length > 7 && buf[0] === 0xd0 && buf[1] === 0xcf
   let lines
-  if (ext === '.xlsx' || ext === '.xlsm') lines = parseXlsx(readFileSync(filePath))
-  else {
-    const buf = readFileSync(filePath)
+  if ((ext === '.xlsx' || ext === '.xlsm') && isZip) {
+    lines = parseXlsx(buf)
+  } else if (isOle) {
+    throw bad('这是旧版 .xls 格式，请在 Excel/同花顺里另存为 .xlsx 或 .csv 再导入')
+  } else {
+    // 扩展名写成 .xlsx、实际是 CSV/TSV 的情况（同花顺常见），按文本解析
     const text = decodeTextBuffer(buf).replace(/^\uFEFF/, '')
-    lines = text.split(/\r?\n/).filter((l) => l.trim())
+    lines = text.replace(/\r\n?/g, '\n').split('\n').filter((l) => l.trim())
   }
   if (!lines.length) throw bad('文件是空的')
   const delimiter = lines[0].includes('\t') ? '\t' : ','
@@ -433,18 +445,21 @@ function numericCell(value) {
   return Number.isFinite(n) ? n : null
 }
 
+// 从「时间/日期」列解析 as-of 日期（YYYY-MM-DD），解析不到返回空串
+function dateFromTableCells(header, cells) {
+  const timeIndex = (header || []).findIndex((h) => /时间|日期/.test(h))
+  const raw = timeIndex >= 0 ? String((cells || [])[timeIndex] || '') : ''
+  const hit = raw.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/)
+  return hit ? hit[1] + '-' + String(hit[2]).padStart(2, '0') + '-' + String(hit[3]).padStart(2, '0') : ''
+}
+
 function datasetFromTable(filePath, name, table) {
   const fields = table.header.map((label, i) => {
     const values = table.rows.map((r) => r[i]).filter((v) => v !== undefined && v !== '')
     const numeric = values.length > 0 && values.every((v) => numericCell(v) !== null)
     return { key: 'f' + (i + 1), label: label || ('列' + (i + 1)), type: numeric ? 'number' : 'text', unit: '', options: [] }
   })
-  const timeIndex = table.header.findIndex((h) => /时间|日期/.test(h))
-  const dateOfCells = (cells) => {
-    const raw = timeIndex >= 0 ? String(cells[timeIndex] || '') : ''
-    const hit = raw.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/)
-    return hit ? hit[1] + '-' + String(hit[2]).padStart(2, '0') + '-' + String(hit[3]).padStart(2, '0') : ''
-  }
+  const dateOfCells = (cells) => dateFromTableCells(table.header, cells)
   const rows = table.rows.map((cells) => {
     const values = {}
     fields.forEach((f, i) => {
@@ -2263,37 +2278,49 @@ function normalizeAiStore(raw) {
 }
 
 async function aiFetchJson(url) {
-  const attempt = async () => {
-    const controller = new AbortController()
-    const timer = setTimeout(() => controller.abort(), AI_TIMEOUT_MS)
-    try {
-      const res = await fetch(url, {
-        headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://quote.eastmoney.com/', accept: 'application/json' },
-        signal: controller.signal
+  const attempt = () => new Promise((resolve, reject) => {
+    const lib = url.startsWith('http:') ? http : https
+    const req = lib.get(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://quote.eastmoney.com/', accept: 'application/json' },
+      timeout: AI_TIMEOUT_MS
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume()
+        resolve(aiFetchJson(new URL(res.headers.location, url).toString()))
+        return
+      }
+      if (res.statusCode !== 200) { res.resume(); reject(Object.assign(new Error('HTTP ' + res.statusCode), { code: 'HTTP_' + res.statusCode })); return }
+      let data = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => { data += chunk })
+      res.on('end', () => {
+        try { resolve(JSON.parse(data)) } catch { reject(new Error('行情接口返回的不是 JSON')) }
       })
-      if (!res.ok) throw new Error('HTTP ' + res.status)
-      return await res.json()
-    } finally {
-      clearTimeout(timer)
-    }
-  }
+    })
+    req.on('timeout', () => req.destroy(Object.assign(new Error('timeout'), { code: 'ETIMEDOUT' })))
+    req.on('error', reject)
+  })
   try {
-    try {
-      return await attempt()
-    } catch (error) {
-      const code = String(error?.cause?.code || error?.cause?.errno || '')
-      if (code === 'UND_ERR_SOCKET' || code === 'ECONNRESET') return await attempt()
-      throw error
+    let lastError = null
+    for (let i = 0; i < 3; i += 1) {
+      try {
+        return await attempt()
+      } catch (error) {
+        lastError = error
+        const code = String(error?.code || error?.cause?.code || '')
+        if (!['ECONNRESET', 'ETIMEDOUT', 'ECONNABORTED', 'EPIPE', 'UND_ERR_SOCKET'].includes(code)) throw error
+        await new Promise((resolve) => setTimeout(resolve, 120 * (i + 1)))
+      }
     }
+    throw lastError
   } catch (error) {
-    if (error && error.name === 'AbortError') throw new Error('行情接口超时（12 秒）：网络慢或被拦截')
-    const code = String(error?.cause?.code || error?.cause?.errno || '')
+    const code = String(error?.code || error?.cause?.code || '')
     let hint = ''
     if (code === 'ENOTFOUND') hint = 'DNS 解析失败，检查网络/代理'
     else if (code === 'ECONNREFUSED') hint = '连接被拒绝，检查代理/防火墙'
-    else if (code === 'ETIMEDOUT' || code === 'UND_ERR_CONNECT_TIMEOUT') hint = '连接超时，检查网络/代理'
-    else if (code === 'ECONNRESET') hint = '连接被重置，可能被限流/拦截'
-    else if (code === 'UND_ERR_SOCKET') hint = '连接被对端关闭（已重试一次仍失败），稍后再试或检查代理'
+    else if (code === 'ETIMEDOUT') hint = '连接超时，检查网络/代理'
+    else if (code === 'ECONNRESET') hint = '连接被重置（已重试 3 次），可能被限流/拦截'
+    else if (code === 'UND_ERR_SOCKET') hint = '连接被对端关闭（已重试 3 次），稍后再试或检查代理'
     else if (/^CERT_|SELF_SIGNED/.test(code)) hint = '证书校验失败，可能是公司代理拦截'
     const message = code
       ? '网络不通（' + code + '）' + (hint ? '：' + hint : '')
@@ -3206,7 +3233,7 @@ export function apply(ctx, config) {
     try { dbRead.close() } catch { /* ignore */ }
   })
 
-  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg']
+  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback']
 
   function findFieldByLabel(dataset, label) {
     const key = str(label).trim()
@@ -3254,6 +3281,7 @@ export function apply(ctx, config) {
         let sumAmount = 0
         let sumVolume = 0
         let currentDay = null
+        const closeKey = findFieldByLabel(dataset, step.close || '收盘')
         for (const row of rows) {
           const day = dateOf(row)
           if (day !== currentDay) { currentDay = day; sumAmount = 0; sumVolume = 0 }
@@ -3261,7 +3289,16 @@ export function apply(ctx, config) {
           const volume = numOf(row, step.volume)
           if (amount !== null) sumAmount += amount
           if (volume !== null) sumVolume += volume * unit
-          row.values[outField] = sumVolume > 0 ? Math.round((sumAmount / sumVolume) * 1000) / 1000 : undefined
+          let value = sumVolume > 0 ? sumAmount / sumVolume : null
+          if (value !== null && closeKey) {
+            const close = numOf(row, step.close || '收盘')
+            if (close && value > 0) {
+              // 金额单位可能是元/千元/万元，用收盘价校准
+              if (value < close * 0.05) value *= 10000
+              else if (value > close * 20) value /= 10000
+            }
+          }
+          row.values[outField] = value === null ? undefined : Math.round(value * 1000) / 1000
         }
         added.push(str(step.out) || '均价线')
       } else if (op === 'rsi') {
@@ -3371,6 +3408,101 @@ export function apply(ctx, config) {
           }
         }
         added.push(str(step.out) || '量比')
+      } else if (op === 'timefix') {
+        const srcField = findFieldByLabel(dataset, step.source || '时间')
+        if (!srcField) throw bad('找不到时间列')
+        const srcKey = srcField.key
+        const period = [1, 5, 15, 30, 60].includes(Number(step.period)) ? Number(step.period) : 1
+        const hk = str(step.mode) === 'hk'
+        const morningEnd = hk ? 12 * 60 : 11 * 60 + 30
+        const afternoonStart = hk ? 13 * 60 : 13 * 60
+        const afternoonEnd = hk ? 16 * 60 : 15 * 60
+        const dayCount = new Map()
+        const fmt = (mins) => String(Math.floor(mins / 60)).padStart(2, '0') + ':' + String(mins % 60).padStart(2, '0')
+        for (const row of rows) {
+          const day = dateOf(row)
+          if (!day) continue
+          const k = dayCount.get(day) || 0
+          dayCount.set(day, k + 1)
+          let mins = 9 * 60 + 30 + k * period
+          if (mins >= morningEnd) mins += afternoonStart - morningEnd
+          if (mins > afternoonEnd) continue
+          row.values[srcKey] = day + ' ' + fmt(mins)
+        }
+        added.push('时间')
+      } else if (op === 'minuteindex') {
+        const outField = ensureCalcField(dataset, str(step.out) || '分钟号', '')
+        const dayCount = new Map()
+        for (const row of rows) {
+          const day = dateOf(row)
+          const k = (dayCount.get(day) || 0) + 1
+          dayCount.set(day, k)
+          row.values[outField] = k
+        }
+        added.push(str(step.out) || '分钟号')
+      } else if (op === 'ma') {
+        const period = Math.max(2, Math.min(240, Math.round(num(step.period, 5))))
+        const outField = ensureCalcField(dataset, str(step.out) || ('MA' + period), '')
+        const sourceKey = findFieldByLabel(dataset, step.source || '收盘')
+        if (!sourceKey) throw bad('找不到列：' + (step.source || '收盘'))
+        const vals = rows.map((row) => numOf(row, step.source || '收盘'))
+        for (let i = 0; i < rows.length; i++) {
+          let out
+          if (i >= period - 1) {
+            const slice = vals.slice(i - period + 1, i + 1)
+            if (slice.every((v) => v !== null)) out = Math.round((slice.reduce((a, b) => a + b, 0) / period) * 1000) / 1000
+          }
+          rows[i].values[outField] = out
+        }
+        added.push(str(step.out) || ('MA' + period))
+      } else if (op === 'openchg') {
+        const outField = ensureCalcField(dataset, str(step.out) || '每日开涨幅', '')
+        const openKey = findFieldByLabel(dataset, step.source || '开盘')
+        const closeKey = findFieldByLabel(dataset, step.target || '收盘')
+        if (!openKey || !closeKey) throw bad('找不到开盘/收盘列')
+        for (const row of rows) {
+          const o = numOf(row, step.source || '开盘')
+          const c = numOf(row, step.target || '收盘')
+          row.values[outField] = o && c !== null ? Math.round(((c - o) / o) * 10000) / 100 : undefined
+        }
+        added.push(str(step.out) || '每日开涨幅')
+      } else if (op === 'pullback') {
+        const outField = ensureCalcField(dataset, str(step.out) || '回踩拐头', '')
+        const vwapField = findFieldByLabel(dataset, step.vwap || '均价线')
+        const lowField = findFieldByLabel(dataset, step.low || '最低')
+        const closeField = findFieldByLabel(dataset, step.source || '收盘')
+        const openField = findFieldByLabel(dataset, step.open || '开盘')
+        if (!vwapField || !lowField || !closeField || !openField) throw bad('回踩拐头需要 均价线/最低/收盘/开盘 四列')
+        const vwapKey = vwapField.key
+        const lowKey = lowField.key
+        const closeKey = closeField.key
+        const openKey = openField.key
+        const band = Math.max(0, Math.min(0.05, num(step.band, 0.002)))
+        const prior = Math.max(0, Math.min(20, Math.round(num(step.prior, 3))))
+        const vwapOf = (row) => Number(row.values[vwapKey])
+        const closeOf = (row) => Number(row.values[closeKey])
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i]
+          const low = Number(row.values[lowKey])
+          const close = closeOf(row)
+          const open = Number(row.values[openKey])
+          const vwap = vwapOf(row)
+          let ok = Number.isFinite(low) && Number.isFinite(close) && Number.isFinite(open) && Number.isFinite(vwap) && vwap > 0
+            && low >= vwap
+            && low <= vwap * (1 + band)
+            && close > open
+          if (ok && prior > 0) {
+            for (let k = 1; k <= prior; k += 1) {
+              const prev = rows[i - k]
+              if (!prev) { ok = false; break }
+              const pc = closeOf(prev)
+              const pv = vwapOf(prev)
+              if (!Number.isFinite(pc) || !Number.isFinite(pv) || pc <= pv) { ok = false; break }
+            }
+          }
+          row.values[outField] = ok ? 1 : 0
+        }
+        added.push(str(step.out) || '回踩拐头')
       } else if (op === 'volavg') {
         const outField = ensureCalcField(dataset, str(step.out) || '量均', '')
         const sourceKey = findFieldByLabel(dataset, step.source)
@@ -3710,10 +3842,25 @@ export function apply(ctx, config) {
     const fields = Array.isArray(ds.fields) ? ds.fields : []
     const fieldKeys = new Set(fields.map((f) => f.key))
     const labelToKey = new Map(fields.map((f) => [f.label, f.key]))
-    const resolve = (list) => normalizeConditionList(list).map((c) => Object.assign({}, c, {
-      field: labelToKey.get(c.field) || c.field,
-      refField: c.refField ? (labelToKey.get(c.refField) || c.refField) : ''
-    })).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
+    const resolve = (list) => normalizeConditionList(list).map((c) => {
+      let value = c.value
+      let refField = c.refField
+      // 兼容用户填反：数字填到了「比较列」
+      if (refField && !String(value).trim() && Number.isFinite(Number(refField))) {
+        value = refField
+        refField = ''
+      }
+      // 兼容用户填反：列名填到了「比较值」
+      if (!refField && value && !Number.isFinite(Number(value))) {
+        const asField = labelToKey.get(value) || (fieldKeys.has(value) ? value : '')
+        if (asField) { refField = asField; value = '' }
+      }
+      return Object.assign({}, c, {
+        field: labelToKey.get(c.field) || c.field,
+        refField: refField ? (labelToKey.get(refField) || refField) : '',
+        value
+      })
+    }).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
     const entry = resolve(card.conditions)
     const exitC = resolve(card.exitConditions)
     const filters = resolve(card.filters)
@@ -4282,9 +4429,10 @@ export function apply(ctx, config) {
               if (v === undefined || v === '') return
               values[f.key] = f.type === 'number' ? Number(v) : v
             })
-            return { id: newRowId(), date: '', values, tags: [] }
+            return { id: newRowId(), date: dateFromTableCells(table.header, cells), values, tags: [] }
           })
           existing.fileSource.syncedAt = new Date().toISOString()
+          existing.fileSource.header = table.header
           dbSaveDataset(existing)
           state.datasets = dbLoadDatasets()
           state.lastScan = null
@@ -4298,6 +4446,32 @@ export function apply(ctx, config) {
       state.datasets = dbLoadDatasets()
       state.lastScan = null
       return state
+    },
+    // 数据库页「选择文件导入」：浏览器选好文件后把内容（base64）发过来，
+    // 服务端存进固定数据文件夹，再走和「扫描 → 导入」完全相同的建表逻辑。
+    importPickedFile(state, payload) {
+      const rawName = str(payload?.name).trim()
+      const name = basename(rawName.replace(/\\/g, '/')).trim()
+      if (!name) throw bad('缺少文件名')
+      if (!/\.(csv|tsv|txt|xlsx|xlsm)$/i.test(name)) throw bad('只支持 CSV / TSV / TXT / XLSX：' + name)
+      const b64 = str(payload?.data).replace(/^data:[^,]*,/, '')
+      if (!b64) throw bad('没有读到文件内容：' + name)
+      const buf = Buffer.from(b64, 'base64')
+      if (!buf.length) throw bad('文件是空的：' + name)
+      if (buf.length > 20 * 1024 * 1024) throw bad('文件太大（' + (buf.length / 1048576).toFixed(1) + 'MB，上限 20MB）：' + name)
+      if (!existsSync(dataFolder)) mkdirSync(dataFolder, { recursive: true })
+      // 同名文件再导一次 = 覆盖原文件（和「同步文件」一致），不产生一堆 xxx-2
+      const known = dbLoadDatasets({ withRows: false }).find((d) => d.fileSource && basename(d.fileSource.path) === name)
+      let target = known ? known.fileSource.path : join(dataFolder, name)
+      let same = false
+      try { same = existsSync(target) && readFileSync(target).equals(buf) } catch { same = false }
+      if (!same) {
+        try { writeFileSync(target, buf) } catch (error) { throw bad('写入数据文件夹失败：' + (error?.message || error)) }
+      }
+      const next = theoryActions.createFileDataset(state, { path: target, name })
+      const created = (next.datasets || []).find((d) => d.fileSource && d.fileSource.path === target)
+      next.lastImport = { path: target, name: created ? created.name : name, datasetId: created ? created.id : '', at: new Date().toISOString() }
+      return next
     },
     refreshDatasets(state) {
       state.datasets = dbLoadDatasets({ withRows: false })
@@ -4377,6 +4551,12 @@ export function apply(ctx, config) {
         mode: str(payload?.mode),
         days: num(payload?.days, 5),
         period: num(payload?.period, 20),
+        target: str(payload?.target),
+        vwap: str(payload?.vwap),
+        low: str(payload?.low),
+        open: str(payload?.open),
+        band: num(payload?.band, 0.002),
+        prior: num(payload?.prior, 3),
         out: str(payload?.out)
       }
       const added = applyRuleToDataset(ds, { logic: JSON.stringify({ steps: [step] }) })
@@ -4487,6 +4667,17 @@ export function apply(ctx, config) {
   let ai = loadAi()
 
   const aiActions = {
+    moveStock(state, payload) {
+      const id = str(payload?.id).trim()
+      const to = Math.max(0, Math.round(num(payload?.to, 0)))
+      const from = (state.stocks || []).findIndex((s) => s.id === id)
+      if (from < 0) throw bad('找不到这只股票')
+      const list = state.stocks.slice()
+      const [item] = list.splice(from, 1)
+      list.splice(Math.min(to, list.length), 0, item)
+      state.stocks = list
+      return state
+    },
     async searchStock(state, payload) {
       const q = str(payload?.q).trim().slice(0, 32)
       if (!q) {
@@ -4720,7 +4911,7 @@ export function apply(ctx, config) {
         theory = await action(theory, isObject(body.payload) ? body.payload : {})
         theory.datasets = dbLoadDatasets({ withRows: false })
         theory.eval27 = eval27FromStandards(theory.standards)
-        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
+        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
         send(res, 200, { ok: true, theory })
         return
       }
