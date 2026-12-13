@@ -27,8 +27,13 @@ const ROUTE = '/positions'
 const ROUTE_THEORY = '/theory'
 const MAX_BODY_BYTES = 32 * 1024 * 1024
 const HERE = dirname(fileURLToPath(import.meta.url))
+// 「持仓」表是持仓成本台的只读镜像：不能删、不能直接改（每次持仓变动会整表重建）
+const POSITIONS_LOCKED = '「持仓」表由持仓成本台自动生成：数据跟着持仓页走，不能直接改或删；改数据请回持仓页记一笔，改表头请用持仓页的「表头管理」'
 
 export const inject = ['webServer', 'llm', 'agentDefaultModel', 'attachments']
+
+// 给测试用（不改运行时行为）
+export const __test = { buildAiPrompt, normalizeOutputSections, tradeTimeOf, evalStockExpr, stockCalcVars }
 
 /* ------------------------------------------------------------------ 数据目录 */
 
@@ -97,6 +102,7 @@ function normalizeStock(raw) {
   if (!isObject(raw) || !str(raw.name).trim()) return null
   return {
     name: str(raw.name).trim(),
+    code: str(raw.code).replace(/\D/g, '').slice(0, 8),
     group: str(raw.group).trim(),
     price: Math.max(0, num(raw.price)),
     dayPnl: num(raw.dayPnl),
@@ -229,6 +235,19 @@ function normalizeState(raw) {
   const groupOrder = Array.isArray(state.groupOrder) ? state.groupOrder.map((g) => str(g).trim()).filter(Boolean) : []
   let columns = Array.isArray(state.columns) ? state.columns.map(normalizeColumn).filter(Boolean) : []
   if (columns.length === 0) columns = DEFAULT_COLUMNS.map((c) => Object.assign({}, c))
+  const positionsFields = Array.isArray(state.positionsFields)
+    ? state.positionsFields.filter(isObject).map((f, i) => ({
+        key: /^pf-[A-Za-z0-9_-]{1,24}$/.test(str(f.key)) ? str(f.key) : 'pf-' + (i + 1),
+        label: str(f.label).slice(0, 20),
+        desc: str(f.desc).slice(0, 300),
+        formula: str(f.formula).slice(0, 300),
+        expr: str(f.expr).slice(0, 200),
+        unit: str(f.unit).slice(0, 6),
+        history: Array.isArray(f.history)
+          ? f.history.filter(isObject).map((h) => ({ at: str(h.at), text: str(h.text).slice(0, 200) })).filter((h) => h.text).slice(-20)
+          : []
+      })).filter((f) => f.label).slice(0, 20)
+    : []
   if (!columns.some((c) => c.key === 'note')) {
     const costIndex = columns.findIndex((c) => c.key === 'cost')
     const noteColumn = { key: 'note', label: '备注', builtin: true }
@@ -263,6 +282,7 @@ function normalizeState(raw) {
     groupOrder,
     charts,
     columns,
+    positionsFields,
     feeRules: rules,
     activeFeeRule,
     feeRate: num(state.feeRate) > 0 ? num(state.feeRate) : 0.0003,
@@ -453,6 +473,106 @@ function dateFromTableCells(header, cells) {
   return hit ? hit[1] + '-' + String(hit[2]).padStart(2, '0') + '-' + String(hit[3]).padStart(2, '0') : ''
 }
 
+// 交易时间：优先用「时间」列里的时分；同花顺导出常常只有「2026-10-12,一」这种日期+星期，
+// 这时优先用「分钟号」列，没有分钟号就按当天第几根 K 线（row.ordinal）推算 HH:MM
+function tradeTimeOf(row, timeField, minuteField) {
+  const raw = timeField ? String(row.values[timeField.key] || '') : ''
+  if (/\d{1,2}:\d{2}/.test(raw)) return raw
+  const day = String(row.date || raw.slice(0, 10) || '').slice(0, 10)
+  if (!day) return raw
+  let n = minuteField ? Number(row.values[minuteField.key]) : NaN
+  if (!Number.isFinite(n) || n <= 0) n = Number(row.ordinal)
+  if (!Number.isFinite(n) || n <= 0) return raw || day
+  const p = (x) => String(Math.floor(x / 60)).padStart(2, '0') + ':' + String(x % 60).padStart(2, '0')
+  const idx = Math.round(n) - 1
+  const mins = idx < 120 ? 9 * 60 + 30 + idx : 13 * 60 + (idx - 120)
+  return day + ' ' + p(mins)
+}
+
+// 自定义字段的计算规则：只支持 + - * / 和括号、数字、变量名（中文变量也行）
+function evalStockExpr(expr, vars) {
+  const tokens = String(expr || '').match(/[\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_]*|\d+(?:\.\d+)?|[+\-*/()]/g)
+  if (!tokens || !tokens.length) return null
+  let pos = 0
+  const peek = () => tokens[pos]
+  const take = () => tokens[pos++]
+  const parseExpr = () => {
+    let v = parseTerm()
+    while (peek() === '+' || peek() === '-') {
+      const op = take()
+      const r = parseTerm()
+      v = op === '+' ? v + r : v - r
+    }
+    return v
+  }
+  const parseTerm = () => {
+    let v = parseFactor()
+    while (peek() === '*' || peek() === '/') {
+      const op = take()
+      const r = parseFactor()
+      v = op === '*' ? v * r : (r === 0 ? NaN : v / r)
+    }
+    return v
+  }
+  const parseFactor = () => {
+    const t = take()
+    if (t === undefined) return NaN
+    if (t === '(') {
+      const v = parseExpr()
+      if (take() !== ')') return NaN
+      return v
+    }
+    if (t === '-') return -parseFactor()
+    if (t === '+') return parseFactor()
+    if (/^\d/.test(t)) return Number(t)
+    const v = Number(vars ? vars[t] : NaN)
+    return Number.isFinite(v) ? v : NaN
+  }
+  const out = parseExpr()
+  if (pos !== tokens.length) return null
+  return Number.isFinite(out) ? Math.round(out * 10000) / 10000 : null
+}
+
+// 每只股票能用的变量（按全部成交重放出最新累计）
+function stockCalcVars(stock) {
+  let qty = 0
+  let invest = 0
+  for (const r of (stock && stock.records) || []) {
+    const price = Number(r.price) || 0
+    const q = Number(r.qty) || 0
+    const fee = Number(r.fee) || 0
+    if (r.side === '买入') { qty += q; invest += price * q + fee }
+    else if (r.side === '卖出') { qty -= q; invest -= price * q - fee }
+    else { invest += Number(r.amount) || 0 }
+  }
+  const price = Number(stock && stock.price) || 0
+  const cost = qty > 0 ? invest / qty : 0
+  const market = price * qty
+  const profit = market - invest
+  return {
+    现价: price,
+    数量: qty,
+    累计数量: qty,
+    累计投入: Math.round(invest * 100) / 100,
+    累计成本: Math.round(cost * 1000) / 1000,
+    市值: Math.round(market * 100) / 100,
+    盈亏: Math.round(profit * 100) / 100,
+    收益率: invest > 0 ? Math.round((profit / invest) * 10000) / 100 : 0
+  }
+}
+
+// 给每根 K 线标上「当天第几根」（分钟号缺值时用它推时间）
+function addRowOrdinals(rows) {
+  const count = new Map()
+  for (const row of rows || []) {
+    const day = String(row.date || '').slice(0, 10)
+    const k = (count.get(day) || 0) + 1
+    count.set(day, k)
+    row.ordinal = k
+  }
+  return rows
+}
+
 function datasetFromTable(filePath, name, table) {
   const fields = table.header.map((label, i) => {
     const values = table.rows.map((r) => r[i]).filter((v) => v !== undefined && v !== '')
@@ -638,6 +758,101 @@ const actions = {
     return state
   },
 
+  // 数据库「持仓」表的自定义字段：存在持仓 state 上，镜像表重建时会带上（值取每只股票的 fields）
+  addPositionsField(state, payload) {
+    const label = str(payload?.label).trim().slice(0, 20)
+    if (!label) throw bad('字段名不能为空')
+    const list = state.positionsFields || []
+    if (list.some((f) => f.label === label)) throw bad('已经有这个字段：' + label)
+    if (list.length >= 20) throw bad('自定义字段最多 20 个')
+    const field = {
+      key: 'pf-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5),
+      label
+    }
+    state.positionsFields = list.concat([field])
+    // 顺手加进持仓页表头：加完就能在持仓页每只股票里填值
+    if (!state.columns.some((c) => c.key === field.key || c.label === field.label)) {
+      state.columns.push({ key: field.key, label: field.label, builtin: false, desc: '来自数据库「持仓」表', visible: true })
+    }
+    return state
+  },
+  deletePositionsField(state, payload) {
+    const key = str(payload?.key).trim()
+    if (!key) throw bad('缺少字段 key')
+    state.positionsFields = (state.positionsFields || []).filter((f) => f.key !== key)
+    return state
+  },
+  // 数据库持仓表的自定义字段：写释义 / 公式（自动记调整记录）
+  savePositionsFieldMeta(state, payload) {
+    const key = str(payload?.key).trim()
+    const field = (state.positionsFields || []).find((f) => f.key === key)
+    if (!field) throw bad('找不到这个字段')
+    const desc = str(payload?.desc).slice(0, 300)
+    const formula = str(payload?.formula).slice(0, 300)
+    const expr = str(payload?.expr).slice(0, 200)
+    const unit = str(payload?.unit).slice(0, 6)
+    const changes = []
+    if (desc !== str(field.desc)) changes.push('释义改为：' + (desc || '（空）'))
+    if (formula !== str(field.formula)) changes.push('公式改为：' + (formula || '（空）'))
+    if (expr !== str(field.expr)) changes.push('计算规则改为：' + (expr || '（空）'))
+    if (unit !== str(field.unit)) changes.push('单位改为：' + (unit || '（空）'))
+    field.desc = desc
+    field.formula = formula
+    field.expr = expr
+    field.unit = unit
+    field.history = (Array.isArray(field.history) ? field.history : []).concat(
+      changes.length ? [{ at: new Date().toISOString(), text: changes.join('；').slice(0, 200) }] : []
+    ).slice(-20)
+    return state
+  },
+  // 表头管理里的「从数据库持仓表刷新字段」：把自定义字段补进持仓页表头（只加不删）
+  syncColumnsFromPositions(state) {
+    const fields = (state.positionsFields || []).filter((f) => f && f.label)
+    const added = []
+    for (const f of fields) {
+      if (state.columns.some((c) => c.key === f.key || c.label === f.label)) continue
+      state.columns.push({ key: f.key, label: f.label, builtin: false, desc: '来自数据库「持仓」表', visible: true })
+      added.push(f.label)
+    }
+    state.lastColumnSync = { added, at: new Date().toISOString() }
+    return state
+  },
+
+  // 股票改名（分组管理里用）；目标名已存在就报错，避免误覆盖
+  renameStock(state, payload) {
+    const from = str(payload?.from).trim()
+    const to = str(payload?.to).trim().slice(0, 40)
+    if (!from || !to) throw bad('缺少股票名称')
+    if (from === to) return state
+    const stock = (state.stocks || []).find((x) => x.name === from)
+    if (!stock) throw bad('找不到这只股票：' + from)
+    if ((state.stocks || []).some((x) => x.name === to)) throw bad('已经有叫「' + to + '」的股票了，用「合并」')
+    stock.name = to
+    return state
+  },
+  // 合并两只股票（把 from 的成交并进 to，然后删掉 from）
+  mergeStocks(state, payload) {
+    const from = str(payload?.from).trim()
+    const to = str(payload?.to).trim()
+    if (!from || !to || from === to) throw bad('合并的两个名字要不一样')
+    const src = (state.stocks || []).find((x) => x.name === from)
+    const dst = (state.stocks || []).find((x) => x.name === to)
+    if (!src) throw bad('找不到要合并掉的股票：' + from)
+    if (!dst) throw bad('找不到目标股票：' + to)
+    dst.records = (dst.records || []).concat(src.records || [])
+      .sort((a, b) => String((a.date || '') + (a.time || '')).localeCompare(String((b.date || '') + (b.time || ''))))
+    if (!dst.code && src.code) dst.code = src.code
+    state.stocks = state.stocks.filter((x) => x.name !== from)
+    return state
+  },
+  // 给股票挂上东财代码
+  setStockCode(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = (state.stocks || []).find((x) => x.name === name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    stock.code = str(payload?.code).replace(/\D/g, '').slice(0, 8)
+    return state
+  },
   archiveStock(state, payload) {
     const stock = findStock(state, str(payload?.name).trim())
     if (!stock) throw bad('找不到这只股票')
@@ -1875,6 +2090,20 @@ function normalizeEval27(raw) {
   }
 }
 
+function normalizeFieldMeta(raw) {
+  if (!isObject(raw)) return null
+  const desc = str(raw.desc).slice(0, 300)
+  const formula = str(raw.formula).slice(0, 300)
+  const history = Array.isArray(raw.history)
+    ? raw.history.filter(isObject).map((h) => ({
+        at: str(h.at),
+        text: str(h.text).slice(0, 200)
+      })).filter((h) => h.text).slice(-20)
+    : []
+  if (!desc && !formula && !history.length) return null
+  return { desc, formula, history }
+}
+
 function normalizeDatasetField(raw, index) {
   if (!isObject(raw)) return null
   const label = str(raw.label).trim()
@@ -1889,7 +2118,8 @@ function normalizeDatasetField(raw, index) {
     type,
     unit: str(raw.unit).slice(0, 10),
     options: type === 'enum' ? options : [],
-    params: isObject(raw.params) ? raw.params : {}
+    params: isObject(raw.params) ? raw.params : {},
+    meta: normalizeFieldMeta(raw.meta)
   }
 }
 
@@ -1952,6 +2182,24 @@ function normalizeDerived(raw, index, fields) {
   }
 }
 
+function normalizeAppliedColumns(raw) {
+  if (!Array.isArray(raw)) return []
+  const textKeys = ['op', 'source', 'amount', 'volume', 'unit', 'mode', 'target', 'vwap', 'low', 'open', 'out']
+  const numKeys = ['days', 'period', 'band', 'prior']
+  return raw.filter(isObject).map((s) => {
+    const step = {}
+    for (const key of textKeys) {
+      const v = str(s[key]).trim().slice(0, 30)
+      if (v) step[key] = v
+    }
+    for (const key of numKeys) {
+      const n = Number(s[key])
+      if (s[key] !== undefined && s[key] !== '' && Number.isFinite(n)) step[key] = n
+    }
+    return step
+  }).filter((s) => s.op && s.out).slice(0, 40)
+}
+
 function normalizeDataset(raw) {
   if (!isObject(raw)) return null
   const name = str(raw.name).trim()
@@ -2002,6 +2250,15 @@ function normalizeDataset(raw) {
         })).filter((r) => r.name).slice(0, 20)
       : [],
     fields,
+    appliedColumns: normalizeAppliedColumns(raw.appliedColumns),
+    deletedColumns: Array.isArray(raw.deletedColumns)
+      ? raw.deletedColumns.filter(isObject).map((d) => ({
+          label: str(d.label).slice(0, 30),
+          meta: normalizeFieldMeta(d.meta),
+          step: normalizeAppliedColumns(d.step ? [d.step] : [])[0] || null,
+          at: str(d.at)
+        })).filter((d) => d.label).slice(-20)
+      : [],
     derived,
     fileSource: normalizeFileSource(raw.fileSource),
     rowCount: Math.max(0, Math.round(num(raw.rowCount, rows.length))),
@@ -2009,6 +2266,18 @@ function normalizeDataset(raw) {
     createdAt: str(raw.createdAt) || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   }
+}
+
+// 列表响应里去掉逐笔明细（详情/看K线再按需取），theory 体积能小一个数量级
+function publicTheory(theory) {
+  if (!theory) return theory
+  return Object.assign({}, theory, {
+    backtests: (theory.backtests || []).map((r) => Object.assign({}, r, {
+      trades: [],
+      sample: [],
+      tradeCount: Array.isArray(r.trades) ? r.trades.length : 0
+    }))
+  })
 }
 
 function normalizeTheoryStore(raw) {
@@ -2075,6 +2344,8 @@ function normalizeTheoryStore(raw) {
         direction: str(run.direction) === 'sell' ? 'sell' : 'buy',
         priceField: str(run.priceField),
         conditions: Array.isArray(run.conditions) ? run.conditions.filter(isObject) : [],
+        entryConditions: Array.isArray(run.entryConditions) ? run.entryConditions.filter(isObject) : [],
+        exitConditions: Array.isArray(run.exitConditions) ? run.exitConditions.filter(isObject) : [],
         mapping: isObject(run.mapping) ? run.mapping : {},
         summary: isObject(run.summary) ? run.summary : {},
         sample: Array.isArray(run.sample) ? run.sample.slice(0, 50) : []
@@ -2184,6 +2455,30 @@ const AI_PROMPT_DEFAULTS = {
   monthly: '重点分析月线长期趋势与位置：月线均线、历史区间分位、量能；给出长期趋势判断和风险提示。'
 }
 
+// AI 分析的输出结构（结论/依据/操作建议/风险和失败），可增删改、可排序，存 ai.json
+const AI_OUTPUT_DEFAULTS = [
+  { id: 'conclusion', title: '结论', hint: '第一句给结论：偏多 / 偏空 / 震荡，并说明偏短线还是偏中线' },
+  { id: 'evidence', title: '依据', hint: '分点给依据（趋势、量能、指标、关键价位），每个判断都要引用上面的具体数字' },
+  { id: 'action', title: '操作建议', hint: '已持有、未持有分别怎么办，写清触发条件' },
+  { id: 'risk', title: '风险和失败', hint: '说明风险与失效条件' }
+]
+
+function normalizeOutputSections(raw) {
+  const list = Array.isArray(raw) ? raw.filter(isObject) : []
+  const out = []
+  for (const item of list) {
+    const title = str(item.title).trim().slice(0, 20)
+    if (!title) continue
+    out.push({
+      id: /^[A-Za-z0-9_-]{1,30}$/.test(str(item.id)) ? str(item.id) : 'sec-' + (out.length + 1),
+      title,
+      hint: str(item.hint).trim().slice(0, 200)
+    })
+    if (out.length >= 8) break
+  }
+  return out.length ? out : AI_OUTPUT_DEFAULTS.map((s) => Object.assign({}, s))
+}
+
 function aiNowId(prefix = 'm') {
   return prefix + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
 }
@@ -2274,7 +2569,7 @@ function normalizeAiStore(raw) {
       if (stocks.length >= AI_MAX_STOCKS) break
     }
   }
-  return { stocks, prompts }
+  return { stocks, prompts, outputSections: normalizeOutputSections(src.outputSections) }
 }
 
 async function aiFetchJson(url) {
@@ -2613,7 +2908,11 @@ function aiTemplateText(template, stock, period) {
     .replace(/\{周期\}/g, period.label)
 }
 
-function buildAiPrompt(stock, period, analysis, template, extra) {
+function buildAiPrompt(stock, period, analysis, template, extra, sections) {
+  const list = normalizeOutputSections(sections)
+  const steps = list.map((sec, i) => (i + 1) + '. ' + sec.title + '：' + (sec.hint || sec.title) + '；').concat([
+    (list.length + 1) + '. 中文，300~600 字，分点简短，不要写免责声明。'
+  ])
   return [
     '你是 A 股技术分析助手，服务对象是个人投资者。只根据下面给出的行情数据分析，不要编造新闻、公告、资金流向、业绩或基本面数据。',
     '',
@@ -2627,12 +2926,8 @@ function buildAiPrompt(stock, period, analysis, template, extra) {
     extra ? '\n【本次补充要求】\n' + extra : '',
     '',
     '【输出要求】',
-    '1. 第一句给结论：偏多 / 偏空 / 震荡，并说明偏短线还是偏中线；',
-    '2. 分点给依据（趋势、量能、指标、关键价位），每个判断都要引用上面的具体数字；',
-    '3. 给出关键支撑位和压力位；',
-    '4. 给操作建议：已持有、未持有分别怎么办，写清触发条件；',
-    '5. 说明风险与失效条件；',
-    '6. 中文，300~600 字，分点简短，不要写免责声明。'
+    '严格按下面的顺序写，每项单独一段，格式是「标题：内容」：',
+    steps.join('\n')
   ].join('\n')
 }
 
@@ -2709,7 +3004,10 @@ export function apply(ctx, config) {
         tail = record.id + ':' + (record.updatedAt || '')
       }
     }
-    const fingerprint = count + '|' + (state.stocks || []).length + '|' + tail
+    const extraFields = state.positionsFields || []
+    const extraKey = extraFields.map((f) => f.label).join(',')
+    const extraSig = (state.stocks || []).map((s2) => extraFields.map((f) => String((s2.fields && s2.fields[f.key]) || '')).join('~')).join('|')
+    const fingerprint = count + '|' + (state.stocks || []).length + '|' + tail + '|' + extraKey + '|' + extraSig
     if (fingerprint === lastPositionsSync) return
     lastPositionsSync = fingerprint
     syncPositionsDataset()
@@ -2754,6 +3052,38 @@ export function apply(ctx, config) {
         tags: []
       }
     })
+    const extraFields = (state.positionsFields || []).map((f) => ({
+      key: f.key, label: f.label, type: 'text', unit: str(f.unit), options: []
+    }))
+    // 有计算规则（expr）的字段：后台按每只股票重放出来的变量算，算出来的值同时写回这只股票的 fields
+    const calcFields = (state.positionsFields || []).filter((f) => str(f.expr))
+    const calcByStock = new Map()
+    for (const stock of state.stocks || []) {
+      const computed = {}
+      if (calcFields.length) {
+        const vars = stockCalcVars(stock)
+        for (const f of calcFields) {
+          const out = evalStockExpr(f.expr, vars)
+          if (out === null) continue
+          // 单位是 % 时按百分比显示（11.28%），其它单位只显示数字（单位在表头）
+          const shown = str(f.unit) === '%' ? out.toFixed(2) + '%' : out.toFixed(2)
+          computed[f.key] = shown
+          stock.fields = stock.fields || {}
+          stock.fields[f.key] = shown
+        }
+      }
+      calcByStock.set(stock.name, computed)
+    }
+    for (let i = 0; i < rows.length; i++) {
+      const stockName = String(rows[i].values.f_stock || '')
+      const stock = (state.stocks || []).find((s2) => s2.name === stockName)
+      const computed = calcByStock.get(stockName) || {}
+      for (const f of extraFields) {
+        rows[i].values[f.key] = computed[f.key] !== undefined
+          ? computed[f.key]
+          : String((stock && stock.fields && stock.fields[f.key]) || '')
+      }
+    }
     const dataset = {
       id: 'ds-positions',
       kind: 'table',
@@ -2771,7 +3101,7 @@ export function apply(ctx, config) {
         { key: 'f_cost', label: '累计成本', type: 'number', unit: '', options: [] },
         { key: 'f_note', label: '备注', type: 'text', unit: '', options: [] },
         { key: 'f_archived', label: '归档', type: 'text', unit: '', options: [] }
-      ],
+      ].concat(extraFields),
       derived: [],
       rows
     }
@@ -2780,6 +3110,94 @@ export function apply(ctx, config) {
       return true
     } catch {
       return false
+    }
+  }
+
+  // 东财实时价（60 秒缓存）：有 code 就用 code，没有 code 就只能手工价
+  const QUOTE_CACHE = new Map()
+  function quoteIdOf(stock) {
+    const code = str(stock && stock.code).replace(/\D/g, '')
+    if (!code) return ''
+    if (/^[659]/.test(code)) return '1.' + code
+    return '0.' + code
+  }
+  function pickBestStockHit(results, name) {
+    const list = (results || []).filter((r) => /^[01]\.[A-Za-z0-9]+$/.test(r.quoteId) && /^\d+$/.test(r.code))
+    if (!list.length) return null
+    const exact = list.find((r) => r.name === name)
+    if (exact) return exact
+    const prefixed = list.find((r) => r.name.indexOf(name) === 0)
+    return prefixed || list[0]
+  }
+
+  async function fetchQuotePrice(stock) {
+    const quoteId = quoteIdOf(stock)
+    if (!quoteId) return null
+    const cached = QUOTE_CACHE.get(quoteId)
+    if (cached && Date.now() - cached.at < 60000) return cached.price
+    try {
+      const url = 'https://push2.eastmoney.com/api/qt/stock/get?secid=' + encodeURIComponent(quoteId)
+        + '&fltt=2&invt=2&fields=f43,f57,f58'
+      const json = await aiFetchJson(url)
+      const data = json && json.data
+      const price = data ? Number(data.f43) : NaN
+      if (!Number.isFinite(price) || price <= 0) return null
+      QUOTE_CACHE.set(quoteId, { price, at: Date.now() })
+      return price
+    } catch {
+      return null
+    }
+  }
+  // 更新所有持仓的现价（联网）
+  async function refreshPricesNow(options) {
+    const resolveCodes = !options || options.resolve !== false
+    const result = { updated: 0, failed: [], resolved: 0 }
+    for (const stock of state.stocks || []) {
+      if (stock.archived === true) continue
+      if (!quoteIdOf(stock) && resolveCodes) {
+        // 没有代码的先按名字查一次（优先 A 股/基金，避开美股同名）
+        try {
+          const best = pickBestStockHit(await aiSearchStocks(stock.name), stock.name)
+          if (best && best.code) { stock.code = best.code; result.resolved += 1 }
+        } catch { /* ignore */ }
+      }
+      if (!quoteIdOf(stock)) { result.failed.push(stock.name + '（没有代码）'); continue }
+      const price = await fetchQuotePrice(stock)
+      if (price === null) { result.failed.push(stock.name + '（取不到）'); continue }
+      stock.price = price
+      result.updated += 1
+    }
+    return result
+  }
+
+  // 用模型给「持仓表自定义字段」写一句释义 + 计算口径
+  async function aiPositionsFieldRule(positionsState, payload) {
+    const key = str(payload?.key).trim()
+    const field = (positionsState.positionsFields || []).find((f) => f.key === key)
+    if (!field) throw bad('找不到这个字段')
+    const cols = (positionsState.columns || []).map((c) => c.label).filter(Boolean)
+    const prompt = [
+      '你在帮一个「持仓成本台」插件给每只股票的扩展字段写定义。',
+      '字段名：' + field.label,
+      '持仓页已有的列：' + cols.join('、'),
+      '已知可用的持仓数据：日期、股票、方向、价格、数量、费用、累计数量、累计投入、累计成本、备注、归档、现价、市值、盈亏。',
+      '可用变量（表达式里只能出现这些）：现价、数量、累计数量、累计投入、累计成本、市值、盈亏、收益率。',
+      '请写三样东西：',
+      '1) desc：一句话释义；',
+      '2) formula：给人看的计算口径，纯文本；',
+      '3) expr：能被机器算的表达式，只能用 + - * / 和括号、数字、上面那些变量名，例如 (现价*累计数量-累计投入)/累计投入*100。算不了就留空。',
+      '只输出 JSON：{"desc":"...","formula":"...","expr":"..."}，不要解释。'
+    ].join('\n')
+    const result = await askHarnessText(ctx, prompt)
+    if (!result.ok) throw bad(result.error || '模型不可用')
+    const match = String(result.text || '').match(/\{[\s\S]*\}/)
+    if (!match) throw bad('模型没有返回可用结果')
+    let parsed = {}
+    try { parsed = JSON.parse(match[0]) } catch { parsed = {} }
+    return {
+      desc: str(parsed.desc).slice(0, 300),
+      formula: str(parsed.formula).slice(0, 300),
+      expr: str(parsed.expr).slice(0, 200)
     }
   }
 
@@ -3071,12 +3489,57 @@ export function apply(ctx, config) {
       if (req.method === 'POST' && suffix === '/action') {
         const body = await readJson(req)
         const type = str(body?.type)
+        const payload = isObject(body.payload) ? body.payload : {}
+        if (type === 'refreshPositionsMirror') {
+          // 有计算字段时先联网更新现价（取不到的保持手工价），再重建镜像表
+          let prices = null
+          if ((state.positionsFields || []).some((f) => str(f.expr))) {
+            try { prices = await refreshPricesNow({ resolve: false }) } catch { prices = null }
+          }
+          const ok = syncPositionsDataset()
+          persist(state)
+          send(res, 200, { ok: true, state, refreshed: ok, prices })
+          return
+        }
+        if (type === 'refreshPrices') {
+          const prices = await refreshPricesNow()
+          syncPositionsDataset()
+          persist(state)
+          send(res, 200, { ok: true, state, prices })
+          return
+        }
+        if (type === 'searchStocks') {
+          const results = await aiSearchStocks(str(payload?.q).trim())
+          send(res, 200, { ok: true, results })
+          return
+        }
+        if (type === 'aiPositionsFieldRule') {
+          const rule = await aiPositionsFieldRule(state, payload)
+          persist(state)
+          send(res, 200, { ok: true, state, fieldRule: rule })
+          return
+        }
         const action = actions[type]
         if (!action) {
           send(res, 400, { ok: false, error: '未知操作：' + type })
           return
         }
-        state = action(state, isObject(body.payload) ? body.payload : {})
+        state = action(state, payload)
+        // 新股票第一次出现时，去东财按名字查一次代码（取不到就算了，不影响记账）
+        if (type === 'addTrade') {
+          const target = (state.stocks || []).find((x) => x.name === str(payload?.name).trim())
+          if (target) {
+            const given = str(payload?.code).replace(/\D/g, '').slice(0, 8)
+            if (given) target.code = given
+            else if (!target.code) {
+              // 没选代码时按名字查一次（取不到就算了，不影响记账）
+              try {
+                const hit = pickBestStockHit(await aiSearchStocks(target.name), target.name)
+                if (hit && hit.code) target.code = hit.code
+              } catch { /* ignore */ }
+            }
+          }
+        }
         persist(state)
         setTimeout(() => { try { syncPositionsDatasetIfChanged() } catch { /* ignore */ } }, 0)
         send(res, 200, { ok: true, state })
@@ -3123,16 +3586,19 @@ export function apply(ctx, config) {
   const datasetCols = db.prepare('PRAGMA table_info(datasets)').all().map((c) => c.name)
   if (!datasetCols.includes('input_map')) db.exec('ALTER TABLE datasets ADD COLUMN input_map TEXT')
   if (!datasetCols.includes('rules')) db.exec('ALTER TABLE datasets ADD COLUMN rules TEXT')
+  if (!datasetCols.includes('applied_columns')) db.exec('ALTER TABLE datasets ADD COLUMN applied_columns TEXT')
+  if (!datasetCols.includes('deleted_columns')) db.exec('ALTER TABLE datasets ADD COLUMN deleted_columns TEXT')
   const safeJson = (text, fallback) => {
     try { return JSON.parse(text) } catch { return fallback }
   }
   const dbUpsertDataset = db.prepare(`
-    INSERT INTO datasets (id, kind, standard_id, name, note, fields, derived, file_source, input_map, rules, created_at, updated_at)
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    INSERT INTO datasets (id, kind, standard_id, name, note, fields, derived, file_source, input_map, rules, applied_columns, deleted_columns, created_at, updated_at)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
     ON CONFLICT(id) DO UPDATE SET
       kind = excluded.kind, standard_id = excluded.standard_id, name = excluded.name, note = excluded.note,
       fields = excluded.fields, derived = excluded.derived, file_source = excluded.file_source,
-      input_map = excluded.input_map, rules = excluded.rules, updated_at = excluded.updated_at
+      input_map = excluded.input_map, rules = excluded.rules, applied_columns = excluded.applied_columns,
+      deleted_columns = excluded.deleted_columns, updated_at = excluded.updated_at
   `)
   const dbDeleteRows = db.prepare('DELETE FROM dataset_rows WHERE dataset_id = ?')
   const dbInsertRow = db.prepare('INSERT INTO dataset_rows (id, dataset_id, date, values_json, tags, updated_at) VALUES (?, ?, ?, ?, ?, ?)')
@@ -3148,6 +3614,8 @@ export function apply(ctx, config) {
       dataset.fileSource ? JSON.stringify(dataset.fileSource) : '',
       JSON.stringify(dataset.inputMap || {}),
       JSON.stringify(dataset.rules || []),
+      JSON.stringify(dataset.appliedColumns || []),
+      JSON.stringify(dataset.deletedColumns || []),
       dataset.createdAt || now, now
     )
     dbDeleteRows.run(dataset.id)
@@ -3193,6 +3661,8 @@ export function apply(ctx, config) {
         fileSource: d.file_source ? safeJson(d.file_source, null) : null,
         inputMap: d.input_map ? safeJson(d.input_map, {}) : {},
         rules: d.rules ? safeJson(d.rules, []) : {},
+        appliedColumns: d.applied_columns ? safeJson(d.applied_columns, []) : [],
+        deletedColumns: d.deleted_columns ? safeJson(d.deleted_columns, []) : [],
         createdAt: d.created_at,
         updatedAt: d.updated_at,
         rowCount: withRows ? rows.length : dbRowCount.get(d.id).n,
@@ -3233,7 +3703,7 @@ export function apply(ctx, config) {
     try { dbRead.close() } catch { /* ignore */ }
   })
 
-  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback']
+  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback', 'belowvwap']
 
   function findFieldByLabel(dataset, label) {
     const key = str(label).trim()
@@ -3477,8 +3947,13 @@ export function apply(ctx, config) {
         const lowKey = lowField.key
         const closeKey = closeField.key
         const openKey = openField.key
+        // 规则（用户口径）：前面 N 根都在均价线上方且收盘价越来越低，
+        // 本根回踩均价线（离均价线 ≤ band）、收阳、收盘价大于均价线
         const band = Math.max(0, Math.min(0.05, num(step.band, 0.002)))
-        const prior = Math.max(0, Math.min(20, Math.round(num(step.prior, 3))))
+        const above = Math.max(1, Math.min(20, Math.round(num(step.above, num(step.prior, 3)))))
+        const needDescending = step.descending !== false
+        const needYang = step.yang !== false
+        const pierce = Math.max(0, Math.min(0.1, num(step.pierce, 0)))
         const vwapOf = (row) => Number(row.values[vwapKey])
         const closeOf = (row) => Number(row.values[closeKey])
         for (let i = 0; i < rows.length; i += 1) {
@@ -3488,21 +3963,56 @@ export function apply(ctx, config) {
           const open = Number(row.values[openKey])
           const vwap = vwapOf(row)
           let ok = Number.isFinite(low) && Number.isFinite(close) && Number.isFinite(open) && Number.isFinite(vwap) && vwap > 0
-            && low >= vwap
+            && close > vwap
+            && (needYang ? close > open : true)
+            && low >= vwap * (1 - band)
             && low <= vwap * (1 + band)
-            && close > open
-          if (ok && prior > 0) {
-            for (let k = 1; k <= prior; k += 1) {
+          if (ok) {
+            let prevClose = null
+            for (let k = 1; k <= above; k += 1) {
               const prev = rows[i - k]
               if (!prev) { ok = false; break }
               const pc = closeOf(prev)
               const pv = vwapOf(prev)
               if (!Number.isFinite(pc) || !Number.isFinite(pv) || pc <= pv) { ok = false; break }
+              if (needDescending) {
+                if (prevClose === null) prevClose = pc
+                else if (!(pc > prevClose)) { ok = false; break }
+                prevClose = pc
+              }
             }
+          }
+          // 第二种信号：破线收回（最低价跌破均价线、收盘又站回均价线上方、收阳）
+          // 单独成一支，不再要求「前 N 根在均价线上方且走低」——否则几乎不触发（实测 292 根里只有 4 根同时满足）
+          if (!ok && pierce > 0) {
+            ok = Number.isFinite(low) && Number.isFinite(close) && Number.isFinite(open) && Number.isFinite(vwap) && vwap > 0
+              && close > vwap
+              && (needYang ? close > open : true)
+              && low < vwap
+              && low >= vwap * (1 - pierce)
           }
           row.values[outField] = ok ? 1 : 0
         }
         added.push(str(step.out) || '回踩拐头')
+      } else if (op === 'belowvwap') {
+        const outField = ensureCalcField(dataset, str(step.out) || '低于均线根数', '')
+        const vwapField = findFieldByLabel(dataset, step.vwap || '均价线')
+        const closeField = findFieldByLabel(dataset, step.source || '收盘')
+        if (!vwapField || !closeField) throw bad('低于均线根数需要 均价线/收盘 两列')
+        const factor = num(step.factor, 0.997) || 0.997
+        let streak = 0
+        let currentDay = null
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i]
+          const day = String(row.date || '')
+          if (day !== currentDay) { currentDay = day; streak = 0 }
+          const close = Number(row.values[closeField.key])
+          const vwap = Number(row.values[vwapField.key])
+          if (Number.isFinite(close) && Number.isFinite(vwap) && vwap > 0 && close < vwap * factor) streak += 1
+          else streak = 0
+          row.values[outField] = streak
+        }
+        added.push(str(step.out) || '低于均线根数')
       } else if (op === 'volavg') {
         const outField = ensureCalcField(dataset, str(step.out) || '量均', '')
         const sourceKey = findFieldByLabel(dataset, step.source)
@@ -3521,6 +4031,165 @@ export function apply(ctx, config) {
       }
     }
     return added
+  }
+
+  // 已知加工列 → 加工参数（老表没有 appliedColumns 时按列名反推，重建后自动重算）
+  const CALC_STEP_BY_LABEL = {
+    量均20: { op: 'volavg', source: '总手', period: 20, out: '量均20' },
+    量比: { op: 'volratio', source: '总手', mode: 'sameMinute', days: 5, out: '量比' },
+    RSI6: { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' },
+    均价线: { op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' },
+    前低: { op: 'lowest', source: '最低', mode: 'today', out: '前低' },
+    MA5: { op: 'ma', source: '收盘', period: 5, out: 'MA5' },
+    MA10: { op: 'ma', source: '收盘', period: 10, out: 'MA10' },
+    MA20: { op: 'ma', source: '收盘', period: 20, out: 'MA20' },
+    MA60: { op: 'ma', source: '收盘', period: 60, out: 'MA60' },
+    每日开涨幅: { op: 'openchg', source: '开盘', target: '收盘', out: '每日开涨幅' },
+    回踩拐头: { op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, above: 3, descending: true, yang: true, out: '回踩拐头' },
+    分钟号: { op: 'minuteindex', out: '分钟号' },
+    低于均线根数: { op: 'belowvwap', vwap: '均价线', source: '收盘', factor: 0.997, out: '低于均线根数' }
+  }
+  // 把表里已有、但没记加工参数的加工列补进 appliedColumns（返回补了几条）
+  function inferAppliedSteps(dataset) {
+    const list = dataset.appliedColumns || []
+    let added = 0
+    for (const label of Object.keys(CALC_STEP_BY_LABEL)) {
+      const field = (dataset.fields || []).find((f) => f.label === label)
+      if (!field) continue
+      if (list.some((st) => str(st.out) === label)) continue
+      list.push(Object.assign({}, CALC_STEP_BY_LABEL[label]))
+      added += 1
+    }
+    dataset.appliedColumns = list
+    return added
+  }
+
+  // 文件源表里属于「文件本身」的列数（加工列是后来追加的，不算）
+  function fileColsOf(dataset) {
+    const header = dataset && dataset.fileSource && Array.isArray(dataset.fileSource.header) ? dataset.fileSource.header : []
+    if (header.length) return header.length
+    return (dataset && dataset.fields ? dataset.fields.length : 0)
+  }
+
+  // 按文件内容重建行：只映射文件列，加工列留空，后面按 appliedColumns 重算
+  function rebuildRowsFromTable(dataset, table) {
+    const fileCols = Math.min(fileColsOf(dataset), table.header.length)
+    const fields = dataset.fields || []
+    dataset.fields = fields.map((f, i) => (i < fileCols && table.header[i] ? Object.assign({}, f, { label: table.header[i] }) : f))
+    dataset.rows = table.rows.map((cells) => {
+      const values = {}
+      for (let i = 0; i < fileCols; i++) {
+        const field = dataset.fields[i]
+        const v = cells[i]
+        if (!field || v === undefined || v === '') continue
+        values[field.key] = field.type === 'number' ? (numericCell(v) === null ? v : numericCell(v)) : v
+      }
+      return { id: newRowId(), date: dateFromTableCells(table.header, cells), values, tags: [] }
+    })
+    dataset.fileSource = Object.assign({}, dataset.fileSource, {
+      header: table.header,
+      syncedAt: new Date().toISOString()
+    })
+    return dataset
+  }
+
+  // 加工项的「一句话释义 + 公式」，给字段 ⓘ 弹窗用
+  function describeStep(step) {
+    const s = step || {}
+    const op = str(s.op)
+    const src = str(s.source) || '收盘'
+    if (op === 'vwap') {
+      return {
+        desc: '当日累计成交额 ÷ 累计成交量（按' + (str(s.unit) === '股' ? '股' : '手×100') + '），每天开盘重置',
+        formula: '均价线 = Σ金额 / Σ(总手×' + (str(s.unit) === '股' ? '1' : '100') + ')，并用收盘价校准金额单位'
+      }
+    }
+    if (op === 'rsi') {
+      const p = num(s.period, 6)
+      return { desc: '按' + src + '算 Wilder RSI，周期 ' + p, formula: 'RSI = 100 - 100/(1+平均涨幅/平均跌幅)，周期 ' + p }
+    }
+    if (op === 'lowest') {
+      return { desc: '当天此前的最低价（当天第一根用昨天的低点）', formula: '前低 = min(' + src + ')，逐日重置' }
+    }
+    if (op === 'volratio') {
+      const same = str(s.mode) === 'sameMinute'
+      return {
+        desc: same ? '当前分钟量 ÷ 过去 ' + num(s.days, 5) + ' 个交易日同一分钟均量（分时量比口径）' : '当前量 ÷ 过去 ' + num(s.period, 20) + ' 根均量',
+        formula: same ? '量比 = 当前' + src + ' / 同一分钟前 ' + num(s.days, 5) + ' 日均量' : '量比 = 当前' + src + ' / 前 ' + num(s.period, 20) + ' 根均量'
+      }
+    }
+    if (op === 'volavg') {
+      return { desc: '过去 ' + num(s.period, 20) + ' 根' + src + '的均量', formula: '量均 = 前 ' + num(s.period, 20) + ' 根' + src + '的算术平均' }
+    }
+    if (op === 'ma') {
+      const p = num(s.period, 5)
+      return { desc: '收盘价 ' + p + ' 期简单均线', formula: 'MA' + p + ' = 前 ' + p + ' 根收盘的算术平均' }
+    }
+    if (op === 'openchg') {
+      return { desc: '（收盘 − 开盘）/ 开盘 × 100，当天内部涨幅', formula: '(' + (str(s.target) || '收盘') + ' − ' + (str(s.source) || '开盘') + ') / ' + (str(s.source) || '开盘') + ' × 100' }
+    }
+    if (op === 'pullback') {
+      const band = num(s.band, 0.002)
+      const prior = num(s.prior, 3)
+      return {
+        desc: '最低不破' + (str(s.vwap) || '均价线') + '、贴近 ' + (band * 100).toFixed(2) + '% 且收阳，前 ' + prior + ' 根都在黄线上方',
+        formula: '最低 ≥ 均价线 且 最低 ≤ 均价线×(1+' + band + ') 且 收盘>开盘，且前 ' + prior + ' 根收盘>均价线 → 1，否则 0'
+      }
+    }
+    if (op === 'minuteindex') {
+      return { desc: '当天第几根 K 线（从 1 开始，跨日重置）', formula: '分钟号 = 当天累计根数' }
+    }
+    if (op === 'timefix') {
+      return { desc: '按固定' + num(s.period, 1) + '分钟周期给每根 K 线补出 HH:MM', formula: '第 k 根 = 09:30 + k×' + num(s.period, 1) + ' 分钟（跳过午休）' }
+    }
+    return { desc: '', formula: '' }
+  }
+
+  // 记录加工项：按 out 列名去重、保持顺序（同步文件后据此重算）
+  function recordAppliedSteps(dataset, steps) {
+    const list = dataset.appliedColumns || []
+    for (const raw of steps || []) {
+      const step = Object.assign({}, raw)
+      if (step.op === 'timefix' && !step.out) step.out = '时间'
+      if (!str(step.op) || !str(step.out)) continue
+      const at = list.findIndex((s) => str(s.out) === str(step.out))
+      if (at >= 0) list[at] = step
+      else list.push(step)
+    }
+    dataset.appliedColumns = list.slice(0, 40)
+    return dataset.appliedColumns
+  }
+
+  // 给加工列写 meta（释义/公式）；用户改过的释义不覆盖
+  function tagAppliedMeta(dataset) {
+    for (const step of dataset.appliedColumns || []) {
+      const field = (dataset.fields || []).find((f) => f.label === str(step.out))
+      if (!field) continue
+      const info = describeStep(step)
+      const meta = field.meta || {}
+      field.meta = {
+        desc: str(meta.desc) || info.desc,
+        formula: info.formula || str(meta.formula),
+        history: Array.isArray(meta.history) ? meta.history : []
+      }
+    }
+  }
+
+  // 同步文件后自动重算所有加工列
+  function recomputeAppliedColumns(dataset) {
+    inferAppliedSteps(dataset)
+    const done = []
+    const errors = []
+    for (const step of dataset.appliedColumns || []) {
+      try {
+        const added = applyRuleToDataset(dataset, { logic: JSON.stringify({ steps: [step] }) })
+        for (const label of added) done.push(label)
+      } catch (error) {
+        errors.push(str(step.out || step.op) + '：' + (error && error.message ? error.message : error))
+      }
+    }
+    if (done.length) tagAppliedMeta(dataset)
+    return { done, errors }
   }
 
   function runCardBacktest(state, payload) {
@@ -3722,6 +4391,7 @@ export function apply(ctx, config) {
       try { values = JSON.parse(row.values_json) || {} } catch { values = {} }
       rows.push({ date: row.date || '', values })
     }
+    addRowOrdinals(rows)
     let scoped = rows
     if (stockField && stockValue) scoped = scoped.filter((row) => String(row.values[stockField] || '').includes(stockValue))
     if (rangeMode === 'date') {
@@ -3736,6 +4406,10 @@ export function apply(ctx, config) {
     if (scoped.length < 3) throw bad('筛选后数据太少')
 
     const priceOf = (row) => Number(row.values[priceField])
+    // 分时表要能显示到分钟：从「时间」列取完整时间（YYYY-MM-DD HH:MM）
+    const timeField = fields.find((f) => /时间/.test(f.label)) || fields.find((f) => /日期/.test(f.label)) || null
+    const minuteField = fields.find((f) => /分钟号/.test(f.label)) || null
+    const whenOf = (row) => tradeTimeOf(row, timeField, minuteField)
     const match = (row, conds) => conds.every((c) => {
       const left = Number(row.values[c.field])
       let right
@@ -3764,7 +4438,8 @@ export function apply(ctx, config) {
     let i = 0
     while (i < scoped.length - 2 && trades.length < 2000) {
       if (!match(scoped[i], openConds)) { i += 1; continue }
-      const entryIdx = i + 1
+      const sameBar = payload && payload.entryMode === 'same'
+      const entryIdx = sameBar ? i : i + 1
       if (entryIdx >= scoped.length) break
       const entryPrice = priceOf(scoped[entryIdx])
       if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
@@ -3779,8 +4454,10 @@ export function apply(ctx, config) {
       if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
       trades.push({
         openDate: scoped[entryIdx].date,
+        openAt: whenOf(scoped[entryIdx]),
         openPrice: Math.round(entryPrice * 1000) / 1000,
         closeDate: scoped[exitIdx].date,
+        closeAt: whenOf(scoped[exitIdx]),
         closePrice: Math.round(exitPrice * 1000) / 1000,
         bars: exitIdx - entryIdx,
         ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000
@@ -3824,7 +4501,10 @@ export function apply(ctx, config) {
       holdDays: holdMax || 0,
       direction: 'buy',
       priceField,
+      entryMode: payload && payload.entryMode === 'same' ? 'same' : 'next',
       conditions: openConds,
+      entryConditions: openConds,
+      exitConditions: closeConds,
       summary,
       sample: trades.slice(0, 50),
       trades: trades.slice(0, 200)
@@ -3860,7 +4540,7 @@ export function apply(ctx, config) {
         refField: refField ? (labelToKey.get(refField) || refField) : '',
         value
       })
-    }).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
+    }).filter((c) => (fieldKeys.has(c.field) || c.field === '持仓涨幅' || c.field === '持仓跌幅') && (!c.refField || fieldKeys.has(c.refField)))
     const entry = resolve(card.conditions)
     const exitC = resolve(card.exitConditions)
     const filters = resolve(card.filters)
@@ -3874,12 +4554,16 @@ export function apply(ctx, config) {
     const priceField = str(payload?.priceField)
     if (!priceField || !fieldKeys.has(priceField)) throw bad('价格列不对')
     const holdDays = Math.max(0, Math.round(num(payload?.holdDays, card.holdDays || 30)))
+    const timeField = fields.find((f) => /时间/.test(f.label)) || fields.find((f) => /日期/.test(f.label)) || null
+    const minuteField = fields.find((f) => /分钟号/.test(f.label)) || null
+    const whenOf = (row) => tradeTimeOf(row, timeField, minuteField)
     const rows = []
     for (const row of dbRead.prepare('SELECT date, values_json FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').iterate(ds.id)) {
       let values
       try { values = JSON.parse(row.values_json) || {} } catch { values = {} }
       rows.push({ date: row.date || '', values })
     }
+    addRowOrdinals(rows)
     let scoped = rows
     const stockField = str(payload?.stockField)
     const stockValue = str(payload?.stockValue)
@@ -3897,8 +4581,11 @@ export function apply(ctx, config) {
     if (scoped.length < 3) throw bad('筛选后数据太少')
 
     const priceOf = (row) => Number(row.values[priceField])
-    const matchCond = (row, c) => {
-      const left = Number(row.values[c.field])
+    const matchCond = (row, c, ctx) => {
+      let left
+      if (c.field === '持仓涨幅') left = ctx && ctx.entry ? (priceOf(row) / ctx.entry - 1) * 100 : NaN
+      else if (c.field === '持仓跌幅') left = ctx && ctx.entry ? (1 - priceOf(row) / ctx.entry) * 100 : NaN
+      else left = Number(row.values[c.field])
       let right
       if (c.refField) {
         const factor = Number(c.refFactor)
@@ -3918,7 +4605,7 @@ export function apply(ctx, config) {
       if (c.op === '==') return left === right
       return left !== right
     }
-    const matchAll = (row, list) => list.every((c) => matchCond(row, c))
+    const matchAll = (row, list, ctx) => list.every((c) => matchCond(row, c, ctx))
     const passFilter = (row) => filters.every((c) => matchCond(row, c))
 
     let trades = []
@@ -3936,13 +4623,13 @@ export function apply(ctx, config) {
         let exitIdx = -1
         let reason = 'maxHold'
         for (let j = entryIdx + 1; j <= limit; j += 1) {
-          if (stopC.length && matchAll(scoped[j], stopC)) { exitIdx = Math.min(j + 1, lastIdx); reason = 'stop'; break }
-          if (matchAll(scoped[j], exitC)) { exitIdx = Math.min(j + 1, lastIdx); reason = 'exit'; break }
+          if (stopC.length && matchAll(scoped[j], stopC, { entry: entryPrice })) { exitIdx = Math.min(j + 1, lastIdx); reason = 'stop'; break }
+          if (matchAll(scoped[j], exitC, { entry: entryPrice })) { exitIdx = Math.min(j + 1, lastIdx); reason = 'exit'; break }
         }
         if (exitIdx < 0) { exitIdx = limit; reason = 'maxHold' }
         const exitPrice = priceOf(scoped[exitIdx])
         if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
-        trades.push({ openDate: scoped[entryIdx].date, openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closePrice: Math.round(exitPrice * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000, reason })
+        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitPrice * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000, reason })
         i = exitIdx + 1
       }
       if (!trades.length) throw bad('没有出现完整的配对交易')
@@ -3954,7 +4641,7 @@ export function apply(ctx, config) {
         datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-        holdDays, direction: 'buy', priceField, conditions: entry.concat(exitC),
+        holdDays, direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
         summary: { rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length, avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets), avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length), stopExits: trades.filter((t) => t.reason === 'stop').length },
         sample: trades.slice(0, 50), trades: trades.slice(0, 200)
       }
@@ -3980,7 +4667,7 @@ export function apply(ctx, config) {
       if (direction === 'sell') ret = -ret
       signals += 1
       rets.push(ret)
-      if (samples.length < 50) samples.push({ date: scoped[baseIdx].date, price: Math.round(p0 * 1000) / 1000, next: Math.round(p1 * 1000) / 1000, ret: Math.round(ret * 1000000) / 1000000 })
+      if (samples.length < 50) samples.push({ date: scoped[baseIdx].date, at: whenOf(scoped[baseIdx]), price: Math.round(p0 * 1000) / 1000, next: Math.round(p1 * 1000) / 1000, ret: Math.round(ret * 1000000) / 1000000 })
     }
     if (!signals) throw bad('没有触发信号')
     const wins = rets.filter((r) => r > 0).length
@@ -4132,12 +4819,14 @@ export function apply(ctx, config) {
     saveDataset(state, payload) {
       const dataset = normalizeDataset(payload?.dataset)
       if (!dataset) throw bad('数据集名称不能为空')
+      if (dataset.id === 'ds-positions') throw bad(POSITIONS_LOCKED)
       dbSaveDataset(dataset)
       state.datasets = dbLoadDatasets()
       return state
     },
     deleteDataset(state, payload) {
       const id = str(payload?.id).trim()
+      if (id === 'ds-positions') throw bad(POSITIONS_LOCKED)
       dbDeleteDataset(id)
       state.datasets = dbLoadDatasets()
       return state
@@ -4419,20 +5108,11 @@ export function apply(ctx, config) {
       if (!existsSync(filePath)) throw bad('文件不存在：' + filePath)
       const existing = dbLoadDatasets().find((d) => d.fileSource && d.fileSource.path === filePath)
       if (existing) {
-        // 同一个文件反复点：复用已有表，按最新文件内容覆盖行
+        // 同一个文件反复点：复用已有表，按最新文件内容覆盖行（加工列跟着重算）
         const table = readTableFile(filePath)
-        if (table.header.length === existing.fields.length) {
-          existing.rows = table.rows.map((cells) => {
-            const values = {}
-            existing.fields.forEach((f, i) => {
-              const v = cells[i]
-              if (v === undefined || v === '') return
-              values[f.key] = f.type === 'number' ? Number(v) : v
-            })
-            return { id: newRowId(), date: dateFromTableCells(table.header, cells), values, tags: [] }
-          })
-          existing.fileSource.syncedAt = new Date().toISOString()
-          existing.fileSource.header = table.header
+        if (table.header.length === fileColsOf(existing)) {
+          rebuildRowsFromTable(existing, table)
+          recomputeAppliedColumns(existing)
           dbSaveDataset(existing)
           state.datasets = dbLoadDatasets()
           state.lastScan = null
@@ -4508,6 +5188,95 @@ export function apply(ctx, config) {
       state.datasets = dbLoadDatasets({ withRows: false })
       return state
     },
+    // 删加工列：cascade=true 时连带删掉依赖它的列（如 均价线 → 回踩拐头）
+    deleteColumn(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const label = str(payload?.label).trim()
+      const field = (ds.fields || []).find((f) => f.label === label)
+      if (!field) throw bad('表里没有这一列：' + label)
+      const steps = ds.appliedColumns || []
+      const refsOf = (step) => [step.source, step.amount, step.volume, step.vwap, step.low, step.open, step.target]
+        .map((x) => str(x)).filter(Boolean)
+      const dependents = steps
+        .filter((s) => str(s.out) !== label && refsOf(s).includes(label))
+        .map((s) => str(s.out))
+      const removed = [label].concat(payload?.cascade ? dependents : [])
+      const removedKeys = (ds.fields || []).filter((f) => removed.includes(f.label)).map((f) => f.key)
+      // 记下被删列的释义和加工参数：以后「恢复」或重新补列时，释义/调整记录不会丢
+      const tomb = (ds.deletedColumns || []).filter((d) => !removed.includes(d.label))
+      for (const name of removed) {
+        const field = (ds.fields || []).find((f) => f.label === name)
+        const step = steps.find((s) => str(s.out) === name) || null
+        if (field || step) {
+          tomb.push({ label: name, meta: field ? field.meta || null : null, step, at: new Date().toISOString() })
+        }
+      }
+      ds.deletedColumns = tomb.slice(-20)
+      ds.fields = (ds.fields || []).filter((f) => !removed.includes(f.label))
+      for (const row of ds.rows || []) {
+        for (const key of removedKeys) delete row.values[key]
+      }
+      ds.appliedColumns = steps.filter((s) => !removed.includes(str(s.out)))
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      state.lastColumn = { datasetId: ds.id, deleted: removed, dependents, at: new Date().toISOString() }
+      return state
+    },
+    // 清理空列：整列都没有值的列（导入时的「列12」之类）一次性删掉
+    dropEmptyColumns(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const rows = ds.rows || []
+      const isEmpty = (key) => rows.every((row) => {
+        const v = row.values ? row.values[key] : undefined
+        return v === undefined || v === null || String(v).trim() === ''
+      })
+      const removed = (ds.fields || []).filter((f) => isEmpty(f.key)).map((f) => f.label)
+      if (!removed.length) {
+        state.lastColumn = { datasetId: ds.id, deleted: [], dependents: [], at: new Date().toISOString() }
+        return state
+      }
+      const removedKeys = (ds.fields || []).filter((f) => removed.includes(f.label)).map((f) => f.key)
+      ds.fields = (ds.fields || []).filter((f) => !removed.includes(f.label))
+      for (const row of rows) {
+        for (const key of removedKeys) delete row.values[key]
+      }
+      ds.appliedColumns = (ds.appliedColumns || []).filter((s) => !removed.includes(str(s.out)))
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      state.lastColumn = { datasetId: ds.id, deleted: removed, dependents: [], at: new Date().toISOString() }
+      return state
+    },
+    // 改字段释义（ⓘ 弹窗），自动记一条调整记录
+    saveFieldMeta(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const label = str(payload?.label).trim()
+      const field = (ds.fields || []).find((f) => f.label === label)
+      if (!field) throw bad('表里没有这一列：' + label)
+      const meta = field.meta || { desc: '', formula: '', history: [] }
+      const nextDesc = str(payload?.desc).slice(0, 300)
+      const nextFormula = str(payload?.formula).slice(0, 300)
+      const changes = []
+      if (nextDesc !== str(meta.desc)) changes.push('释义改为：' + (nextDesc || '（空）'))
+      if (nextFormula !== str(meta.formula)) changes.push('公式改为：' + (nextFormula || '（空）'))
+      field.meta = {
+        desc: nextDesc,
+        formula: nextFormula,
+        history: (Array.isArray(meta.history) ? meta.history : []).concat(
+          changes.length ? [{ at: new Date().toISOString(), text: changes.join('；').slice(0, 200) }] : []
+        ).slice(-20)
+      }
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      return state
+    },
     async parseConditions(state, payload) {
       const card = (state.cards || []).find((c) => c.id === str(payload?.cardId).trim())
       if (!card) throw bad('找不到策略卡')
@@ -4540,6 +5309,7 @@ export function apply(ctx, config) {
     },
     applyColumn(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
       const ds = dbLoadDatasets().find((d) => d.id === datasetId)
       if (!ds) throw bad('找不到数据集')
       const step = {
@@ -4556,10 +5326,19 @@ export function apply(ctx, config) {
         low: str(payload?.low),
         open: str(payload?.open),
         band: num(payload?.band, 0.002),
+        pierce: Math.max(0, Math.min(0.1, num(payload?.pierce, 0))),
         prior: num(payload?.prior, 3),
         out: str(payload?.out)
       }
       const added = applyRuleToDataset(ds, { logic: JSON.stringify({ steps: [step] }) })
+      // 之前删过的列：把释义 / 调整记录一起恢复回来
+      const tomb = (ds.deletedColumns || []).find((d) => d.label === str(step.out))
+      if (tomb && tomb.meta) {
+        const field = (ds.fields || []).find((f) => f.label === str(step.out))
+        if (field) field.meta = normalizeFieldMeta(tomb.meta)
+      }
+      recordAppliedSteps(ds, [step])
+      tagAppliedMeta(ds)
       dbSaveDataset(ds)
       state.datasets = dbLoadDatasets({ withRows: false })
       state.lastRule = { datasetId: ds.id, added, at: new Date().toISOString() }
@@ -4567,12 +5346,20 @@ export function apply(ctx, config) {
     },
     applyRule(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
       const ds = dbLoadDatasets().find((d) => d.id === datasetId)
       if (!ds) throw bad('找不到数据集')
       const rule = (ds.rules || []).find((r) => r.id === str(payload?.id))
       if (!rule) throw bad('找不到规则')
       if (!rule.logic.trim()) throw bad('这条规则还没有可执行逻辑')
       const added = applyRuleToDataset(ds, rule)
+      let steps = []
+      try {
+        const logic = JSON.parse(rule.logic)
+        steps = Array.isArray(logic) ? logic : (Array.isArray(logic?.steps) ? logic.steps : [])
+      } catch { steps = [] }
+      recordAppliedSteps(ds, steps)
+      tagAppliedMeta(ds)
       dbSaveDataset(ds)
       state.datasets = dbLoadDatasets({ withRows: false })
       state.lastRule = { datasetId: ds.id, ruleId: rule.id, added, at: new Date().toISOString() }
@@ -4585,39 +5372,283 @@ export function apply(ctx, config) {
       state.dataset = dataset
       return state
     },
+    // 某笔回测附近的 K 线（给「看K线」用）：返回开仓前 before 根到平仓后 after 根
+    getTradeWindow(state, payload) {
+      const runId = str(payload?.runId).trim()
+      const run = (state.backtests || []).find((r) => r.id === runId)
+      if (!run) throw bad('找不到这次回测')
+      const list = Array.isArray(run.trades) && run.trades.length ? run.trades : (run.sample || [])
+      if (!list.length) throw bad('这次回测没有明细')
+      const index = Math.max(0, Math.min(list.length - 1, Math.round(num(payload?.index, 0))))
+      const trade = list[index]
+      if (!trade) throw bad('找不到这一笔')
+      const ds = dbLoadDatasets().find((d) => d.id === run.datasetId)
+      if (!ds) throw bad('这张数据表不在了')
+      const fields = Array.isArray(ds.fields) ? ds.fields : []
+      const byLabel = (re) => fields.find((f) => re.test(f.label)) || null
+      const timeField = byLabel(/时间/) || byLabel(/日期/)
+      const minuteField = byLabel(/分钟号/)
+      const openF = byLabel(/^开盘/) || byLabel(/开盘/)
+      const highF = byLabel(/最高/)
+      const lowF = byLabel(/最低/)
+      const closeF = byLabel(/^收盘/) || byLabel(/收盘/)
+      const priceF = fields.find((f) => f.key === str(run.priceField)) || closeF
+      const whenOf = (row) => tradeTimeOf(row, timeField, minuteField)
+      const rows = []
+      for (const row of dbRead.prepare('SELECT date, values_json FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').iterate(ds.id)) {
+        let values = {}
+        try { values = JSON.parse(row.values_json) || {} } catch { values = {} }
+        rows.push({ date: row.date || '', values })
+      }
+      addRowOrdinals(rows)
+      // 先按完整时间找，找不到再按日期找（老记录只有日期）
+      const findIdx = (want, fallback) => {
+        const target = str(want).trim()
+        if (!target) return fallback
+        for (let i = 0; i < rows.length; i++) if (whenOf(rows[i]) === target) return i
+        const day = target.slice(0, 10)
+        for (let i = 0; i < rows.length; i++) if (rows[i].date === day) return i
+        return fallback
+      }
+      const entryRaw = trade.openAt || trade.at || trade.openDate || trade.date
+      const entryIdx0 = findIdx(entryRaw, -1)
+      if (entryIdx0 < 0) throw bad('在表里找不到这一笔的 K 线（表可能重新导入过）')
+      const exitIdx0 = run.mode === 'pair' ? findIdx(trade.closeAt || trade.closeDate, entryIdx0) : entryIdx0
+      const before = Math.max(0, Math.min(120, Math.round(num(payload?.before, 20))))
+      const after = Math.max(0, Math.min(120, Math.round(num(payload?.after, 12))))
+      const from = Math.max(0, Math.min(entryIdx0, exitIdx0) - before)
+      const to = Math.min(rows.length - 1, Math.max(entryIdx0, exitIdx0) + after)
+      const conds = (Array.isArray(run.entryConditions) && run.entryConditions.length ? run.entryConditions : (run.conditions || [])).filter(isObject)
+      const numOf = (row, key) => {
+        const n = Number(row.values[key])
+        return Number.isFinite(n) ? n : null
+      }
+      const cmp = (left, op, right) => {
+        if (op === '>') return left > right
+        if (op === '<') return left < right
+        if (op === '>=') return left >= right
+        if (op === '<=') return left <= right
+        if (op === '==') return left === right
+        return left !== right
+      }
+      const matchBar = (row) => conds.length > 0 && conds.every((c) => {
+        const left = numOf(row, c.field)
+        let right
+        if (c.refField) {
+          const base = numOf(row, c.refField)
+          const factor = Number(c.refFactor)
+          right = base === null ? null : base * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
+        } else {
+          right = Number(c.value)
+        }
+        if (left === null || right === null || !Number.isFinite(right)) {
+          const a = String(row.values[c.field] === undefined ? '' : row.values[c.field])
+          const b = c.refField ? String(row.values[c.refField] === undefined ? '' : row.values[c.refField]) : String(c.value)
+          if (c.op === '==') return a === b
+          if (c.op === '!=') return a !== b
+          return false
+        }
+        return cmp(left, c.op, right)
+      })
+      const pick = (field, row) => {
+        if (!field) return null
+        const n = Number(row.values[field.key])
+        return Number.isFinite(n) ? n : null
+      }
+      // 均价线：优先直接用表里的「均价线」列（数据库同口径）；没有就按 金额/总手 当日累计现算
+      const vwapField = byLabel(/均价线/)
+      const amountField = byLabel(/^金额/) || byLabel(/金额/)
+      const volumeField = byLabel(/^总手/) || byLabel(/总手/) || byLabel(/^成交量/) || byLabel(/成交量/)
+      let calcVwap = null
+      if (!vwapField && amountField && volumeField && closeF) {
+        calcVwap = new Array(rows.length).fill(null)
+        let sumAmount = 0
+        let sumVolume = 0
+        let currentDay = null
+        for (let i = 0; i < rows.length; i++) {
+          const day = String(rows[i].date || '')
+          if (day !== currentDay) { currentDay = day; sumAmount = 0; sumVolume = 0 }
+          const amount = Number(rows[i].values[amountField.key])
+          const volume = Number(rows[i].values[volumeField.key])
+          if (Number.isFinite(amount)) sumAmount += amount
+          if (Number.isFinite(volume)) sumVolume += volume * 100
+          if (sumVolume <= 0) continue
+          let value = sumAmount / sumVolume
+          const close = Number(rows[i].values[closeF.key])
+          if (Number.isFinite(close) && close > 0 && value > 0) {
+            // 金额单位可能是元/千元/万元，用收盘价校准（和数据库均价线一致）
+            if (value < close * 0.05) value *= 10000
+            else if (value > close * 20) value /= 10000
+          }
+          calcVwap[i] = Math.round(value * 1000) / 1000
+        }
+      }
+      const vwapOf = (row, i) => {
+        if (vwapField) {
+          const n = Number(row.values[vwapField.key])
+          return Number.isFinite(n) ? n : null
+        }
+        return calcVwap ? calcVwap[i] : null
+      }
+      const bars = []
+      for (let i = from; i <= to; i++) {
+        const row = rows[i]
+        const price = pick(priceF, row)
+        const c = pick(closeF, row)
+        const base = c === null ? price : c
+        const o = pick(openF, row)
+        const h = pick(highF, row)
+        const l = pick(lowF, row)
+        bars.push({
+          t: whenOf(row),
+          o: o === null ? base : o,
+          h: h === null ? base : h,
+          l: l === null ? base : l,
+          c: base,
+          vwap: vwapOf(row, i),
+          hit: matchBar(row)
+        })
+      }
+      if (!bars.length) throw bad('这一段没有 K 线')
+      state.lastWindow = {
+        runId,
+        index,
+        entry: entryIdx0 - from,
+        exit: run.mode === 'pair' ? exitIdx0 - from : -1,
+        bars,
+        vwapLabel: vwapField ? vwapField.label : (calcVwap ? '均价线（现算）' : ''),
+        labels: {
+          open: openF ? openF.label : '',
+          high: highF ? highF.label : '',
+          low: lowF ? lowF.label : '',
+          close: closeF ? closeF.label : ''
+        },
+        before,
+        after,
+        at: new Date().toISOString()
+      }
+      return state
+    },
+    // 改某一列的加工参数（回踩拐头：走低根数 / 贴近度）并重算
+    updateCalcParams(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      const out = str(payload?.out).trim()
+      const params = isObject(payload?.params) ? payload.params : {}
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      inferAppliedSteps(ds)
+      const step = (ds.appliedColumns || []).find((st) => str(st.out) === out)
+      if (!step) throw bad('这列没有加工参数：' + out)
+      if (params.above !== undefined) step.above = Math.max(1, Math.min(10, Math.round(num(params.above, 3))))
+      if (params.band !== undefined) step.band = Math.max(0.0005, Math.min(0.05, num(params.band, 0.002)))
+      if (params.pierce !== undefined) step.pierce = Math.max(0, Math.min(0.1, num(params.pierce, 0)))
+      if (params.descending !== undefined) step.descending = params.descending !== false
+      if (params.yang !== undefined) step.yang = params.yang !== false
+      const { done, errors } = recomputeAppliedColumns(ds)
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      state.lastRule = { datasetId: ds.id, added: done, errors, at: new Date().toISOString() }
+      return state
+    },
+    // 重算表里所有加工列（老表没有 appliedColumns 时会先按列名反推）
+    recomputeColumns(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const inferred = inferAppliedSteps(ds)
+      const { done, errors } = recomputeAppliedColumns(ds)
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      state.lastRule = { datasetId: ds.id, added: done, inferred, errors, at: new Date().toISOString() }
+      return state
+    },
+    // 老回测记录只有日期：按 日期+成交价 反查 K 线，把 openAt/closeAt 补上（补完表格就能显示到分钟）
+    backfillRunTimes(state, payload) {
+      const runId = str(payload?.runId).trim()
+      const run = (state.backtests || []).find((r) => r.id === runId)
+      if (!run) throw bad('找不到这次回测')
+      const list = Array.isArray(run.trades) && run.trades.length ? run.trades : (run.sample || [])
+      if (!list.length) return state
+      if (list.every((t) => t.openAt || t.at)) return state
+      const ds = dbLoadDatasets().find((d) => d.id === run.datasetId)
+      if (!ds) return state
+      const fields = Array.isArray(ds.fields) ? ds.fields : []
+      const timeField = fields.find((f) => /时间/.test(f.label)) || fields.find((f) => /日期/.test(f.label)) || null
+      const minuteField = fields.find((f) => /分钟号/.test(f.label)) || null
+      const closeF = fields.find((f) => /^收盘/.test(f.label)) || fields.find((f) => f.key === str(run.priceField)) || null
+      if (!closeF) return state
+      const rows = []
+      for (const row of dbRead.prepare('SELECT date, values_json FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').iterate(ds.id)) {
+        let values = {}
+        try { values = JSON.parse(row.values_json) || {} } catch { values = {} }
+        rows.push({ date: row.date || '', values })
+      }
+      addRowOrdinals(rows)
+      const closeOf = (row) => Number(row.values[closeF.key])
+      const near = (a, b) => Number.isFinite(a) && Number.isFinite(b) && Math.abs(a - b) < 0.0015
+      let changed = 0
+      for (const trade of list) {
+        const openDay = str(trade.openDate || trade.openAt || trade.at).slice(0, 10)
+        const closeDay = str(trade.closeDate || trade.closeAt || trade.openDate).slice(0, 10)
+        const barsN = Number(trade.bars) || 0
+        // 老记录：用「开仓价 + 持有根数后的平仓价」两个条件一起找，避免同一天同价位反复出现时认错
+        if (!trade.openAt) {
+          const openPrice = Number(trade.openPrice)
+          const closePrice = Number(trade.closePrice)
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i].date !== openDay || !near(closeOf(rows[i]), openPrice)) continue
+            const j = i + barsN
+            const pairOk = run.mode !== 'pair' || (rows[j] && rows[j].date === closeDay && near(closeOf(rows[j]), closePrice))
+            if (!pairOk) continue
+            trade.openAt = tradeTimeOf(rows[i], timeField, minuteField)
+            if (!trade.closeAt && run.mode === 'pair' && rows[j]) trade.closeAt = tradeTimeOf(rows[j], timeField, minuteField)
+            changed += 1
+            break
+          }
+        }
+        // 已有开仓时间：按「开仓根 + 持有根数」直接推平仓那根
+        if (!trade.closeAt && trade.openAt) {
+          const idx = rows.findIndex((r) => tradeTimeOf(r, timeField, minuteField) === trade.openAt)
+          const j = idx >= 0 ? idx + barsN : -1
+          if (j >= 0 && rows[j]) { trade.closeAt = tradeTimeOf(rows[j], timeField, minuteField); changed += 1 }
+        }
+        if (!trade.at && trade.date) {
+          const price = Number(trade.price)
+          for (let i = 0; i < rows.length; i++) {
+            if (rows[i].date === str(trade.date).slice(0, 10) && near(closeOf(rows[i]), price)) {
+              trade.at = tradeTimeOf(rows[i], timeField, minuteField)
+              changed += 1
+              break
+            }
+          }
+        }
+      }
+      if (changed) state.lastHistoryFix = { runId, changed, at: new Date().toISOString() }
+      return state
+    },
     syncFileDataset(state, payload) {
       const id = str(payload?.id).trim()
       const current = dbLoadDatasets().find((d) => d.id === id)
       if (!current || !current.fileSource) throw bad('这不是文件源数据集')
       if (!existsSync(current.fileSource.path)) throw bad('文件不见了：' + current.fileSource.path)
       const table = readTableFile(current.fileSource.path)
-      if (table.header.length !== current.fields.length) {
-        throw bad('文件列数变了（原来 ' + current.fields.length + ' 列，现在 ' + table.header.length + ' 列），先别同步，核对一下表头')
+      const expectCols = fileColsOf(current)
+      if (table.header.length !== expectCols) {
+        throw bad('文件列数变了（原来 ' + expectCols + ' 列，现在 ' + table.header.length + ' 列），先别同步，核对一下表头')
       }
-      const timeIndex = current.fields.findIndex((f) => /时间|日期/.test(f.label))
-      const dateOfCells = (cells) => {
-        const raw = timeIndex >= 0 ? String(cells[timeIndex] || '') : ''
-        const hit = raw.match(/(\d{4})[-/.](\d{1,2})[-/.](\d{1,2})/)
-        return hit ? hit[1] + '-' + String(hit[2]).padStart(2, '0') + '-' + String(hit[3]).padStart(2, '0') : ''
-      }
-      const rows = table.rows.map((cells) => {
-        const values = {}
-        current.fields.forEach((f, i) => {
-          const v = cells[i]
-          if (v === undefined || v === '') return
-          values[f.key] = f.type === 'number' ? (numericCell(v) === null ? v : numericCell(v)) : v
-        })
-        return { id: newRowId(), date: dateOfCells(cells), values, tags: [] }
-      })
-      // 表头也按最新文件更新（修早先编码错误导入的乱码列名）
-      current.fields = current.fields.map((f, i) => Object.assign({}, f, { label: table.header[i] || f.label }))
-      if (current.fileSource) current.fileSource.header = table.header
-      const next = Object.assign({}, current, {
-        rows,
-        fileSource: Object.assign({}, current.fileSource, { header: table.header, syncedAt: new Date().toISOString() })
-      })
-      dbSaveDataset(next)
+      rebuildRowsFromTable(current, table)
+      // 同步会重建行，加工列（均价线/回踩拐头…）按记录自动重算
+      const { done, errors } = recomputeAppliedColumns(current)
+      dbSaveDataset(current)
       state.datasets = dbLoadDatasets()
+      state.lastSync = {
+        datasetId: current.id,
+        added: done,
+        errors,
+        at: new Date().toISOString()
+      }
       return state
     },
 
@@ -4751,6 +5782,18 @@ export function apply(ctx, config) {
       return state
     },
 
+    saveOutputSections(state, payload) {
+      const sections = normalizeOutputSections(payload?.sections)
+      if (!Array.isArray(payload?.sections) || !payload.sections.length) throw bad('至少要留一项输出结构')
+      state.outputSections = sections
+      return state
+    },
+
+    resetOutputSections(state) {
+      state.outputSections = AI_OUTPUT_DEFAULTS.map((s) => Object.assign({}, s))
+      return state
+    },
+
     async probe(state) {
       const t0 = Date.now()
       try {
@@ -4785,7 +5828,7 @@ export function apply(ctx, config) {
           : await aiKlineData(stock, period)
         const analysis = period.kind === 'minute' ? aiMinuteAnalysis(data) : aiKlineAnalysis(period, data)
         const template = state.prompts[periodKey] || AI_PROMPT_DEFAULTS[periodKey]
-        const prompt = buildAiPrompt(stock, period, analysis, template, extra)
+        const prompt = buildAiPrompt(stock, period, analysis, template, extra, state.outputSections)
         const result = await askHarnessText(ctx, prompt, { temperature: 0.3 })
         if (!result.ok) throw new Error(result.error || '模型不可用')
         const text = String(result.text || '').trim()
@@ -4898,7 +5941,9 @@ export function apply(ctx, config) {
     const suffix = url.pathname.slice(ROUTE_THEORY.length) || '/'
     try {
       if (req.method === 'GET' && (suffix === '/state' || suffix === '/')) {
+        try { syncPositionsDatasetIfChanged() } catch { /* ignore */ }
         theory.datasets = dbLoadDatasets({ withRows: false })
+        theory.positionsFields = state.positionsFields || []
         theory.dataFolder = dataFolder
         theory.dbFile = dbFile
         send(res, 200, { ok: true, dataDir, theory })
@@ -4909,9 +5954,11 @@ export function apply(ctx, config) {
         const action = theoryActions[str(body?.type)]
         if (!action) { send(res, 400, { ok: false, error: '未知操作' }); return }
         theory = await action(theory, isObject(body.payload) ? body.payload : {})
+        try { syncPositionsDatasetIfChanged() } catch { /* ignore */ }
         theory.datasets = dbLoadDatasets({ withRows: false })
+        theory.positionsFields = state.positionsFields || []
         theory.eval27 = eval27FromStandards(theory.standards)
-        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
+        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, lastSync: null, lastWindow: null, lastHistoryFix: null, positionsFields: [], dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
         send(res, 200, { ok: true, theory })
         return
       }

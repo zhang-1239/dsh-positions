@@ -3,7 +3,7 @@ import { mkdirSync, mkdtempSync, existsSync, readFileSync, rmSync, writeFileSync
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert'
-import { apply } from '../index.js'
+import { apply, __test } from '../index.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'positions-test-'))
 const routes = []
@@ -367,6 +367,103 @@ try {
   assert.strictEqual(posFull.rows.length, ledgerCount, '持仓表行数应与成交记录一致')
   console.log('OK 持仓表：自动生成 / 含归档列')
 
+  // 持仓镜像表：不能删、不能直接改、不能加加工列
+  const delPos = await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-positions' } })
+  assert.strictEqual(delPos.status, 400, '「持仓」表不允许删除')
+  assert.ok(String(delPos.body.error).indexOf('自动生成') >= 0, '应说明是持仓页自动生成的：' + delPos.body.error)
+  const savePos = await post('/theory/action', {
+    type: 'saveDataset',
+    payload: { dataset: { id: 'ds-positions', name: '持仓', fields: [{ key: 'f_x', label: 'x', type: 'text' }], rows: [] } }
+  })
+  assert.strictEqual(savePos.status, 400, '「持仓」表不允许直接保存')
+  const colPos = await post('/theory/action', { type: 'applyColumn', payload: { datasetId: 'ds-positions', op: 'minuteindex', out: '分钟号' } })
+  assert.strictEqual(colPos.status, 400, '「持仓」表不允许补加工列（会被同步抹掉）')
+  console.log('OK 持仓表只读：删/改/补列都被挡住')
+
+  // 持仓表自定义字段 → 表头管理刷新 → 值回填到镜像表
+  const addField = await post('/positions/action', { type: 'addPositionsField', payload: { label: '行业' } })
+  assert.strictEqual(addField.body.state.positionsFields.length, 1, '应记下自定义字段')
+  const pfKey = addField.body.state.positionsFields[0].key
+  assert.ok(addField.body.state.columns.some((c) => c.key === pfKey && !c.builtin), '加字段时应自动加到持仓页表头（否则没地方填值）')
+  const afterField = await get('/theory/state')
+  const posDs2 = afterField.body.theory.datasets.find((d) => d.id === 'ds-positions')
+  assert.ok(posDs2.fields.some((f) => f.label === '行业' && f.key === pfKey), '镜像表应带上新字段：' + JSON.stringify(posDs2.fields.map((f) => f.label)))
+  const syncCols = await post('/positions/action', { type: 'syncColumnsFromPositions', payload: {} })
+  assert.deepStrictEqual(syncCols.body.state.lastColumnSync.added, [], '加字段时已自动加到表头，再刷新不应重复加')
+  assert.ok(syncCols.body.state.columns.some((c) => c.key === pfKey && !c.builtin), '列 key 应与镜像字段一致（值才对得上）')
+  // 表头里被删掉后，刷新应能补回来
+  await post('/positions/action', { type: 'deleteColumn', payload: { key: pfKey } })
+  const syncBack = await post('/positions/action', { type: 'syncColumnsFromPositions', payload: {} })
+  assert.deepStrictEqual(syncBack.body.state.lastColumnSync.added, ['行业'], '表头缺列时刷新应补回来')
+  const againSync = await post('/positions/action', { type: 'syncColumnsFromPositions', payload: {} })
+  assert.deepStrictEqual(againSync.body.state.lastColumnSync.added, [], '重复刷新不应重复加列')
+  await post('/positions/action', { type: 'setField', payload: { name: '示例股票A', key: pfKey, value: '半导体' } })
+  const withValue = await get('/theory/state')
+  const posDs3 = withValue.body.theory.datasets.find((d) => d.id === 'ds-positions')
+  const fullRows = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-positions' } })).body.theory.dataset.rows
+  assert.ok(fullRows.some((r) => r.values.f_stock === '示例股票A' && r.values[pfKey] === '半导体'), '镜像表应回填每只股票的自定义字段值')
+  const refreshed = await post('/positions/action', { type: 'refreshPositionsMirror', payload: {} })
+  assert.strictEqual(refreshed.status, 200, '刷新持仓镜像表应成功')
+  assert.strictEqual(refreshed.body.refreshed, true, '应真的重建了一次')
+  await post('/positions/action', { type: 'deletePositionsField', payload: { key: pfKey } })
+  const afterDelete = await get('/theory/state')
+  const posDs4 = afterDelete.body.theory.datasets.find((d) => d.id === 'ds-positions')
+  assert.ok(!posDs4.fields.some((f) => f.key === pfKey), '删掉自定义字段后镜像表不应再有这列')
+  await post('/positions/action', { type: 'deleteColumn', payload: { key: pfKey } })
+  console.log('OK 持仓表自定义字段：加字段 → 表头刷新 → 填值 → 镜像回填 → 删除')
+
+  // 自定义字段的规则/释义：可保存、记调整记录；AI 生成在没模型时应报错而不是崩
+  const addField2 = await post('/positions/action', { type: 'addPositionsField', payload: { label: '今年至今收益' } })
+  const pf2 = addField2.body.state.positionsFields.find((f) => f.label === '今年至今收益')
+  const metaSave = await post('/positions/action', {
+    type: 'savePositionsFieldMeta',
+    payload: { key: pf2.key, desc: '（现价 ÷ 年初收盘 − 1）× 100%', formula: '今年至今收益 = 现价 / 年初收盘 × 100 - 100' }
+  })
+  assert.strictEqual(metaSave.status, 200, '应能保存字段规则')
+  const savedField = metaSave.body.state.positionsFields.find((f) => f.key === pf2.key)
+  assert.strictEqual(savedField.desc, '（现价 ÷ 年初收盘 − 1）× 100%')
+  assert.strictEqual(savedField.history.length, 1, '保存应记一条调整记录')
+  const metaReload = await get('/positions/state')
+  assert.strictEqual(metaReload.body.state.positionsFields.find((f) => f.key === pf2.key).desc, '（现价 ÷ 年初收盘 − 1）× 100%', '字段规则应落盘')
+  const aiNoModel = await post('/positions/action', { type: 'aiPositionsFieldRule', payload: { key: pf2.key } })
+  assert.strictEqual(aiNoModel.status, 400, '没模型时 AI 生成应报错')
+  await post('/positions/action', { type: 'deletePositionsField', payload: { key: pf2.key } })
+  // 表达式求值：只支持 + - * / 括号 + 变量
+  assert.strictEqual(__test.evalStockExpr('(1+2)*3', {}), 9, '四则运算 + 括号')
+  assert.strictEqual(__test.evalStockExpr('(现价*累计数量-累计投入)/累计投入*100', { 现价: 10, 累计数量: 200, 累计投入: 1800 }), 11.1111, '带变量')
+  assert.strictEqual(__test.evalStockExpr('1/0', {}), null, '除零返回 null')
+  assert.strictEqual(__test.evalStockExpr('1+', {}), null, '语法不完整返回 null')
+  assert.strictEqual(__test.evalStockExpr('恶意代码(1)', {}), null, '不认识的变量算不出来')
+  const vars = __test.stockCalcVars({ price: 10, records: [{ side: '买入', price: 9, qty: 200, fee: 0 }] })
+  assert.strictEqual(vars.累计数量, 200)
+  assert.strictEqual(vars.累计投入, 1800)
+  assert.strictEqual(vars.市值, 2000)
+  assert.strictEqual(vars.盈亏, 200)
+  // 自定义字段填了计算规则：镜像表里由后台算出值（不再是 —）
+  const addExpr = await post('/positions/action', { type: 'addPositionsField', payload: { label: '投入翻倍' } })
+  const pfExpr = addExpr.body.state.positionsFields.find((f) => f.label === '投入翻倍')
+  await post('/positions/action', {
+    type: 'savePositionsFieldMeta',
+    payload: { key: pfExpr.key, desc: '累计投入 ×2', formula: '累计投入*2', expr: '累计投入*2' }
+  })
+  const syncExpr = await post('/positions/action', { type: 'refreshPositionsMirror', payload: {} })
+  assert.strictEqual(syncExpr.status, 200, '刷新应成功')
+  const stateWithExpr = await get('/theory/state')
+  const dsExpr = stateWithExpr.body.theory.datasets.find((d) => d.id === 'ds-positions')
+  assert.ok((dsExpr.fields || []).some((f) => f.key === pfExpr.key), '镜像表应带这个字段')
+  const rowsExpr = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-positions' } })).body.theory.dataset.rows
+  const sample = rowsExpr.find((r) => r.values.f_stock === '示例股票A')
+  assert.ok(sample, '应有示例股票A的行')
+  const stockA = (await get('/positions/state')).body.state.stocks.find((x) => x.name === '示例股票A')
+  const expectVal = __test.stockCalcVars(stockA).累计投入 * 2
+  assert.ok(Number.isFinite(Number(sample.values[pfExpr.key])), '计算字段应有数值，实际：' + JSON.stringify(sample.values[pfExpr.key]))
+  assert.ok(Math.abs(Number(sample.values[pfExpr.key]) - expectVal) < 1e-4, '值应 = 累计投入×2：' + sample.values[pfExpr.key] + ' vs ' + expectVal)
+  const posAfterExpr = (await get('/positions/state')).body.state
+  assert.ok(String(posAfterExpr.stocks.find((x) => x.name === '示例股票A').fields[pfExpr.key]) === String(sample.values[pfExpr.key]), '持仓页字段也应写回算出来的值')
+  await post('/positions/action', { type: 'deletePositionsField', payload: { key: pfExpr.key } })
+  console.log('OK 定制字段计算：表达式求值 + 镜像表由后台算出 + 写回持仓页')
+  console.log('OK 持仓字段规则：释义/公式保存 + 调整记录 + 无模型时 AI 报错')
+
   // 1b. 库结构 + 只读 SQL
   const inspected = await post('/theory/action', { type: 'inspectDb' })
   const tableNames = inspected.body.theory.dbInfo.tables.map((t) => t.name)
@@ -609,6 +706,277 @@ try {
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-bt', keepLogs: true } })
   console.log('OK 策略卡回测：条件求值 + 未来 N 日收益')
 
+  // 分钟级回测明细：开仓/平仓带时间 + 取一笔的 K 线窗口
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-min', name: '分钟K线',
+        fields: [
+          { key: 'm_time', label: '时间', type: 'text' },
+          { key: 'm_open', label: '开盘', type: 'number' },
+          { key: 'm_high', label: '最高', type: 'number' },
+          { key: 'm_low', label: '最低', type: 'number' },
+          { key: 'm_close', label: '收盘', type: 'number' },
+          { key: 'm_vol', label: '总手', type: 'number' },
+          { key: 'm_amt', label: '金额', type: 'number' }
+        ],
+        rows: [
+          '2026-10-16 09:31', '2026-10-16 09:32', '2026-10-16 09:33', '2026-10-16 09:34', '2026-10-16 09:35'
+        ].map((t, i) => ({
+          date: '2026-10-16',
+          values: {
+            m_time: t, m_open: 1 + i * 0.01, m_high: 1.02 + i * 0.01, m_low: 0.98 + i * 0.01,
+            m_close: 1.01 + i * 0.01, m_vol: 10, m_amt: 1000 * (i + 1)
+          }
+        }))
+      }
+    }
+  })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: 'card-min', name: '分钟卡', action: 'buy', conditions: [{ field: 'm_close', op: '>', value: 1 }], exitConditions: [{ field: 'm_close', op: '>', value: 1.02 }], holdDays: 2 } }
+  })
+  const btMin = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-min', datasetId: 'ds-min', priceField: 'm_close', holdDays: 2 }
+  })
+  const minRun = btMin.body.theory.backtests[0]
+  assert.ok(minRun, '分钟回测应产生记录')
+  assert.ok(minRun.trades.length >= 1, '分钟回测应有配对交易')
+  assert.ok(/09:\d{2}/.test(String(minRun.trades[0].openAt)), '开仓时间应带时分：' + minRun.trades[0].openAt)
+  assert.ok(/09:\d{2}/.test(String(minRun.trades[0].closeAt)), '平仓时间应带时分：' + minRun.trades[0].closeAt)
+  const win = await post('/theory/action', { type: 'getTradeWindow', payload: { runId: minRun.id, index: 0, before: 2, after: 2 } })
+  assert.ok(win.body.theory.lastWindow, '应返回 K 线窗口：' + JSON.stringify(win.body).slice(0, 200))
+  const w = win.body.theory.lastWindow
+  assert.ok(w.bars.length >= 3, '窗口里应有多根 K 线')
+  assert.ok(w.entry >= 0 && w.entry < w.bars.length, '买入点应落在窗口里')
+  assert.ok(w.bars.every((b) => Number.isFinite(b.c) && Number.isFinite(b.h) && Number.isFinite(b.l)), 'K 线应有开高低收')
+  assert.ok(w.bars.some((b) => b.hit), '应有条件命中的 K 线')
+  assert.ok(/09:\d{2}/.test(String(w.bars[0].t)), 'K 线时间应带时分')
+  assert.ok(w.bars.every((b) => Number.isFinite(Number(b.vwap))), '每根 K 线都应有均价线（用 金额/总手 现算）：' + JSON.stringify(w.bars.map((b) => b.vwap)))
+  assert.ok(Math.abs(Number(w.bars[0].vwap) - 1) < 0.001, '第 1 根均价线 = 1000/(10×100) = 1')
+  assert.ok(Math.abs(Number(w.bars[1].vwap) - 1.5) < 0.001, '第 2 根均价线 = 3000/2000 = 1.5')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-min', keepLogs: true } })
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-min' } })
+  console.log('OK 回测明细：开仓/平仓带时间 / 取K线窗口 / 条件命中标记')
+
+  // 时间只有「日期,星期」+ 分钟号 的同花顺导出：按交易时段推算 HH:MM
+  const tf = { key: 'f1' }
+  const mf = { key: 'f2' }
+  const at9 = __test.tradeTimeOf({ date: '2026-10-16', values: { f1: '2026-10-16,三', f2: 1 } }, tf, mf)
+  assert.strictEqual(at9, '2026-10-16 09:30', '第 1 根应是 09:30：' + at9)
+  const atMid = __test.tradeTimeOf({ date: '2026-10-16', values: { f1: '2026-10-16,三', f2: 121 } }, tf, mf)
+  assert.strictEqual(atMid, '2026-10-16 13:00', '第 121 根应跳到 13:00：' + atMid)
+  const withTime = __test.tradeTimeOf({ date: '2026-10-16', values: { f1: '2026-10-16 10:05' } }, tf, null)
+  assert.strictEqual(withTime, '2026-10-16 10:05', '已有分时就直接用')
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-noTime', name: '只有日期的分钟表',
+        fields: [
+          { key: 't1', label: '时间', type: 'text' },
+          { key: 't2', label: '开盘', type: 'number' },
+          { key: 't3', label: '最高', type: 'number' },
+          { key: 't4', label: '最低', type: 'number' },
+          { key: 't5', label: '收盘', type: 'number' },
+          { key: 't6', label: '分钟号', type: 'number' }
+        ],
+        rows: [1, 2, 3, 4, 5].map((n) => ({
+          date: '2026-10-16',
+          values: { t1: '2026-10-16,三', t2: 1 + n * 0.01, t3: 1.03 + n * 0.01, t4: 0.99 + n * 0.01, t5: 1 + n * 0.01, t6: n }
+        }))
+      }
+    }
+  })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: { card: { id: 'card-notime', name: '无时分卡', action: 'buy', conditions: [{ field: 't5', op: '>', value: 1 }], exitConditions: [{ field: 't5', op: '>', value: 1.02 }], holdDays: 3 } }
+  })
+  const btNoTime = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-notime', datasetId: 'ds-noTime', priceField: 't5', holdDays: 3 }
+  })
+  const noTimeRun = btNoTime.body.theory.backtests[0]
+  assert.ok(noTimeRun && noTimeRun.trades.length, '应有配对交易')
+  assert.ok(/09:\d{2}/.test(String(noTimeRun.trades[0].openAt)), '只有日期时也应用分钟号推算出时分：' + noTimeRun.trades[0].openAt)
+  const winNoTime = await post('/theory/action', { type: 'getTradeWindow', payload: { runId: noTimeRun.id, index: 0, before: 1, after: 1 } })
+  assert.ok(/09:\d{2}/.test(String(winNoTime.body.theory.lastWindow.bars[0].t)), 'K 线时间也应带时分')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-notime', keepLogs: true } })
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-noTime' } })
+  console.log('OK 无时分导出：按分钟号推算 09:30 起的时间 / K线同样带时分')
+
+  // 老表（有加工列但没有 appliedColumns）：重算时按列名反推并补齐
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-legacy', name: '老表',
+        fields: [
+          { key: 'l_time', label: '时间', type: 'text' },
+          { key: 'l_open', label: '开盘', type: 'number' },
+          { key: 'l_close', label: '收盘', type: 'number' },
+          { key: 'l_vol', label: '总手', type: 'number' },
+          { key: 'l_amt', label: '金额', type: 'number' },
+          { key: 'calc-x1', label: '均价线', type: 'number' },
+          { key: 'calc-x2', label: '分钟号', type: 'number' },
+          { key: 'calc-x3', label: '每日开涨幅', type: 'number' }
+        ],
+        rows: [1, 2, 3].map((n) => ({
+          date: '2026-11-04',
+          values: { l_time: '2026-11-04 09:3' + n, l_open: 1 + n * 0.01, l_close: 1 + n * 0.01, l_vol: 10, l_amt: 1000 * n }
+        }))
+      }
+    }
+  })
+  const legacy = await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-legacy' } })
+  assert.ok(legacy.body.theory.lastRule.inferred >= 3, '应按列名反推出 3 条加工参数')
+  const legacyRows = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-legacy' } })).body.theory.dataset.rows
+  assert.strictEqual(legacyRows[0].values['calc-x2'], 1, '分钟号应重算出来')
+  assert.strictEqual(legacyRows[2].values['calc-x2'], 3)
+  assert.ok(Number.isFinite(Number(legacyRows[1].values['calc-x1'])), '均价线应重算出来')
+  assert.strictEqual(legacyRows[0].values['calc-x3'], 0, '每日开涨幅应重算出来')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-legacy' } })
+  console.log('OK 老表重算：按列名反推加工参数并补齐')
+
+  // 回踩拐头（新口径）：前 3 根收盘在均价线上方且依次走低，本根贴近均价线、收阳、收盘高于均价线
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-pull', name: '回踩表',
+        fields: [
+          { key: 'p_time', label: '时间', type: 'text' },
+          { key: 'p_open', label: '开盘', type: 'number' },
+          { key: 'p_high', label: '最高', type: 'number' },
+          { key: 'p_low', label: '最低', type: 'number' },
+          { key: 'p_close', label: '收盘', type: 'number' },
+          { key: 'p_vwap', label: '均价线', type: 'number' },
+          { key: 'calc-p', label: '回踩拐头', type: 'number' }
+        ],
+        rows: [
+          { date: '2026-11-11', values: { p_time: '09:35', p_open: 1.3, p_high: 1.32, p_low: 1.29, p_close: 1.31, p_vwap: 1.28 } },
+          { date: '2026-11-11', values: { p_time: '09:36', p_open: 1.31, p_high: 1.32, p_low: 1.3, p_close: 1.305, p_vwap: 1.285 } },
+          { date: '2026-11-11', values: { p_time: '09:37', p_open: 1.3, p_high: 1.31, p_low: 1.295, p_close: 1.3, p_vwap: 1.29 } },
+          { date: '2026-11-11', values: { p_time: '09:38', p_open: 1.295, p_high: 1.302, p_low: 1.2905, p_close: 1.301, p_vwap: 1.291 } },
+          { date: '2026-11-11', values: { p_time: '09:39', p_open: 1.301, p_high: 1.305, p_low: 1.3005, p_close: 1.302, p_vwap: 1.291 } }
+        ]
+      }
+    }
+  })
+  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-pull' } })
+  const pull = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-pull' } })).body.theory.dataset
+  const pullKey = pull.fields.find((f) => f.label === '回踩拐头').key
+  assert.strictEqual(Number(pull.rows[3].values[pullKey]), 1, '第 4 根应命中回踩拐头：' + JSON.stringify(pull.rows.map((r) => r.values[pullKey])))
+  assert.strictEqual(Number(pull.rows[0].values[pullKey]), 0, '第 1 根没有前 3 根，不应命中')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-pull' } })
+  console.log('OK 回踩拐头：前 3 根在均价线上方且走低 + 本根贴近均价线收阳')
+
+  // 改加工参数（走低根数 / 贴近度）后重算
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-param', name: '参数表',
+        fields: [
+          { key: 'q_time', label: '时间', type: 'text' },
+          { key: 'q_open', label: '开盘', type: 'number' },
+          { key: 'q_low', label: '最低', type: 'number' },
+          { key: 'q_close', label: '收盘', type: 'number' },
+          { key: 'q_vwap', label: '均价线', type: 'number' },
+          { key: 'calc-q', label: '回踩拐头', type: 'number' }
+        ],
+        rows: [
+          { date: '2026-11-11', values: { q_time: '09:35', q_open: 1.3, q_low: 1.29, q_close: 1.31, q_vwap: 1.28 } },
+          { date: '2026-11-11', values: { q_time: '09:36', q_open: 1.3005, q_low: 1.2995, q_close: 1.301, q_vwap: 1.292 } }
+        ]
+      }
+    }
+  })
+  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-param' } })
+  const beforeParam = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-param' } })).body.theory.dataset
+  const pq = beforeParam.fields.find((f) => f.label === '回踩拐头').key
+  const beforeVal = Number(beforeParam.rows[1].values[pq])
+  const upd = await post('/theory/action', {
+    type: 'updateCalcParams',
+    payload: { datasetId: 'ds-param', out: '回踩拐头', params: { above: 1, band: 0.01 } }
+  })
+  assert.strictEqual(upd.status, 200, '改参数应成功：' + JSON.stringify(upd.body && upd.body.error))
+  const afterParam = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-param' } })).body.theory.dataset
+  const afterVal = Number(afterParam.rows[1].values[pq])
+  assert.strictEqual(beforeVal, 0, '2 根数据时前 3 根不够，原来不命中')
+  assert.strictEqual(afterVal, 1, '走低根数改成 1 后应命中')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-param' } })
+  console.log('OK 加工参数：走低根数/贴近度可改并立刻重算')
+
+  // 第二种信号：破线收回（最低跌破均价线，收盘站上，收阳；不需要前 N 根条件）
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-pierce', name: '破线表',
+        fields: [
+          { key: 'z_time', label: '时间', type: 'text' },
+          { key: 'z_open', label: '开盘', type: 'number' },
+          { key: 'z_low', label: '最低', type: 'number' },
+          { key: 'z_close', label: '收盘', type: 'number' },
+          { key: 'z_vwap', label: '均价线', type: 'number' },
+          { key: 'calc-z', label: '回踩拐头', type: 'number' }
+        ],
+        rows: [
+          { date: '2026-11-11', values: { z_time: '09:30', z_open: 1.0, z_low: 0.995, z_close: 0.997, z_vwap: 1.0 } },
+          { date: '2026-11-11', values: { z_time: '09:31', z_open: 0.998, z_low: 0.99, z_close: 1.0, z_vwap: 0.997 } }
+        ]
+      }
+    }
+  })
+  await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: 'ds-pierce', op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, prior: 2, out: '回踩拐头' }
+  })
+  const pierceOff = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-pierce' } })).body.theory.dataset
+  const pz = pierceOff.fields.find((f) => f.label === '回踩拐头').key
+  assert.strictEqual(Number(pierceOff.rows[1].values[pz]), 0, '没开下穿容差时，破线那根不命中')
+  await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: 'ds-pierce', op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0.01, prior: 2, out: '回踩拐头' }
+  })
+  const pierceOn = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-pierce' } })).body.theory.dataset
+  assert.strictEqual(Number(pierceOn.rows[1].values[pz]), 1, '开启下穿容差后，破线收回应命中')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-pierce' } })
+  console.log('OK 回踩第二种信号：破线收回（下穿容差 > 0 才启用）')
+
+  // 连续低于均线根数：收盘 < 均价线×0.997 累加，回到上方归零，跨日重置
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-below', name: '破线表',
+        fields: [
+          { key: 'b_time', label: '时间', type: 'text' },
+          { key: 'b_close', label: '收盘', type: 'number' },
+          { key: 'b_vwap', label: '均价线', type: 'number' },
+          { key: 'calc-b', label: '低于均线根数', type: 'number' }
+        ],
+        rows: [
+          { date: '2026-11-11', values: { b_time: '09:30', b_close: 1.0, b_vwap: 1.0 } },
+          { date: '2026-11-11', values: { b_time: '09:31', b_close: 0.996, b_vwap: 1.0 } },
+          { date: '2026-11-11', values: { b_time: '09:32', b_close: 0.995, b_vwap: 1.0 } },
+          { date: '2026-11-11', values: { b_time: '09:33', b_close: 1.0, b_vwap: 1.0 } },
+          { date: '2026-11-12', values: { b_time: '09:30', b_close: 0.994, b_vwap: 1.0 } }
+        ]
+      }
+    }
+  })
+  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-below' } })
+  const below = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-below' } })).body.theory.dataset
+  const belowKey = below.fields.find((f) => f.label === '低于均线根数').key
+  const streakVals = below.rows.map((r) => Number(r.values[belowKey]))
+  assert.deepStrictEqual(streakVals, [0, 1, 2, 0, 1], '连续计数应按日重置：' + JSON.stringify(streakVals))
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-below' } })
+  console.log('OK 低于均线根数：连续计数 / 回到线上归零 / 跨日重置')
+
   // 策略卡多组标签：先选字段再选值
   const cardTags = await post('/theory/action', {
     type: 'saveCard',
@@ -701,6 +1069,153 @@ try {
   assert.strictEqual(calcDs.rows[2].values[byLabel('量比2')], 1, '量比应为 1')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-calc' } })
   console.log('OK 规则执行器：均价线 / RSI / 前低 / 量比')
+
+  // 加工列：记录在表上 + 同步文件后自动重算 + 删列/依赖 + 释义记录
+  const calcDir = join(dir, 'calc')
+  mkdirSync(calcDir, { recursive: true })
+  const calcPath = join(calcDir, '加工.csv')
+  const calcCsv = (rows) => '时间,收盘,最低,开盘,总手,金额\r\n' + rows.join('\r\n')
+  writeFileSync(calcPath, calcCsv([
+    '2025-02-03 09:31,1,1,1,10,1000',
+    '2025-02-03 09:32,2,2,1,10,2000',
+    '2025-02-03 09:33,3,3,2,10,3000'
+  ]), 'utf8')
+  const calcCreated = await post('/theory/action', { type: 'createFileDataset', payload: { path: calcPath, name: '加工同步' } })
+  const calcId = calcCreated.body.theory.datasets.find((d) => d.name === '加工同步').id
+  const addVwap = await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: calcId, op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' }
+  })
+  assert.deepStrictEqual(addVwap.body.theory.lastRule.added, ['均价线'])
+  await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: calcId, op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, prior: 0, out: '回踩拐头' }
+  })
+  let calcFile = (await post('/theory/action', { type: 'getDataset', payload: { id: calcId } })).body.theory.dataset
+  assert.deepStrictEqual(calcFile.appliedColumns.map((s) => s.out), ['均价线', '回踩拐头'], '加工项应记在表上')
+  assert.strictEqual(calcFile.fields.filter((f) => f.meta && f.meta.desc).length >= 2, true, '加工列应带释义')
+  const vwapKey = calcFile.fields.find((f) => f.label === '均价线').key
+  assert.strictEqual(calcFile.rows[1].values[vwapKey], 1.5, '重算前均价线应为 1.5')
+
+  // 同步：文件多一行 → 行按文件重建，加工列自动重算
+  writeFileSync(calcPath, calcCsv([
+    '2025-02-03 09:31,1,1,1,10,1000',
+    '2025-02-03 09:32,2,2,1,10,2000',
+    '2025-02-03 09:33,3,3,2,10,3000',
+    '2025-02-04 09:31,5,5,5,10,5000'
+  ]), 'utf8')
+  const syncedCalc = await post('/theory/action', { type: 'syncFileDataset', payload: { id: calcId } })
+  assert.ok(syncedCalc.status === 200, '有加工列时同步不应报列数变了：' + JSON.stringify(syncedCalc.body).slice(0, 200))
+  assert.deepStrictEqual(syncedCalc.body.theory.lastSync.added, ['均价线', '回踩拐头'], '同步后应自动重算加工列')
+  calcFile = (await post('/theory/action', { type: 'getDataset', payload: { id: calcId } })).body.theory.dataset
+  assert.strictEqual(calcFile.rows.length, 4, '同步后应为 4 行')
+  assert.strictEqual(calcFile.rows[1].values[vwapKey], 1.5, '同步后均价线应重算回来')
+  assert.strictEqual(calcFile.rows[3].values[vwapKey], 5, '新的一天均价线从当天重置')
+  assert.strictEqual(calcFile.rows[0].date, '2025-02-03', '同步后日期不应丢')
+
+  // 删有依赖的列：先报依赖，再级联删
+  const delVwap = await post('/theory/action', { type: 'deleteColumn', payload: { datasetId: calcId, label: '均价线' } })
+  assert.deepStrictEqual(delVwap.body.theory.lastColumn.deleted, ['均价线'])
+  assert.deepStrictEqual(delVwap.body.theory.lastColumn.dependents, ['回踩拐头'], '应提示回踩拐头依赖它')
+  calcFile = (await post('/theory/action', { type: 'getDataset', payload: { id: calcId } })).body.theory.dataset
+  assert.ok(!calcFile.fields.some((f) => f.label === '均价线'), '均价线应被删掉')
+  assert.ok(calcFile.fields.some((f) => f.label === '回踩拐头'), '未级联时回踩拐头还在')
+  assert.deepStrictEqual(calcFile.appliedColumns.map((s) => s.out), ['回踩拐头'], '删列后加工项也要去掉')
+  await post('/theory/action', { type: 'applyColumn', payload: { datasetId: calcId, op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' } })
+  const cascade = await post('/theory/action', { type: 'deleteColumn', payload: { datasetId: calcId, label: '均价线', cascade: true } })
+  assert.deepStrictEqual(cascade.body.theory.lastColumn.deleted, ['均价线', '回踩拐头'], '级联应把回踩拐头一起删')
+  calcFile = (await post('/theory/action', { type: 'getDataset', payload: { id: calcId } })).body.theory.dataset
+  assert.strictEqual(calcFile.fields.filter((f) => f.key.startsWith('calc-')).length, 0, '级联后不应剩加工列')
+
+  // 释义/公式可改，并留调整记录
+  await post('/theory/action', { type: 'applyColumn', payload: { datasetId: calcId, op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' } })
+  const metaSaved = await post('/theory/action', {
+    type: 'saveFieldMeta',
+    payload: { datasetId: calcId, label: '均价线', desc: '我自己写的释义', formula: 'Σ金额/Σ量' }
+  })
+  const metaField = metaSaved.body.theory.datasets.find((d) => d.id === calcId).fields.find((f) => f.label === '均价线')
+  assert.strictEqual(metaField.meta.desc, '我自己写的释义')
+  assert.strictEqual(metaField.meta.history.length >= 1, true, '改释义应记调整记录')
+  // 删列后重新补列：释义与调整记录应恢复
+  await post('/theory/action', { type: 'deleteColumn', payload: { datasetId: calcId, label: '均价线' } })
+  await post('/theory/action', { type: 'applyColumn', payload: { datasetId: calcId, op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' } })
+  const metaBack = (await post('/theory/action', { type: 'getDataset', payload: { id: calcId } })).body.theory.dataset.fields.find((f) => f.label === '均价线')
+  assert.strictEqual(metaBack.meta.desc, '我自己写的释义', '删列后重新补列，释义应恢复')
+  assert.ok(metaBack.meta.history.length >= 1, '调整记录应保留')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: calcId } })
+  console.log('OK 加工列：记录在表上 / 同步自动重算 / 删列与依赖 / 释义记录')
+
+  // AI 输出结构：默认四段 / 可改可排序 / 拼进提示词
+  const ai0 = await get('/ai/state')
+  assert.deepStrictEqual(ai0.body.ai.outputSections.map((s) => s.title), ['结论', '依据', '操作建议', '风险和失败'], '默认应有四段输出结构')
+  const promptDefault = __test.buildAiPrompt(
+    { name: '三花智控', code: '002050', market: '深A' },
+    { label: '日线', kind: 'day' },
+    { snapshot: { asOf: '2026-12-12' }, block: '【数据】…' },
+    '看日线',
+    '',
+    ai0.body.ai.outputSections
+  )
+  assert.ok(promptDefault.includes('1. 结论：'), '提示词应带结论段')
+  assert.ok(promptDefault.includes('4. 风险和失败：'), '提示词应带风险和失败段')
+  assert.ok(promptDefault.includes('5. 中文，300~600 字'), '结尾字数要求应排在最后')
+  const savedSections = await post('/ai/action', {
+    type: 'saveOutputSections',
+    payload: {
+      sections: [
+        { id: 'a', title: '先说判断', hint: '一句话说多空' },
+        { id: 'b', title: '操作建议', hint: '持有/未持有怎么办' },
+        { id: 'c', title: '', hint: '没标题的应被丢掉' }
+      ]
+    }
+  })
+  assert.deepStrictEqual(savedSections.body.ai.outputSections.map((s) => s.title), ['先说判断', '操作建议'], '空标题应被丢掉')
+  const promptCustom = __test.buildAiPrompt(
+    { name: 'X', code: '000001', market: '深A' },
+    { label: '日线', kind: 'day' },
+    { snapshot: { asOf: '2026-12-12' }, block: '' },
+    '模板',
+    '',
+    savedSections.body.ai.outputSections
+  )
+  assert.ok(promptCustom.includes('1. 先说判断：一句话说多空；'), '自定义标题与说明应拼进提示词：' + promptCustom.slice(-200))
+  assert.ok(promptCustom.includes('3. 中文，300~600 字'), '两段时字数要求应排第 3')
+  const aiReloaded = await get('/ai/state')
+  assert.strictEqual(aiReloaded.body.ai.outputSections.length, 2, '输出结构应落盘')
+  const resetSections = await post('/ai/action', { type: 'resetOutputSections' })
+  assert.strictEqual(resetSections.body.ai.outputSections.length, 4, '恢复默认应回到四段')
+  const emptySections = await post('/ai/action', { type: 'saveOutputSections', payload: { sections: [] } })
+  assert.strictEqual(emptySections.status, 400, '不允许保存空结构')
+  console.log('OK AI 输出结构：默认四段 / 可增删排序 / 拼进提示词')
+
+  // 清理空列：整列没值的列一次删掉
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-empty', name: '空列测试',
+        fields: [
+          { key: 'f1', label: '时间', type: 'text' },
+          { key: 'f2', label: '收盘', type: 'number' },
+          { key: 'f3', label: '列12', type: 'text' },
+          { key: 'f4', label: '列13', type: 'text' }
+        ],
+        rows: [
+          { values: { f1: '2026-12-01 09:30', f2: 10 } },
+          { values: { f1: '2026-12-01 09:31', f2: 11 } }
+        ]
+      }
+    }
+  })
+  const cleaned = await post('/theory/action', { type: 'dropEmptyColumns', payload: { datasetId: 'ds-empty' } })
+  assert.deepStrictEqual(cleaned.body.theory.lastColumn.deleted, ['列12', '列13'], '应删掉两个全空列')
+  const cleanDs = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-empty' } })).body.theory.dataset
+  assert.deepStrictEqual(cleanDs.fields.map((f) => f.label), ['时间', '收盘'], '应只剩有值的两列')
+  assert.strictEqual(cleanDs.rows.length, 2, '行不应受影响')
+  const cleanAgain = await post('/theory/action', { type: 'dropEmptyColumns', payload: { datasetId: 'ds-empty' } })
+  assert.deepStrictEqual(cleanAgain.body.theory.lastColumn.deleted, [], '没有空列时应返回空数组')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-empty' } })
+  console.log('OK 清理空列：整列无值才删 / 行不受影响')
   console.log('OK 字段输出：按股票名取最新行，持仓引用列算出「低」')
 
   // 默认删卡：连关联日志一起删
@@ -716,6 +1231,35 @@ try {
   assert.strictEqual(wiped.body.theory.cards.length, 0)
   assert.strictEqual(wiped.body.theory.logs.length, 1)
   console.log('OK 理论库联动：转化草稿 / 自定义标签保留 / 阶段字段 / 删卡可保留日志 / 孤儿日志不再被丢')
+
+  // 股票改名 / 合并 / 挂代码
+  const rn = await post('/positions/action', { type: 'renameStock', payload: { from: '示例股票A', to: '示例股票A改' } })
+  assert.strictEqual(rn.status, 200, '改名应成功')
+  assert.ok(rn.body.state.stocks.some((x) => x.name === '示例股票A改'), '应改成新名字')
+  const rnDup = await post('/positions/action', { type: 'renameStock', payload: { from: '示例股票A改', to: '示例股票B' } })
+  assert.strictEqual(rnDup.status, 400, '改成已存在的名字应报错并提示用合并')
+  const codeSet = await post('/positions/action', { type: 'setStockCode', payload: { name: '示例股票A改', code: '512000' } })
+  assert.strictEqual(codeSet.body.state.stocks.find((x) => x.name === '示例股票A改').code, '512000', '应记下股票代码')
+  const beforeMerge = (await get('/positions/state')).body.state
+  const srcCount = beforeMerge.stocks.find((x) => x.name === '示例股票A改').records.length
+  const dstCount = beforeMerge.stocks.find((x) => x.name === '示例股票B').records.length
+  const merged = await post('/positions/action', { type: 'mergeStocks', payload: { from: '示例股票A改', to: '示例股票B' } })
+  assert.strictEqual(merged.status, 200, '合并应成功')
+  assert.ok(!merged.body.state.stocks.some((x) => x.name === '示例股票A改'), '被合并的股票应删掉')
+  const dstAfter = merged.body.state.stocks.find((x) => x.name === '示例股票B')
+  assert.strictEqual(dstAfter.records.length, srcCount + dstCount, '成交应全部并进目标股票')
+  assert.strictEqual(dstAfter.code, '512000', '目标没有代码时应继承来源的代码')
+  console.log('OK 股票改名 / 合并 / 代码：重名要报错、合并搬成交并继承代码')
+
+  // 记账时带上选中的东财代码
+  await post('/positions/action', {
+    type: 'addTrade',
+    payload: { name: '带代码的股票', date: '2026-12-01', side: '买入', price: 5, qty: 100, code: '512000' }
+  })
+  const withCode = (await get('/positions/state')).body.state.stocks.find((x) => x.name === '带代码的股票')
+  assert.ok(withCode, '应建出这只股票')
+  assert.strictEqual(withCode.code, '512000', '选中代码应写进股票')
+  console.log('OK 记账带代码：选中的东财代码写到股票上')
 
   console.log('\nALL PASS')
 } finally {

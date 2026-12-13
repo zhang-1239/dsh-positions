@@ -218,6 +218,25 @@ window.__ModuleLoader__.load({
 .pos-mini.on { background:#2457d6; color:#fff; border-color:#2457d6; }
 .pos-mini.primary { background:#2457d6; color:#fff; border-color:#2457d6; }
 .pos-mini.primary:hover { background:#1f4ac0; color:#fff; border-color:#1f4ac0; }
+.pos-mini.done { background:#eef1f6; color:#667085; border-color:#dde3ee; }
+.pos-mini.done:hover { background:#e7ebf3; color:#475467; border-color:#cfd8e6; }
+/* 「名称 | ⚙」组合按钮：点名称计算，点齿轮看规则 */
+.pos-calc { display:inline-flex; align-items:stretch; height:26px; border:1px solid #dde3ee; border-radius:8px; background:#fff; overflow:hidden; font-size:12px; }
+.pos-calc-label { display:flex; align-items:center; padding:0 9px; cursor:pointer; color:#1f2937; white-space:nowrap; border:0; background:transparent; font:inherit; }
+.pos-calc-label:hover { background:#f2f6ff; }
+.pos-calc-gear { display:flex; align-items:center; padding:0 6px; cursor:pointer; border:0; border-left:1px solid #eef1f6; background:transparent; color:#98a2b3; font-size:12px; }
+.pos-calc-gear:hover { background:#f2f6ff; color:#2457d6; }
+.pos-calc.primary { border-color:#2457d6; background:#2457d6; }
+.pos-calc.primary .pos-calc-label { color:#fff; }
+.pos-calc.primary .pos-calc-label:hover { background:rgba(255,255,255,.14); }
+.pos-calc.primary .pos-calc-gear { border-left-color:rgba(255,255,255,.3); color:rgba(255,255,255,.85); }
+.pos-calc.primary .pos-calc-gear:hover { background:rgba(255,255,255,.14); color:#fff; }
+.pos-calc.done { background:#eef1f6; border-color:#dde3ee; }
+.pos-calc.done .pos-calc-label { color:#667085; }
+.pos-calc.done .pos-calc-label:hover { background:#e7ebf3; }
+.pos-calc.done .pos-calc-gear { border-left-color:#e2e7f0; color:#98a2b3; }
+.pos-calc.off { opacity:.55; }
+.pos-calc.off .pos-calc-label, .pos-calc.off .pos-calc-gear { cursor:default; }
 .pos-mini:disabled { opacity:.4; cursor:default; }
 .pos-mini:active, .pos-btn:active { transform: translateY(1px); box-shadow: inset 0 1px 3px rgba(15,23,42,.18); }
 .pos-table-preview th, .pos-table-preview td { padding: 4px 8px; font-size: 11px; }
@@ -384,7 +403,7 @@ window.__ModuleLoader__.load({
         h('div', { className: 'pos-modal', style: props.maxWidth ? { maxWidth: props.maxWidth } : undefined },
           h('div', { className: 'pos-modal-head' },
             h('strong', null, props.title),
-            h('button', { className: 'pos-btn', onClick: props.onClose }, '关闭')
+            h('button', { className: 'pos-btn', onClick: props.onClose }, props.closeLabel || '关闭')
           ),
           h('div', { className: 'pos-modal-body' }, props.children)
         )
@@ -392,6 +411,38 @@ window.__ModuleLoader__.load({
     }
 
     /* --------------------------------------------------- 历史 + 测算表 */
+
+    // 和后台 evalStockExpr 同口径：+ - * / 括号、数字、变量
+    function evalPositionExpr(expr, vars) {
+      const tokens = String(expr || '').match(/[\u4e00-\u9fa5A-Za-z_][\u4e00-\u9fa5A-Za-z0-9_]*|\d+(?:\.\d+)?|[+\-*/()]/g)
+      if (!tokens || !tokens.length) return null
+      let pos = 0
+      const peek = () => tokens[pos]
+      const take = () => tokens[pos++]
+      const parseExpr = () => {
+        let v = parseTerm()
+        while (peek() === '+' || peek() === '-') { const op = take(); const r = parseTerm(); v = op === '+' ? v + r : v - r }
+        return v
+      }
+      const parseTerm = () => {
+        let v = parseFactor()
+        while (peek() === '*' || peek() === '/') { const op = take(); const r = parseFactor(); v = op === '*' ? v * r : (r === 0 ? NaN : v / r) }
+        return v
+      }
+      const parseFactor = () => {
+        const t = take()
+        if (t === undefined) return NaN
+        if (t === '(') { const v = parseExpr(); if (take() !== ')') return NaN; return v }
+        if (t === '-') return -parseFactor()
+        if (t === '+') return parseFactor()
+        if (/^\d/.test(t)) return Number(t)
+        const v = Number(vars ? vars[t] : NaN)
+        return Number.isFinite(v) ? v : NaN
+      }
+      const out = parseExpr()
+      if (pos !== tokens.length) return null
+      return Number.isFinite(out) ? out : null
+    }
 
     function Ledger(props) {
       const { stock, category, savedRows, onSave, onDeleteRecord, customColumns, onSetField, onChart, colorSides, onToggleColor, onMoveRecord, onToggleExcluded, onUpdateRecord, onSetRecordColor, onSetRecordTimes, ledgerLimit, onSetLedgerLimit, onMarkGroup, onClearGroup } = props
@@ -407,6 +458,26 @@ window.__ModuleLoader__.load({
       const [fromDate, setFromDate] = useState('')
       const [toDate, setToDate] = useState('')
       const [sideFilter, setSideFilter] = useState('all')
+      const fieldValueOf = (col, cumQty, cumInvest, cumCost) => {
+        if (!col || !col.expr) return (stock.fields && stock.fields[col.key]) || '—'
+        const price = Number(stock.price) || 0
+        const market = price * Number(cumQty || 0)
+        const invest = Number(cumInvest || 0)
+        const vars = {
+          现价: price,
+          数量: Number(cumQty || 0),
+          累计数量: Number(cumQty || 0),
+          累计投入: invest,
+          累计成本: Number(cumCost || 0),
+          市值: market,
+          盈亏: market - invest,
+          收益率: invest > 0 ? (market - invest) / invest * 100 : 0
+        }
+        const out = evalPositionExpr(col.expr, vars)
+        if (out === null) return '—'
+        return out.toFixed(2) + (col.unit === '%' ? '%' : '')
+      }
+      const fieldCols = customColumns || []
       const indexed = useMemo(() => stock.records.map((r, i) => ({ r, i })), [stock.records])
       const filtered = useMemo(() => indexed.filter(({ r }) =>
         (!fromDate || r.date >= fromDate) &&
@@ -456,18 +527,6 @@ window.__ModuleLoader__.load({
       }
 
       return h('div', null,
-        customColumns && customColumns.length
-          ? h('div', { className: 'pos-calc-row', style: { marginBottom: 10 } },
-              customColumns.map((col) => h('label', { key: col.key, style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12 } },
-                h('span', { className: 'pos-muted' }, col.label),
-                h('input', {
-                  className: 'pos-input', style: { width: 160 }, defaultValue: (stock.fields && stock.fields[col.key]) || '',
-                  onBlur: (e) => onSetField && onSetField(stock.name, col.key, e.target.value)
-                })
-              ))
-            )
-          : null,
-
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' } },
           h('span', { className: 'pos-muted', style: { fontSize: 12, marginRight: 4 } }, '历史记录 + 测算'),
           h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '最近'),
@@ -551,7 +610,8 @@ window.__ModuleLoader__.load({
 
         h('table', { className: 'pos-list' },
           h('thead', null, h('tr', null,
-            ['日期', '方向', '价格', '数量', '费用', '当次含费用投入', '累计数量', '累计投入', '累计成本', '类型', '操作']
+            ['日期', '方向', '价格', '数量', '费用', '当次含费用投入', '累计数量', '累计投入', '累计成本']
+              .concat((customColumns || []).map((c) => c.label + (c.unit ? '（' + c.unit + '）' : '')), ['类型', '操作'])
               .map((t, i) => h('th', { key: i }, t))
           )),
           h('tbody', null,
@@ -606,6 +666,7 @@ window.__ModuleLoader__.load({
                 h('td', null, r.cumQty),
                 h('td', null, r.cumInvest.toFixed(2)),
                 h('td', null, r.cost === null ? '—' : r.cost.toFixed(3)),
+                ...(customColumns || []).map((col) => h('td', { key: 'f-' + col.key }, fieldValueOf(col, r.cumQty, r.cumInvest, r.cost))),
                 h('td', null,
                   r.groupLabel ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 6, background: '#fff7e6', borderColor: '#f3d19e', color: '#b45309' } }, r.groupLabel) : null,
                   h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '实际成交')),
@@ -647,6 +708,7 @@ window.__ModuleLoader__.load({
                 h('td', null, p.cumQty),
                 h('td', null, p.cumInvest),
                 h('td', null, p.cost),
+                ...(customColumns || []).map((col) => h('td', { key: 'pf-' + col.key }, fieldValueOf(col, p.cumQty, p.cumInvest, p.cost))),
                 h('td', null,
                   row.saved
                     ? h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '已保存')
@@ -815,6 +877,7 @@ window.__ModuleLoader__.load({
     function HeaderModal(props) {
       const { state, onClose, onPatch } = props
       const [label, setLabel] = useState('')
+      const [syncMsg, setSyncMsg] = useState('')
       const [outputs, setOutputs] = useState([])
       const [tradeError, setTradeError] = useState('')
 
@@ -862,6 +925,17 @@ window.__ModuleLoader__.load({
           h('input', { className: 'pos-input', style: { flex: 1 }, placeholder: '自定义列名称，例如：股票代码', value: label, onChange: (e) => setLabel(e.target.value) }),
           h('button', { className: 'pos-btn primary', onClick: async () => { if (!label.trim()) return; await onPatch('addColumn', { label: label.trim() }); setLabel('') } }, '添加自定义列')
         ),
+        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 8, flexWrap: 'wrap' } },
+          h('button', {
+            className: 'pos-mini',
+            onClick: async () => {
+              const res = await onPatch('syncColumnsFromPositions', {})
+              const info = res && res.state && res.state.lastColumnSync
+              const added = (info && info.added) || []
+              setSyncMsg(added.length ? '已从「持仓」表新增 ' + added.length + ' 列：' + added.join('、') : '「持仓」表没有新字段（先在数据库持仓表里加自定义字段）')
+            }
+          }, '从数据库「持仓」表刷新字段'),
+          syncMsg ? h('span', { className: 'pos-muted', style: { fontSize: 11 } }, syncMsg) : null),
         h('div', { style: { marginTop: 14, paddingTop: 12, borderTop: '1px solid #eef1f6' } },
           h('p', { className: 'pos-sub', style: { marginTop: 0 } }, '引用字段输出（勾选即在持仓表显示；按股票名取最新一条，日期 ≤ 今天）'),
           tradeError
@@ -2278,6 +2352,7 @@ window.__ModuleLoader__.load({
     function Page(props) {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
+      const [priceMsg, setPriceMsg] = useState('')
       const [note, setNote] = useState('')
       const [net, setNet] = useState(readNet)
       const [netOpen, setNetOpen] = useState(false)
@@ -2356,6 +2431,7 @@ window.__ModuleLoader__.load({
           const json = await res.json()
           if (!json.ok) throw new Error(json.error || '操作失败')
           setData((prev) => Object.assign({}, prev, { state: json.state }))
+          return json
         } catch (err) {
           setError(String(err.message || err))
         } finally {
@@ -2363,6 +2439,38 @@ window.__ModuleLoader__.load({
         }
       }
 
+      // 股票搜索（东财公开接口）：输入名字 → 选一个带代码的，避免同名重复
+      const [stockHits, setStockHits] = useState([])
+      const [stockPickOpen, setStockPickOpen] = useState(false)
+      const searchTimer = useRef(null)
+      const searchStock = (q) => {
+        const query = String(q || '').trim()
+        if (searchTimer.current) clearTimeout(searchTimer.current)
+        if (query.length < 2) { setStockHits([]); setStockPickOpen(false); return }
+        searchTimer.current = setTimeout(async () => {
+          try {
+            const res = await fetch(API + '/action', {
+              method: 'POST', headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ type: 'searchStocks', payload: { q: query } })
+            })
+            const json = await res.json()
+            if (!json.ok) return
+            setStockHits((json.results || []).slice(0, 8))
+            setStockPickOpen(true)
+          } catch { /* ignore */ }
+        }, 250)
+      }
+
+      // 联网更新所有持仓的现价
+      const updatePrices = async () => {
+        setPriceMsg('取价中…')
+        const res = await act('refreshPrices')
+        if (!res) { setPriceMsg('更新失败：服务端可能还没重启（要彻底退出 DSH 再启动）'); return }
+        const info = res.prices || {}
+        const failed = (info.failed || []).slice(0, 3)
+        setPriceMsg('已更新 ' + (info.updated || 0) + ' 只现价'
+          + (info.failed && info.failed.length ? '；未更新：' + failed.join('、') + (info.failed.length > 3 ? ' 等' : '') : ''))
+      }
       const state = data && data.state
       const rule = state ? state.feeRules.find((r) => r.id === state.activeFeeRule) || state.feeRules[0] : DEFAULT_RULE
 
@@ -2414,7 +2522,10 @@ window.__ModuleLoader__.load({
       const columns = state.columns
       const shownColumns = columns.filter((c) => c.visible !== false)
       const colSpan = shownColumns.length + 1
-      const customColumns = columns.filter((c) => !c.builtin)
+      const customColumns = columns.filter((c) => !c.builtin).map((c) => {
+        const field = ((state && state.positionsFields) || []).find((f) => f.key === c.key)
+        return Object.assign({}, c, { expr: field ? field.expr : '', unit: field ? field.unit : '' })
+      })
       const calcStock = calcFor ? view.stocks.find((s) => s.name === calcFor) : null
 
       const addTrade = async () => {
@@ -2425,8 +2536,8 @@ window.__ModuleLoader__.load({
           ? String(form.time).slice(0, 8)
           : (date === localToday() ? new Date().toTimeString().slice(0, 8) : '')
         const payload = dividend
-          ? { name: form.name.trim(), date, time, side: form.side, amount: form.fee }
-          : { name: form.name.trim(), date, time, side: form.side, price: form.price, qty: form.qty }
+          ? { name: form.name.trim(), date, time, side: form.side, amount: form.fee, code: form.code || '' }
+          : { name: form.name.trim(), date, time, side: form.side, price: form.price, qty: form.qty, code: form.code || '' }
         if (!dividend && form.fee !== '') payload.feeOverride = form.fee
         await act('addTrade', payload)
         setForm(Object.assign({}, form, { price: '', qty: '', fee: '', time: '' }))
@@ -2507,8 +2618,34 @@ window.__ModuleLoader__.load({
 
           h('div', { className: 'pos-card pos-form' },
             h('span', { className: 'pos-muted' }, '记一笔'),
-            h('input', { className: 'pos-input', placeholder: '股票名称', value: form.name, list: 'pos-names',
-              onChange: (e) => setForm(Object.assign({}, form, { name: e.target.value })) }),
+            h('div', { style: { position: 'relative' } },
+              h('input', {
+                className: 'pos-input', placeholder: '股票名称 / 代码', value: form.name, list: 'pos-names',
+                onChange: (e) => {
+                  setForm(Object.assign({}, form, { name: e.target.value, code: '' }))
+                  searchStock(e.target.value)
+                },
+                onBlur: () => setTimeout(() => setStockPickOpen(false), 150)
+              }),
+              stockPickOpen && stockHits.length
+                ? h('div', {
+                    style: {
+                      position: 'absolute', top: 34, left: 0, zIndex: 40, background: '#fff',
+                      border: '1px solid #d0d5dd', borderRadius: 8, minWidth: 220, maxHeight: 220, overflow: 'auto',
+                      boxShadow: '0 8px 20px rgba(16,24,40,.12)'
+                    }
+                  },
+                  stockHits.map((hit) => h('button', {
+                    key: hit.quoteId || hit.code,
+                    className: 'pos-link',
+                    style: { display: 'flex', width: '100%', textAlign: 'left', padding: '6px 10px', fontSize: 12, gap: 8, alignItems: 'center' },
+                    onClick: () => {
+                      setForm(Object.assign({}, form, { name: hit.name, code: hit.code }))
+                      setStockPickOpen(false)
+                      setStockHits([])
+                    }
+                  }, h('span', null, hit.name), h('span', { className: 'pos-muted', style: { fontSize: 11 } }, hit.code))))
+                : null),
             h('datalist', { id: 'pos-names' }, view.names.map((s) => h('option', { key: s.name, value: s.name }))),
             h('input', { className: 'pos-input', type: 'date', value: form.date,
               onChange: (e) => setForm(Object.assign({}, form, { date: e.target.value })) }),
@@ -2548,7 +2685,9 @@ window.__ModuleLoader__.load({
             h('div', { className: 'pos-card pos-filter' },
               h('div', { className: 'pos-filter-head' },
                 h('span', null, '表头管理'),
-                h('button', { className: 'pos-mini', onClick: () => setHeaderOpen(true) }, '管理表头')
+                h('button', { className: 'pos-mini', onClick: updatePrices, title: '按股票代码去东财取最新价（需要联网）' }, '更新现价'),
+                h('button', { className: 'pos-mini', onClick: () => setHeaderOpen(true) }, '管理表头'),
+                priceMsg ? h('span', { className: 'pos-muted', style: { fontSize: 11, marginLeft: 8 } }, priceMsg) : null
               ),
               h('div', { className: 'pos-chips' },
                 shownColumns.map((col) => h('span', { key: col.key, className: 'pos-chip' }, col.label))
@@ -2734,6 +2873,46 @@ window.__ModuleLoader__.load({
 
     const THEORY_LABELS = { term: '名词解释', idea: '想法', strategy: '策略' }
     const RULE_OPS = ['>', '>=', '<', '<=', '==', '!=']
+
+    // 处理规则弹窗的「快速补列」清单（group: common=常用，adv=进阶）
+    const CALC_COLS = [
+      { group: 'common', label: '量均20', hint: '过去 20 根总手均量', params: { op: 'volavg', source: '总手', period: 20, out: '量均20' } },
+      { group: 'common', label: '量比', hint: '当前分钟量 ÷ 前 5 日同一分钟均量', params: { op: 'volratio', source: '总手', mode: 'sameMinute', days: 5, out: '量比' } },
+      { group: 'common', label: 'RSI6', hint: '按收盘价算 Wilder RSI（周期 6）', params: { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' } },
+      { group: 'common', label: '均价线', hint: '当日累计成交额 ÷ 累计成交量', params: { op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' } },
+      { group: 'common', label: '前低', hint: '当天此前的最低价', params: { op: 'lowest', source: '最低', mode: 'today', out: '前低' } },
+      { group: 'common', label: 'MA5', hint: '收盘价 5 期均线', params: { op: 'ma', source: '收盘', period: 5, out: 'MA5' } },
+      { group: 'common', label: 'MA10', hint: '收盘价 10 期均线', params: { op: 'ma', source: '收盘', period: 10, out: 'MA10' } },
+      { group: 'common', label: 'MA20', hint: '收盘价 20 期均线', params: { op: 'ma', source: '收盘', period: 20, out: 'MA20' } },
+      { group: 'common', label: 'MA60', hint: '收盘价 60 期均线', params: { op: 'ma', source: '收盘', period: 60, out: 'MA60' } },
+      { group: 'common', label: '每日开涨幅', hint: '（收盘−开盘）/开盘×100', params: { op: 'openchg', source: '开盘', target: '收盘', out: '每日开涨幅' } },
+      { group: 'adv', label: '回踩拐头', hint: '依赖均价线：最低不破黄线、贴近 0.2% 且收阳（可开“破线收回”）', params: { op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, prior: 3, out: '回踩拐头' } },
+      { group: 'adv', label: '分钟号', hint: '当天第几根 K 线', params: { op: 'minuteindex', out: '分钟号' } },
+      { group: 'adv', label: '低于均线根数', hint: '连续多少根收盘低于均价线×0.997（按日重置）', params: { op: 'belowvwap', vwap: '均价线', source: '收盘', factor: 0.997, out: '低于均线根数' } }
+    ]
+
+    // 每个快速补列字段的默认释义 / 公式（扳手弹窗里没存过释义时用它兜底）
+    const CALC_META = {
+      量均20: { desc: '过去 20 根「总手」的平均成交量，用来判断当前这根放量还是缩量', formula: '量均20 = 前 20 根总手的算术平均（不足 20 根留空）' },
+      量比: { desc: '当前分钟成交量 ÷ 过去 5 个交易日同一分钟的平均量（分时量比口径）', formula: '量比 = 当前总手 / 同一分钟前 5 日均量；没有同分钟历史时留空' },
+      RSI6: { desc: '按分钟收盘价算的 Wilder RSI，周期 6（东财 / 通达信口径）', formula: 'RSI6 = 100 − 100 / (1 + 平均涨幅 / 平均跌幅)，周期 6' },
+      均价线: { desc: '当日累计成交额 ÷ 累计成交量（总手按「手」×100 变股）；金额是万元时会用收盘价自动校准', formula: '均价线 = Σ金额 / Σ(总手×100)，每天开盘重置' },
+      前低: { desc: '当天此前出现过的最低价（当天第一根用昨天的低点）', formula: '前低 = min(最低)，逐日重置' },
+      MA5: { desc: '收盘价 5 期简单均线（分钟表就是 5 分钟）', formula: 'MA5 = 前 5 根收盘的算术平均' },
+      MA10: { desc: '收盘价 10 期简单均线', formula: 'MA10 = 前 10 根收盘的算术平均' },
+      MA20: { desc: '收盘价 20 期简单均线', formula: 'MA20 = 前 20 根收盘的算术平均' },
+      MA60: { desc: '收盘价 60 期简单均线', formula: 'MA60 = 前 60 根收盘的算术平均' },
+      每日开涨幅: { desc: '（收盘 − 开盘）/ 开盘 × 100，只看当天内部的涨幅', formula: '(收盘 − 开盘) / 开盘 × 100' },
+      回踩拐头: {
+        desc: '①回踩不破：前 N 根收盘在均价线上方且依次走低，本根最低贴近均价线、收阳、收盘站上均价线；②破线收回（开启下穿容差后）：最低跌破均价线、收盘又站上、收阳',
+        formula: '① 前 N 根收盘>均价线且走低，最低距均价线 ≤ 贴近度，收盘>开盘，收盘>均价线；② 最低 < 均价线×(1-下穿容差) 至 < 均价线，收盘>均价线，收盘>开盘 → 1，否则 0'
+      },
+      分钟号: { desc: '当天第几根 K 线（从 1 开始，跨日重置）', formula: '分钟号 = 当天累计根数' },
+      低于均线根数: {
+        desc: '连续多少根 K 线收盘价低于均价线 0.3%（跌破后连续计数，回到均价线上方归零，每天重置）',
+        formula: '收盘 < 均价线 × 0.997 时计数 +1，否则归零；跨日重置'
+      }
+    }
 
     function evalStrategy(strategy, values) {
       if (!strategy || !Array.isArray(strategy.rules)) return strategy && strategy.otherwise ? strategy.otherwise : ''
@@ -2924,13 +3103,155 @@ window.__ModuleLoader__.load({
       }
     }
 
+    // 回测得时间显示：分时表显示到分钟（YYYY-MM-DD HH:MM），日线只显示日期
+    function fmtWhen(value) {
+      const s = String(value || '').trim()
+      if (!s) return '—'
+      const hit = s.match(/^\d{4}[-/]\d{1,2}[-/]\d{1,2}[ T](\d{1,2}:\d{2})/)
+      if (hit) return s.slice(0, 10) + ' ' + hit[1].padStart(5, '0')
+      return s.length >= 16 ? s.slice(0, 16) : s
+    }
+
+    // ISO 时间（服务端存的是 UTC）→ 本地 YYYY-MM-DD HH:MM
+    function fmtLocal(value) {
+      const s = String(value || '').trim()
+      if (!s) return '—'
+      const d = new Date(s)
+      if (Number.isNaN(d.getTime())) return s.slice(0, 16).replace('T', ' ')
+      const p = (n) => String(n).padStart(2, '0')
+      return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+    }
+
+    // 一笔回测附近的 K 线（买 / 卖 / 条件命中），纯 SVG，不依赖图表库
+    function TradeChart(props) {
+      const win = props && props.win
+      if (!win || !Array.isArray(win.bars) || !win.bars.length) return null
+      const bars = win.bars
+      const step = 14
+      const padL = 10
+      const padR = 58
+      const padT = 30
+      const padB = 36
+      const W = Math.max(420, padL + bars.length * step + padR)
+      const H = 300
+      const highs = bars.map((b) => Number(b.h)).filter((n) => Number.isFinite(n))
+      const lows = bars.map((b) => Number(b.l)).filter((n) => Number.isFinite(n))
+      const vwalks = bars.map((b) => Number(b.vwap)).filter((n) => Number.isFinite(n))
+      const hasVwap = vwalks.length > 0
+      if (!highs.length || !lows.length) return null
+      const max = Math.max.apply(null, highs.concat(vwalks))
+      const min = Math.min.apply(null, lows.concat(vwalks))
+      const span = max - min || Math.max(0.01, Math.abs(max) * 0.01)
+      const yOf = (p) => padT + (max - p) / span * (H - padT - padB)
+      const xOf = (i) => padL + i * step + step / 2
+      const nodes = []
+      const entryBar = win.entry >= 0 ? bars[win.entry] : null
+      const exitBar = win.exit >= 0 ? bars[win.exit] : null
+      bars.forEach((b, i) => {
+        if (!b.hit) return
+        nodes.push(h('rect', { key: 'hit' + i, x: xOf(i) - step / 2, y: padT, width: step, height: H - padT - padB, fill: '#eef4ff' }))
+      })
+      const priceLine = (bar, color, key) => {
+        if (!bar) return null
+        const price = Number(bar.c)
+        if (!Number.isFinite(price)) return null
+        return h('g', { key: 'pl' + key },
+          h('line', {
+            x1: padL, x2: W - padR, y1: yOf(price), y2: yOf(price),
+            stroke: color, strokeWidth: 1, strokeDasharray: '4 3', opacity: 0.55
+          }),
+          h('text', { x: W - padR + 4, y: yOf(price) + 3, fontSize: 9, fill: color }, price.toFixed(2)))
+      }
+      nodes.push(priceLine(entryBar, '#b42318', 'buy'))
+      nodes.push(priceLine(exitBar, '#047857', 'sell'))
+      bars.forEach((b, i) => {
+        const o = Number(b.o)
+        const c = Number(b.c)
+        const hi = Number(b.h)
+        const lo = Number(b.l)
+        if (![o, c, hi, lo].every(Number.isFinite)) return
+        const up = c >= o
+        const color = up ? '#b42318' : '#047857'
+        nodes.push(h('line', { key: 'w' + i, x1: xOf(i), x2: xOf(i), y1: yOf(hi), y2: yOf(lo), stroke: color, strokeWidth: 1 }))
+        nodes.push(h('rect', {
+          key: 'b' + i, x: xOf(i) - 4, y: yOf(Math.max(o, c)), width: 8,
+          height: Math.max(1, Math.abs(yOf(o) - yOf(c))),
+          fill: up ? '#fff' : color, stroke: color, strokeWidth: 1
+        }))
+      })
+      const marker = (bar, isBuy) => {
+        if (!bar) return null
+        const price = Number(bar.c)
+        const x = xOf(bars.indexOf(bar))
+        const color = isBuy ? '#b42318' : '#047857'
+        const y = isBuy
+          ? Math.min(H - padB - 2, yOf(Number(bar.l)) + 16)
+          : Math.max(padT + 2, yOf(Number(bar.h)) - 16)
+        return h('g', { key: 'mk' + (isBuy ? 'b' : 's') },
+          h('text', { x, y: y + 4, textAnchor: 'middle', fontSize: 11, fill: color }, isBuy ? '▲' : '▼'),
+          h('text', {
+            x, y: isBuy ? y + 15 : y - 7, textAnchor: 'middle', fontSize: 10, fill: color, fontWeight: 600
+          }, (isBuy ? '买 ' : '卖 ') + (Number.isFinite(price) ? price.toFixed(2) : '')))
+      }
+      // 当天分时均价线（和数据库「均价线」同口径：当日累计成交额 ÷ 累计成交量，逐日重置）
+      const vwPoints = []
+      bars.forEach((b, i) => {
+        const v = Number(b.vwap)
+        if (!Number.isFinite(v)) return
+        vwPoints.push(xOf(i) + ',' + yOf(v))
+      })
+      if (vwPoints.length > 1) {
+        nodes.push(h('polyline', {
+          key: 'vwap-line', points: vwPoints.join(' '), fill: 'none',
+          stroke: '#d4a017', strokeWidth: 1.6, strokeLinejoin: 'round', opacity: 0.95
+        }))
+        const lastBar = bars[bars.length - 1]
+        const lastV = Number(lastBar.vwap)
+        if (Number.isFinite(lastV)) {
+          nodes.push(h('text', {
+            x: xOf(bars.length - 1) + 6, y: yOf(lastV) + 3, fontSize: 9, fill: '#b07d00'
+          }, '均价 ' + lastV.toFixed(2)))
+        }
+      }
+      nodes.push(marker(entryBar, true))
+      nodes.push(marker(exitBar, false))
+      const multiDay = new Set(bars.map((b) => String(b.t || '').slice(0, 10))).size > 1
+      const every = Math.max(1, Math.ceil(bars.length / 8))
+      bars.forEach((b, i) => {
+        if (i % every !== 0 && i !== bars.length - 1) return
+        const raw = String(b.t || '')
+        const hm = raw.match(/(\d{1,2}:\d{2})/)
+        const label = multiDay
+          ? (raw.slice(5, 10).replace('-', '/') + (hm ? ' ' + hm[1].padStart(5, '0') : ''))
+          : (hm ? hm[1].padStart(5, '0') : raw.slice(5, 10))
+        nodes.push(h('text', {
+          key: 'tx' + i, x: xOf(i), y: H - padB + 14, textAnchor: 'middle', fontSize: 9, fill: '#98a2b3'
+        }, label))
+      })
+      nodes.push(h('line', { x1: padL, x2: W - padR, y1: H - padB, y2: H - padB, stroke: '#eef1f6', strokeWidth: 1 }))
+      nodes.push(h('text', { x: W - padR + 4, y: yOf(max) + 4, fontSize: 9, fill: '#98a2b3' }, max.toFixed(2)))
+      nodes.push(h('text', { x: W - padR + 4, y: yOf(min) + 4, fontSize: 9, fill: '#98a2b3' }, min.toFixed(2)))
+      const first = bars[0] ? fmtWhen(bars[0].t) : ''
+      const last = bars[bars.length - 1] ? fmtWhen(bars[bars.length - 1].t) : ''
+      return h('div', { style: { marginTop: 10, border: '1px solid #eef1f6', borderRadius: 10, padding: 8 } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 4 } },
+          h('strong', { style: { fontSize: 12 } }, 'K 线 · 第 ' + (win.index + 1) + ' 笔'),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+            '▲ 买  ▼ 卖  ·  浅蓝底 = 入场条件命中  ·  ' + (hasVwap ? '黄线 = 均价线  ·  ' : '') + first + ' → ' + last +
+            (entryBar && exitBar ? '  ·  买 ' + Number(entryBar.c).toFixed(2) + ' → 卖 ' + Number(exitBar.c).toFixed(2) : '')),
+          h('button', { className: 'pos-link', style: { marginLeft: 'auto', fontSize: 11 }, onClick: props.onClose }, '收起')),
+        h('div', { style: { overflowX: 'auto' } },
+          h('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H }, nodes)),
+        hasVwap ? null : h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 4 } },
+          '均价线没取到：要么插件还没重启（服务端是旧版），要么这张表没有「均价线」列 —— 可以先到数据库 → 该表 → 处理规则 →「重算所有加工列」'))
+    }
+
     function TheoryPage(props) {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
       const [view, setView] = useState(() => {
         try { return sessionStorage.getItem('pos.theory.view') || 'cards' } catch { return 'cards' }
       })
-      const [dbSub, setDbSub] = useState('data')
       const [expanded, setExpanded] = useState('')
       const [inboxText, setInboxText] = useState('')
       const [inboxTag, setInboxTag] = useState('idea')
@@ -2946,6 +3267,11 @@ window.__ModuleLoader__.load({
       const [backToCard, setBackToCard] = useState('')
       const [cardFilter, setCardFilter] = useState('')
       const [stdOpen, setStdOpen] = useState('')
+      const [posFieldLabel, setPosFieldLabel] = useState('')
+      const [posFieldFor, setPosFieldFor] = useState('')
+      const [posFieldDraft, setPosFieldDraft] = useState({ desc: '', formula: '', expr: '', unit: '' })
+      const [posFieldBusy, setPosFieldBusy] = useState('')
+      const [stdPanelOpen, setStdPanelOpen] = useState(false)
       const [dbDraft, setDbDraft] = useState(null)
       const [dbDirty, setDbDirty] = useState(false)
       const [dbFilter, setDbFilter] = useState('')
@@ -2982,6 +3308,7 @@ window.__ModuleLoader__.load({
       const [btPrice, setBtPrice] = useState('')
       const [btDir, setBtDir] = useState('sell')
       const [btHold, setBtHold] = useState(30)
+      const [btEntry, setBtEntry] = useState('next')
       const [btStockCol, setBtStockCol] = useState('')
       const [btStock, setBtStock] = useState('')
       const [btRange, setBtRange] = useState('all')
@@ -2994,7 +3321,13 @@ window.__ModuleLoader__.load({
       const [cardSaving, setCardSaving] = useState(false)
       const [histOpen, setHistOpen] = useState(false)
       const [histRun, setHistRun] = useState(null)
-      const [histAll, setHistAll] = useState(false)
+      const [tradeWin, setTradeWin] = useState(null)
+      // 处理规则弹窗：删掉的加工列（可恢复）、字段释义弹窗、删依赖列的二次确认
+      const [deletedCols, setDeletedCols] = useState([])
+      const [metaFor, setMetaFor] = useState('')
+      const [metaDraft, setMetaDraft] = useState({ desc: '', formula: '' })
+      const [calcParams, setCalcParams] = useState({ op: '', above: '3', band: '0.002', pierce: '0' })
+      const [colConfirm, setColConfirm] = useState('')
       const [confirmKey, setConfirmKey] = useState('')
       const [btDrafts, setBtDrafts] = useState([])
       const [btIndex, setBtIndex] = useState(0)
@@ -3535,7 +3868,6 @@ window.__ModuleLoader__.load({
         })
         setDbDirty(true)
         setDbFilter('')
-        setDbSub('data')
       }
 
       const evalToLog = (row, ev) => {
@@ -3788,21 +4120,27 @@ window.__ModuleLoader__.load({
         id: (btDrafts[btIndex] && btDrafts[btIndex].id) || '',
         cardId: btCard, datasetId: btDs, stockField: btStockCol, stockValue: btStock,
         rangeMode: btRange, dateFrom: btFrom, dateTo: btTo, rowStart: btRowFrom, rowEnd: btRowTo,
-        priceField: btPrice, direction: btDir, holdDays: btHold,
+        priceField: btPrice, direction: btDir, holdDays: btHold, entryMode: btEntry,
         conditions: btConds.filter((c) => c.field),
         pairOpenCardId: btPair ? btOpenCard : '',
         pairCloseCardId: btPair ? btCloseCard : ''
       }, patch || {})
       // 历史测算列表的一行（只在「历史测算」弹窗里用）
       const btHistoryRow = (run) => h('tr', { key: run.id },
-        h('td', null, String(run.at || '').slice(0, 16).replace('T', ' ')),
+        h('td', null, fmtLocal(run.at)),
         h('td', null, run.cardName || '—'),
         h('td', null, run.stockValue || '全部'),
         h('td', null, run.datasetName || '—'),
         h('td', null, String((run.summary && (run.summary.trades || run.summary.signals)) || 0)),
         h('td', null, run.summary && run.summary.winRate != null ? (run.summary.winRate * 100).toFixed(1) + '%' : '—'),
         h('td', { style: { whiteSpace: 'nowrap' } },
-          h('button', { className: 'pos-link', onClick: () => setHistRun(run.id) }, '查看详情'),
+          h('button', { className: 'pos-link', onClick: async () => {
+                    setHistRun(run.id)
+                    try {
+                      const res = await act('getBacktest', { id: run.id })
+                      if (res && res.run) { setRunFull(res.run); fixRunTimes(res.run) }
+                    } catch { /* ignore */ }
+                  } }, '查看详情'),
           h('button', {
             className: 'pos-link',
             style: { marginLeft: 8 },
@@ -3837,6 +4175,23 @@ window.__ModuleLoader__.load({
               else showToast('删除失败：' + ((res && res.error) || '未知错误'))
             }
           }, confirmKey === 'bt-' + run.id ? '确认删除' : '删除')))
+      // 老回测只有日期：打开详情时让服务端按 日期+成交价 反查并补上分钟时间
+      const fixRunTimes = async (run) => {
+        const list = (Array.isArray(run.trades) && run.trades.length) ? run.trades : (run.sample || [])
+        if (!list.length) return
+        if (list.every((t) => t.openAt || t.at)) return
+        try { await act('backfillRunTimes', { runId: run.id }) } catch { /* ignore */ }
+      }
+      // 取一笔回测附近的 K 线（点「看K线」）
+      const loadTradeWin = async (run, index) => {        try {
+          const res = await act('getTradeWindow', { runId: run.id, index, before: 20, after: 12 })
+          const win = res && res.theory && res.theory.lastWindow
+          if (win && win.bars && win.bars.length) setTradeWin(win)
+          else showToast('没有取到这一段 K 线')
+        } catch (err) {
+          showToast('取 K 线失败：' + (err.message || err))
+        }
+      }
       const btCondRow = (c, ci) => h('div', { key: ci, style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
         h('select', {
           className: 'pos-select', value: c.field,
@@ -4020,7 +4375,7 @@ window.__ModuleLoader__.load({
             stdDetailRow('版本', 'v' + (std.version || 1) + (std.effectiveFrom ? ' · 生效 ' + std.effectiveFrom : '')),
             stdDetailRow('被引用', stdRefs(std)),
             stdDetailRow('规则来源', sourceLabel((std.source || {}).mode) + ((std.source && std.source.note) ? '（' + std.source.note + '）' : '')),
-            stdDetailRow('最近更新', (std.source && std.source.updatedAt) ? String(std.source.updatedAt).slice(0, 16).replace('T', ' ') : (std.updatedAt ? String(std.updatedAt).slice(0, 16).replace('T', ' ') : '—')),
+            stdDetailRow('最近更新', (std.source && std.source.updatedAt) ? fmtLocal(std.source.updatedAt) : (std.updatedAt ? fmtLocal(std.updatedAt) : '—')),
             stdDetailRow('输入字段', (std.inputs || []).map((i) => h('span', { key: i.key, className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4 } }, i.label + ' · ' + stdTypeName(i.type)))),
             stdDetailRow('输出字段', (std.outputs || []).map((o) => h('span', { key: o.key, className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4 } }, o.label))),
             std.kind === 'text'
@@ -4070,7 +4425,7 @@ window.__ModuleLoader__.load({
               onChange: (e) => patchDraft({ effectiveFrom: e.target.value })
             })
           )),
-          stdDetailRow('最近更新（只读）', (std.source && std.source.updatedAt) ? String(std.source.updatedAt).slice(0, 16).replace('T', ' ') : (std.updatedAt ? String(std.updatedAt).slice(0, 16).replace('T', ' ') : '—')),
+          stdDetailRow('最近更新（只读）', (std.source && std.source.updatedAt) ? fmtLocal(std.source.updatedAt) : (std.updatedAt ? fmtLocal(std.updatedAt) : '—')),
           h('div', { style: { display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: 12, padding: '7px 0', borderBottom: '1px dashed #eef1f6' } },
             h('div', null,
               h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 4 } }, '输入字段（可改显示名/类型，引擎依赖的不能删）'),
@@ -4189,7 +4544,223 @@ window.__ModuleLoader__.load({
       }
 
 
-      const renderDraft = () => h('div', null,
+      // 持仓镜像表的自定义字段（存持仓 state，页面上是「数据库持仓表 → 表头管理 → 刷新」这条路）
+      const actPos = async (type, payload) => {
+        const res = await fetch('/positions/action', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ type, payload })
+        })
+        const json = await res.json()
+        if (!json.ok) throw new Error(json.error || '操作失败')
+        return json
+      }
+      const refreshPositionsMirror = async () => {
+        await act('refreshDatasets')
+        const got = await act('getDataset', { id: 'ds-positions' })
+        if (got && got.theory && got.theory.dataset) setDbDraft(JSON.parse(JSON.stringify(got.theory.dataset)))
+        load()
+      }
+      const addPosField = async () => {
+        const label = posFieldLabel.trim()
+        if (!label) return
+        try {
+          await actPos('addPositionsField', { label })
+          setPosFieldLabel('')
+          await refreshPositionsMirror()
+          showToast('已加字段：' + label + '，也加进持仓页表头了（去持仓页每只股票的字段里填值）')
+        } catch (e) {
+          showToast('加字段失败：' + (e.message || e))
+        }
+      }
+      const refreshMirrorData = async () => {
+        try {
+          await actPos('refreshPositionsMirror', {})
+          await refreshPositionsMirror()
+          showToast('已刷新持仓表数据')
+        } catch (e) {
+          showToast('刷新失败：' + (e.message || e))
+        }
+      }
+      const pushFieldsToColumns = async () => {
+        try {
+          const json = await actPos('syncColumnsFromPositions', {})
+          const added = (json && json.state && json.state.lastColumnSync && json.state.lastColumnSync.added) || []
+          await refreshPositionsMirror()
+          showToast(added.length ? '已加到持仓页表头：' + added.join('、') + '（去持仓页每只股票的字段里填值）' : '持仓页表头已经有这些字段了')
+        } catch (e) {
+          showToast('同步失败：' + (e.message || e))
+        }
+      }
+      const openPosField = (f) => {
+        setPosFieldFor(f.key)
+        setPosFieldDraft({ desc: f.desc || '', formula: f.formula || '', expr: f.expr || '', unit: f.unit || '' })
+      }
+      const savePosFieldRule = async () => {
+        if (!posFieldFor || posFieldBusy) return
+        setPosFieldBusy('save')
+        try {
+          await actPos('savePositionsFieldMeta', {
+            key: posFieldFor, desc: posFieldDraft.desc, formula: posFieldDraft.formula,
+            expr: posFieldDraft.expr, unit: posFieldDraft.unit
+          })
+          await refreshPositionsMirror()
+          setPosFieldFor('')
+          showToast('字段规则已保存')
+        } catch (e) {
+          showToast('保存失败：' + (e.message || e))
+        } finally {
+          setPosFieldBusy('')
+        }
+      }
+      const aiPosFieldRule = async () => {
+        if (!posFieldFor || posFieldBusy) return
+        setPosFieldBusy('ai')
+        try {
+          const json = await actPos('aiPositionsFieldRule', { key: posFieldFor })
+          const rule = (json && json.fieldRule) || {}
+          setPosFieldDraft({ desc: rule.desc || '', formula: rule.formula || '', expr: rule.expr || '', unit: rule.unit || '' })
+          showToast('AI 写了一版，确认后点「保存规则」')
+        } catch (e) {
+          showToast('AI 生成失败：' + (e.message || e))
+        } finally {
+          setPosFieldBusy('')
+        }
+      }
+      const removePosField = async (key) => {
+        try {
+          await actPos('deletePositionsField', { key })
+          await refreshPositionsMirror()
+          showToast('已删除字段')
+        } catch (e) {
+          showToast('删除失败：' + (e.message || e))
+        }
+      }
+
+      // 「持仓」表只读：数据跟着持仓页走，不允许在这里改
+      const renderPositionsDraft = () => {
+        const headRow = h('tr', null, h('th', { style: { width: 40 } }, '#'),
+          dbDraft.fields.map((f) => h('th', { key: f.key }, f.label + (f.unit ? '（' + f.unit + '）' : ''))))
+        const bodyRows = dbVisible.map(({ r, i }) => h('tr', { key: r.id },
+          h('td', { className: 'pos-muted' }, String(i + 1)),
+          dbDraft.fields.map((f) => h('td', { key: f.key },
+            r.values[f.key] === undefined || r.values[f.key] === '' ? '—' : String(r.values[f.key])))))
+        const table = dbDraft.fields.length === 0
+          ? h('div', { className: 'pos-empty' }, '还没有数据')
+          : h('div', { className: 'pos-table-wrap', style: { maxHeight: 460 } },
+              h('table', { className: 'pos-table pos-table-preview' },
+                h('thead', null, headRow),
+                h('tbody', null, bodyRows)))
+        return h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
+          h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8, lineHeight: 1.8 } },
+            '这张表由持仓成本台自动生成，和持仓页的数据一致（基础列只读）：改数据请到持仓页记一笔 / 编辑明细。下面是自定义字段——加完会自动进持仓页表头，去持仓页每只股票的字段框里填值，回来点「刷新数据」就能看到。'),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '自定义字段：'),
+            (data && data.positionsFields ? data.positionsFields : []).map((f) => h('span', {
+              key: f.key, className: 'pos-chip', style: { height: 20, fontSize: 11, display: 'inline-flex', alignItems: 'center', gap: 3 }
+            }, f.label,
+              h('button', { className: 'pos-link', style: { fontSize: 11 }, title: '字段规则 / 释义（可用 AI 写）', onClick: () => openPosField(f) }, '⚙'),
+              h('button', { className: 'pos-link danger', style: { fontSize: 11 }, title: '删除这个字段', onClick: () => removePosField(f.key) }, '×'))),
+            h('input', {
+              className: 'pos-input', style: { width: 140 }, placeholder: '新字段名，如：行业',
+              value: posFieldLabel, onChange: (e) => setPosFieldLabel(e.target.value)
+            }),
+            h('button', { className: 'pos-mini primary', onClick: addPosField }, '＋ 加字段'),
+            h('button', { className: 'pos-mini', onClick: refreshMirrorData }, '刷新数据'),
+            h('button', { className: 'pos-mini', onClick: pushFieldsToColumns, title: '把自定义字段补进持仓页表头' }, '同步到持仓页表头')),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+            h('input', {
+              className: 'pos-input', style: { width: 180 }, placeholder: '筛选：值或标签',
+              value: dbFilter, onChange: (e) => setDbFilter(e.target.value)
+            }),
+            h('span', { className: 'pos-muted', style: { fontSize: 12 } },
+              dbQuery ? dbRows.length + ' / ' + dbDraft.rows.length + ' 行' : '共 ' + dbDraft.rows.length + ' 行')),
+          table,
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 } },
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '显示 ' + dbVisible.length + ' / 共 ' + dbRows.length + ' 行'),
+            h('button', { className: 'pos-mini', disabled: dbVisible.length >= dbRows.length, onClick: () => setDbLimit(dbLimit + 50) }, '加载更多 +50'),
+            h('button', { className: 'pos-mini', disabled: dbVisible.length >= dbRows.length, onClick: () => setDbLimit(500) }, '显示前 500 行')))
+      }
+
+      // 持仓自定义字段的「规则 / 释义」弹窗（可让 AI 写一版）
+      const renderPosFieldModal = () => {
+        if (!posFieldFor) return null
+        const field = ((data && data.positionsFields) || []).find((f) => f.key === posFieldFor)
+        if (!field) return null
+        const history = Array.isArray(field.history) ? field.history : []
+        return h(Modal, { title: '字段规则 · ' + field.label, onClose: () => setPosFieldFor(''), maxWidth: 560 },
+          h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 8, lineHeight: 1.8 } },
+            '这个字段是持仓表（镜像表）的自定义列：这里写清它算什么、怎么算；值在持仓页每只股票的「字段」框里填，填完回来点「刷新数据」。'),
+          h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } }, '一句话释义'),
+          h('textarea', {
+            className: 'pos-input', style: { width: '100%', height: 60, padding: 8 },
+            placeholder: '例如：今年至今收益 =（现价 ÷ 年初收盘 − 1）× 100%',
+            value: posFieldDraft.desc,
+            onChange: (e) => setPosFieldDraft(Object.assign({}, posFieldDraft, { desc: e.target.value }))
+          }),
+          h('div', { style: { fontSize: 12, fontWeight: 600, margin: '8px 0 4px' } }, '计算口径 / 公式'),
+          h('textarea', {
+            className: 'pos-input', style: { width: '100%', height: 60, padding: 8 },
+            value: posFieldDraft.formula,
+            onChange: (e) => setPosFieldDraft(Object.assign({}, posFieldDraft, { formula: e.target.value }))
+          }),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', margin: '8px 0 4px' } },
+            h('span', { style: { fontSize: 12, fontWeight: 600 } }, '单位'),
+            h('input', {
+              className: 'pos-input', style: { width: 80 }, placeholder: '元 / %',
+              value: posFieldDraft.unit,
+              onChange: (e) => setPosFieldDraft(Object.assign({}, posFieldDraft, { unit: e.target.value }))
+            }),
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '算出来的值保留 2 位小数，单位只用于表头显示')),
+          h('div', { style: { fontSize: 12, fontWeight: 600, margin: '8px 0 4px' } }, '计算规则（表达式，留空就手填值）'),
+          h('textarea', {
+            className: 'pos-input', style: { width: '100%', height: 48, padding: 8, fontFamily: 'Consolas, monospace' },
+            placeholder: '例如：(现价*累计数量-累计投入)/累计投入*100',
+            value: posFieldDraft.expr,
+            onChange: (e) => setPosFieldDraft(Object.assign({}, posFieldDraft, { expr: e.target.value }))
+          }),
+          h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 4, lineHeight: 1.7 } },
+            '可用变量：现价、数量、累计数量、累计投入、累计成本、市值、盈亏、收益率；只支持 + - * / 和括号。填了表达式后由后台按每只股票自动算，覆盖手填值。'),
+          h('div', { style: { display: 'flex', gap: 6, marginTop: 6, flexWrap: 'wrap' } },
+            h('button', {
+              className: 'pos-mini',
+              onClick: () => setPosFieldDraft(Object.assign({}, posFieldDraft, { expr: '市值-累计投入', unit: '元' }))
+            }, '预设：收益金额'),
+            h('button', {
+              className: 'pos-mini',
+              onClick: () => setPosFieldDraft(Object.assign({}, posFieldDraft, { expr: '(市值-累计投入)/累计投入*100', unit: '%' }))
+            }, '预设：收益率'),
+            h('button', {
+              className: 'pos-mini',
+              onClick: () => setPosFieldDraft(Object.assign({}, posFieldDraft, { expr: '(现价-累计成本)/累计成本*100', unit: '%' }))
+            }, '预设：相对累计成本涨幅')),
+          h('div', { style: { fontSize: 12, fontWeight: 600, margin: '8px 0 4px' } }, '调整记录'),
+          history.length
+            ? h('div', { style: { maxHeight: 120, overflow: 'auto' } },
+                history.slice().reverse().map((rec, i) => h('div', {
+                  key: i, style: { fontSize: 11, color: '#667085', lineHeight: 1.7 }
+                }, fmtLocal(rec.at) + ' · ' + rec.text)))
+            : h('div', { className: 'pos-muted', style: { fontSize: 11 } }, '还没有调整记录'),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
+            h('button', {
+              className: 'pos-mini', disabled: Boolean(posFieldBusy),
+              onClick: async () => { await removePosField(posFieldFor); setPosFieldFor('') }
+            }, '删除字段'),
+            h('button', {
+              className: 'pos-mini', disabled: Boolean(posFieldBusy),
+              onClick: refreshMirrorData
+            }, '刷新数据'),
+            h('button', {
+              className: 'pos-mini', disabled: Boolean(posFieldBusy),
+              onClick: aiPosFieldRule
+            }, posFieldBusy === 'ai' ? 'AI 思考中…' : 'AI 帮我写'),
+            h('button', { className: 'pos-btn', onClick: () => setPosFieldFor('') }, '关闭'),
+            h('button', {
+              className: 'pos-btn primary', disabled: Boolean(posFieldBusy),
+              onClick: savePosFieldRule
+            }, posFieldBusy === 'save' ? '保存中…' : '保存规则')))
+      }
+
+      const renderDraft = () => (dbDraft.id === 'ds-positions' ? renderPositionsDraft() : h('div', null,
               dbDraft.kind === 'eval27' ? renderEvalTrial() : null,
               h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
                 h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 } },
@@ -4284,19 +4855,298 @@ window.__ModuleLoader__.load({
                 h('button', { className: 'pos-btn', onClick: deleteDataset }, '删除数据集'),
                 h('button', { className: 'pos-btn', onClick: () => openDataset(datasets.find((d) => d.id === dbDraft.id) || dbDraft) }, '撤销改动'),
                 h('button', { className: 'pos-btn primary', disabled: saveMsg === '保存中…', onClick: saveDataset }, saveMsg === '保存中…' ? '保存中…' : '保存数据集'))
-      )
+      ))
 
-      return h('div', { className: 'pos-root' },
-        h('style', null, CSS),
-        toast ? h('div', { className: 'pos-toast' }, toast) : null,
-        rulesFor ? h(Modal, { title: '处理规则 · ' + rulesFor.name, onClose: () => setRulesFor(null), maxWidth: 720 },
-          h('p', { className: 'pos-sub', style: { marginTop: 0 } },
-            '一条规则 = 口语说明 + 执行逻辑；点「执行」按固定流程跑，不再询问。规则存在表上，下次可直接复用。'),
-          (rulesFor.rules || []).map((rule) => {
-            const editing = ruleDraft && ruleDraft.id === rule.id
-            return h('div', { key: rule.id, className: 'pos-card', style: { padding: 10, marginBottom: 8, border: editing ? '1px solid #2457d6' : '1px solid #eef1f6' } },
-              editing
-                ? h('div', null,
+      // 处理规则弹窗：① 补时间 → ② 快速补列 → ③ 内置模板 → ④ 新建规则 → 已保存规则
+      const renderRulesModal = () => {
+        const ds = rulesFor
+        if (!ds) return null
+        const fields = ds.fields || []
+        const applied = ds.appliedColumns || []
+        const hasCol = (label) => fields.some((f) => f.label === label)
+        const stepOf = (label) => applied.find((s) => s.out === label) || null
+        const refsOf = (step) => [step.source, step.amount, step.volume, step.vwap, step.low, step.open, step.target].filter(Boolean)
+        const quickOf = (label) => CALC_COLS.find((c) => c.label === label) || null
+        const pendingLabel = execBusy && String(execBusy).indexOf('column-') === 0 ? String(execBusy).slice(7) : ''
+        const reloadDataset = async () => {
+          const got = await act('getDataset', { id: ds.id })
+          if (got && got.theory) {
+            const next = (got.theory.datasets || []).find((d) => d.id === ds.id)
+            if (next) setRulesFor(next)
+            if (got.theory.dataset) setDbDraft(JSON.parse(JSON.stringify(got.theory.dataset)))
+          }
+        }
+        const runColumn = async (item) => {
+          if (execBusy) return
+          const quick = quickOf(item.label)
+          const params = item.params || (quick ? quick.params : (stepOf(item.label) || null))
+          if (!params) { showToast('这一列没有保存加工参数，删掉重新补一次'); return }
+          setExecBusy('column-' + item.label)
+          try {
+            const res = await act('applyColumn', Object.assign({ datasetId: ds.id }, params))
+            const added = (res && res.theory && res.theory.lastRule && res.theory.lastRule.added) || []
+            showToast('已补列：' + (added.join('、') || item.label))
+            setDeletedCols(deletedCols.filter((c) => !(c.datasetId === ds.id && c.label === item.label)))
+            await reloadDataset()
+          } catch (err) {
+            showToast('补列失败：' + (err.message || err))
+          } finally {
+            setExecBusy('')
+          }
+        }
+        const deleteCol = async (label) => {
+          if (execBusy) return
+          const deps = applied.filter((s) => s.out !== label && refsOf(s).indexOf(label) >= 0).map((s) => s.out)
+          if (deps.length && colConfirm !== 'del-' + label) { setColConfirm('del-' + label); return }
+          setColConfirm('')
+          setExecBusy('del-' + label)
+          try {
+            const step = stepOf(label)
+            const fallback = quickOf(label)
+            const restoreParams = step ? Object.assign({}, step) : (fallback ? Object.assign({}, fallback.params) : null)
+            const res = await act('deleteColumn', { datasetId: ds.id, label, cascade: true })
+            if (!res) return
+            const info = res.theory && res.theory.lastColumn
+            if (restoreParams) {
+              setDeletedCols(deletedCols.filter((c) => !(c.datasetId === ds.id && c.label === label)).concat([{ datasetId: ds.id, label, params: restoreParams }]))
+            }
+            showToast(info && info.deleted.length > 1 ? '已删除：' + info.deleted.join('、') : '已删除列：' + label)
+            await reloadDataset()
+          } finally {
+            setExecBusy('')
+          }
+        }
+        const recomputeAll = async () => {
+          if (execBusy) return
+          setExecBusy('recompute')
+          try {
+            const res = await act('recomputeColumns', { datasetId: ds.id })
+            const info = res && res.theory && res.theory.lastRule
+            const done = (info && info.added) || []
+            const errs = (info && info.errors) || []
+            showToast(done.length
+              ? '已重算 ' + done.length + ' 列：' + done.join('、') + (errs.length ? '（' + errs.length + ' 列失败）' : '')
+              : '没有可重算的加工列')
+            await reloadDataset()
+          } finally {
+            setExecBusy('')
+          }
+        }
+        const dropEmpty = async () => {
+          if (execBusy) return
+          if (colConfirm !== 'empty') { setColConfirm('empty'); return }
+          setColConfirm('')
+          setExecBusy('empty')
+          try {
+            const res = await act('dropEmptyColumns', { datasetId: ds.id })
+            if (!res) return
+            const info = res.theory && res.theory.lastColumn
+            const gone = (info && info.deleted) || []
+            showToast(gone.length ? '已清理 ' + gone.length + ' 个空列：' + gone.join('、') : '没有空列可清理')
+            await reloadDataset()
+          } finally {
+            setExecBusy('')
+          }
+        }
+        // 一个字段 = 一个「名称 | ⚙」按钮：点名称=计算/覆盖重算，点 ⚙=规则释义
+        const colPill = (item) => {
+          const done = hasCol(item.label)
+          const working = pendingLabel === item.label
+          const primary = item.group === 'common'
+          return h('span', {
+            key: item.label,
+            className: 'pos-calc' + (done ? ' done' : (primary ? ' primary' : '')) + (execBusy ? ' off' : '')
+          },
+          h('button', {
+            type: 'button',
+            className: 'pos-calc-label',
+            title: done ? '已经生成过了，再点一次会覆盖重算' : (item.hint || '点一下就算进表里'),
+            onClick: () => runColumn(item)
+          }, working ? '计算中…' : (item.label + (done ? ' ✓' : ''))),
+          h('button', {
+            type: 'button',
+            className: 'pos-calc-gear',
+            title: '规则 / 释义',
+            onClick: (e) => {
+              if (e && e.stopPropagation) e.stopPropagation()
+              openMeta(item.label)
+            }
+          }, '⚙'))
+        }
+        const extraCols = applied.filter((s) => !CALC_COLS.some((c) => c.label === s.out))
+          .concat(fields
+            .filter((f) => String(f.key).indexOf('calc-') === 0 &&
+              !CALC_COLS.some((c) => c.label === f.label) &&
+              !applied.some((s) => s.out === f.label))
+            .map((f) => ({ out: f.label, params: null })))
+        const extraPill = (step) => {
+          const working = pendingLabel === step.out
+          return h('span', {
+            key: 'x-' + step.out,
+            className: 'pos-calc' + (hasCol(step.out) ? ' done' : '') + (execBusy ? ' off' : '')
+          },
+          h('button', {
+            type: 'button',
+            className: 'pos-calc-label',
+            title: step.params ? '规则补出来的列，再点一次会覆盖重算' : '这条列没有保存加工参数，删掉重新补一次',
+            onClick: () => runColumn({ label: step.out, params: step.params })
+          }, working ? '计算中…' : step.out),
+          h('button', {
+            type: 'button',
+            className: 'pos-calc-gear',
+            title: '规则 / 释义',
+            onClick: (e) => {
+              if (e && e.stopPropagation) e.stopPropagation()
+              openMeta(step.out)
+            }
+          }, '⚙'))
+        }
+        const recentDeleted = deletedCols.filter((c) => c.datasetId === ds.id)
+        const deletedBlock = recentDeleted.length
+          ? h('div', { style: { display: 'flex', gap: 10, flexWrap: 'wrap', marginTop: 6 } },
+              recentDeleted.map((c) => h('span', { key: c.label, style: { fontSize: 11, color: '#b42318' } },
+                '已删除：' + c.label,
+                h('button', {
+                  className: 'pos-link', style: { fontSize: 11, marginLeft: 3 },
+                  disabled: Boolean(execBusy),
+                  onClick: () => runColumn({ label: c.label, params: c.params })
+                }, '（恢复）'))))
+          : null
+        const generatedList = applied.map((s) => ({ label: s.out }))
+          .concat(CALC_COLS.filter((c) => hasCol(c.label) && !stepOf(c.label)).map((c) => ({ label: c.label })))
+        const depLabel = colConfirm && colConfirm.indexOf('del-') === 0 ? colConfirm.slice(4) : ''
+        const depNames = depLabel
+          ? applied.filter((s) => s.out !== depLabel && refsOf(s).indexOf(depLabel) >= 0).map((s) => s.out)
+          : []
+        const depText = depNames.length ? '「' + depLabel + '」被 ' + depNames.join('、') + ' 依赖，再点一次会一起失效' : ''
+        const generatedBlock = generatedList.length
+          ? h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px dashed #eef1f6' } },
+              h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 4 } }, '已生成的列（释义点上面的 ⚙ 看；这里只负责删）：'),
+              h('div', { style: { display: 'flex', gap: 12, flexWrap: 'wrap' } },
+                generatedList.map((g) => h('span', { key: g.label, style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 } },
+                  h('span', null, g.label),
+                  h('button', {
+                    className: 'pos-link danger', style: { fontSize: 11 },
+                    disabled: Boolean(execBusy),
+                    onClick: () => deleteCol(g.label)
+                  }, colConfirm === 'del-' + g.label ? '确认删' : '删')))),
+              depText ? h('div', { style: { fontSize: 11, color: '#b42318', marginTop: 4 } }, depText) : null)
+          : null
+        const timeCard = h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
+          h('div', { className: 'pos-linked-head' }, '① 补分钟时间（导出只有日期时用）'),
+          h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 } },
+            h('select', { className: 'pos-select', value: fixPeriod, onChange: (e) => setFixPeriod(Number(e.target.value)) },
+              [1, 5, 15, 30, 60].map((n) => h('option', { key: n, value: n }, n + ' 分钟'))),
+            h('select', { className: 'pos-select', value: fixMarket, onChange: (e) => setFixMarket(e.target.value) },
+              h('option', { value: 'a' }, 'A股 / 沪深ETF'),
+              h('option', { value: 'hk' }, '港股')),
+            h('button', {
+              className: 'pos-mini primary', disabled: Boolean(execBusy),
+              onClick: async () => {
+                if (execBusy) return
+                setExecBusy('timefix')
+                try {
+                  await act('applyColumn', { datasetId: ds.id, op: 'timefix', source: '时间', period: fixPeriod, mode: fixMarket })
+                  showToast('已补时间：' + fixPeriod + ' 分钟（' + (fixMarket === 'hk' ? '港股' : 'A股') + '）')
+                  await reloadDataset()
+                } catch (err) {
+                  showToast('补时间失败：' + (err.message || err))
+                } finally {
+                  setExecBusy('')
+                }
+              }
+            }, execBusy === 'timefix' ? '补时间中…' : '补时间'),
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '把「时间」列写成 YYYY-MM-DD HH:MM')))
+        const quickCard = h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
+          h('div', { className: 'pos-linked-head' }, '② 快速补列（点名称就算进表里）'),
+          h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 4 } },
+            '点名称 = 计算 / 覆盖重算；点 ⚙ = 看这一列的规则和释义。蓝色还没生成，灰色 ✓ 已生成'),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 } },
+            CALC_COLS.filter((c) => c.group === 'common').map(colPill)),
+          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6, paddingTop: 6, borderTop: '1px dashed #eef1f6' } },
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '进阶'),
+            CALC_COLS.filter((c) => c.group === 'adv').map(colPill),
+            extraCols.map(extraPill)),
+          generatedBlock,
+          deletedBlock,
+          h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px dashed #eef1f6', display: 'flex', alignItems: 'center', gap: 8 } },
+            h('button', {
+              className: 'pos-mini', disabled: Boolean(execBusy),
+              onClick: recomputeAll
+            }, execBusy === 'recompute' ? '重算中…' : '重算所有加工列'),
+            h('button', {
+              className: 'pos-mini', disabled: Boolean(execBusy),
+              onClick: dropEmpty
+            }, colConfirm === 'empty' ? '确认清理空列' : '清理空列'),
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+              '把整列都没有值的列删掉（导入时的「列12」之类）；先点一次再确认')))
+        const templateCard = h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8, border: '1px solid #c7d2fe' } },
+          h('strong', { style: { fontSize: 13 } }, '③ 内置模板：日内四件套'),
+          h('div', { style: { fontSize: 12, marginTop: 4 } }, '一次补齐 均价线、RSI6、前低、量比、量均20 五列。'),
+          h('div', { style: { fontSize: 12, marginTop: 2 } }, '点「用这个模板」会填进 ④ 新建规则，存下来以后能一键复用。'),
+          h('button', {
+            className: 'pos-mini', style: { marginTop: 6 },
+            onClick: () => setRuleDraft({
+              id: '', name: '日内四件套',
+              description: '把「时间/金额/总手/收盘/最低」加工出：日内均价线、RSI(6)、前低、量比。均价线=当日累计成交额÷累计成交量；RSI=分钟收盘价（6 根）；前低=当天此前最低；量比=当前分钟量÷过去5日同一分钟均量。结果直接写进表。',
+              logic: JSON.stringify({
+                steps: [
+                  { op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' },
+                  { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' },
+                  { op: 'lowest', source: '最低', mode: 'today', out: '前低' },
+                  { op: 'volratio', source: '总手', mode: 'sameMinute', days: 5, out: '量比' },
+                  { op: 'volavg', source: '总手', period: 20, out: '量均20' }
+                ]
+              }, null, 2)
+            })
+          }, '用这个模板'))
+        const newRuleCard = h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 8 } },
+          h('div', { style: { display: 'flex', gap: 8 } },
+            h('input', {
+              className: 'pos-input', style: { flex: 1 }, placeholder: '规则名称，如：算日内均价线',
+              value: ruleDraft ? ruleDraft.name : '',
+              onChange: (e) => setRuleDraft(Object.assign({}, ruleDraft, { name: e.target.value }))
+            }),
+            h('button', { className: 'pos-link', onClick: () => setRuleDraft(null) }, '取消')),
+          h('textarea', {
+            className: 'pos-input', style: { width: '100%', height: 56, marginTop: 6, padding: 8 },
+            placeholder: '口语说明：这条规则做什么、结果写到哪一列（谁都能看懂）',
+            value: ruleDraft ? ruleDraft.description : '',
+            onChange: (e) => setRuleDraft(Object.assign({}, ruleDraft, { description: e.target.value }))
+          }),
+          h('textarea', {
+            className: 'pos-input',
+            style: { width: '100%', height: 90, marginTop: 6, padding: 8, fontFamily: 'Consolas, monospace' },
+            placeholder: '执行逻辑（JSON 步骤），例如：{"steps":[{"op":"vwap","amount":"金额","volume":"总手","out":"均价线"}]}',
+            value: ruleDraft ? ruleDraft.logic : '',
+            onChange: (e) => setRuleDraft(Object.assign({}, ruleDraft, { logic: e.target.value }))
+          }),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 8 } },
+            h('button', {
+              className: 'pos-btn primary', disabled: ruleBusy,
+              onClick: async () => {
+                if (ruleBusy) return
+                if (!ruleDraft || !ruleDraft.name.trim()) { setRuleMsg('规则名称不能为空'); return }
+                setRuleBusy(true)
+                try {
+                  const res = await act('saveRule', { datasetId: ds.id, rule: ruleDraft })
+                  const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === ds.id)
+                  if (next) setRulesFor(next)
+                  setRuleDraft(null)
+                  setRuleMsg('规则已保存')
+                } finally {
+                  setRuleBusy(false)
+                }
+              }
+            }, ruleBusy ? '保存中…' : '保存规则')))
+        const savedRules = ds.rules || []
+        const savedBlock = savedRules.length
+          ? h('div', null,
+              h('div', { className: 'pos-linked-head' }, '已保存的规则（' + savedRules.length + '）'),
+              savedRules.map((rule) => {
+                const editing = ruleDraft && ruleDraft.id === rule.id
+                if (editing) {
+                  return h('div', { key: rule.id, className: 'pos-card', style: { padding: 10, marginBottom: 8, border: '1px solid #2457d6' } },
                     h('div', { style: { display: 'flex', gap: 8 } },
                       h('input', {
                         className: 'pos-input', style: { flex: 1 }, placeholder: '规则名称',
@@ -4321,8 +5171,8 @@ window.__ModuleLoader__.load({
                           if (!ruleDraft.name.trim()) { setRuleMsg('规则名称不能为空'); return }
                           setRuleBusy(true)
                           try {
-                            const res = await act('saveRule', { datasetId: rulesFor.id, rule: ruleDraft })
-                            const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
+                            const res = await act('saveRule', { datasetId: ds.id, rule: ruleDraft })
+                            const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === ds.id)
                             if (next) setRulesFor(next)
                             setRuleDraft(null)
                             setRuleMsg('规则已保存')
@@ -4331,185 +5181,247 @@ window.__ModuleLoader__.load({
                           }
                         }
                       }, ruleBusy ? '保存中…' : '保存')))
-                : h('div', null,
-                    h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
-                      h('strong', null, rule.name),
-                      h('span', { className: 'pos-muted', style: { fontSize: 11 } },
-                        rule.createdAt ? String(rule.createdAt).slice(0, 10) : ''),
-                      h('button', { className: 'pos-mini', style: { marginLeft: 'auto' }, onClick: () => setRuleDraft(JSON.parse(JSON.stringify(rule))) }, '编辑'),
-                      h('button', {
-                        className: 'pos-mini',
-                        onClick: async () => {
-                          if (!window.confirm('删除规则「' + rule.name + '」？')) return
-                          const res = await act('deleteRule', { datasetId: rulesFor.id, id: rule.id })
-                          const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
-                          if (next) setRulesFor(next)
-                          setRuleMsg('已删除')
-                        }
-                      }, '删除'),
-                      h('button', {
-                        className: 'pos-btn primary',
-                        disabled: Boolean(execBusy),
-                        onClick: async () => {
-                          if (execBusy) return
-                          setExecBusy(rule.id)
-                          try {
-                            const res = await act('applyRule', { datasetId: rulesFor.id, id: rule.id })
-                            const added = (res && res.theory && res.theory.lastRule && res.theory.lastRule.added) || []
-                            showToast('已执行' + (added.length ? '：' + added.join('、') : ''))
-                            const got = await act('getDataset', { id: rulesFor.id })
-                            if (got && got.theory && got.theory.dataset) setDbDraft(JSON.parse(JSON.stringify(got.theory.dataset)))
-                          } catch (err) {
-                            setRuleMsg('执行失败：' + (err.message || err))
-                          } finally {
-                            setExecBusy('')
-                          }
-                        }
-                      }, execBusy === rule.id ? '执行中…' : '执行')),
-                    h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } }, '说明'),
-                    h('div', { style: { fontSize: 12, whiteSpace: 'pre-wrap' } }, rule.description || '（没写说明）'),
-                    h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } }, '逻辑'),
-                    h('div', { style: { fontSize: 11, whiteSpace: 'pre-wrap', background: '#f7f8fb', padding: 8, borderRadius: 8, fontFamily: 'Consolas, monospace' } },
-                      rule.logic || '（没写逻辑）')))
-          }),
-          h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8, border: '1px solid #c7d2fe' } },
-                h('strong', { style: { fontSize: 13 } }, '内置模板：日内四件套'),
-                h('div', { style: { fontSize: 12, marginTop: 4, whiteSpace: 'pre-wrap' } },
-                  '把分钟表加工出四列：\n1）日内均价线 = 当日累计成交额 ÷ 累计成交量（总手按「手」，×100 变股）；\n2）RSI(6) = 按分钟收盘价算（东财默认 6）；\n3）前低 = 当天此前的最低（当天第一根用昨天的低点）；\n4）量比 = 当前分钟量 ÷ 过去 5 个交易日同一分钟均量（分时量比口径）。\n执行后写进表里，可复用到同类分钟表。'),
-                h('button', {
-                  className: 'pos-mini', style: { marginTop: 6 },
-                  onClick: () => setRuleDraft({
-                    id: '', name: '日内四件套',
-                    description: '把「时间/金额/总手/收盘/最低」加工出：日内均价线、RSI(6)、前低、量比。均价线=当日累计成交额÷累计成交量；RSI=分钟收盘价（6 根）；前低=当天此前最低；量比=当前分钟量÷过去5日同一分钟均量。结果直接写进表。',
-                    logic: JSON.stringify({
-                      steps: [
-                        { op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' },
-                        { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' },
-                        { op: 'lowest', source: '最低', mode: 'today', out: '前低' },
-                        { op: 'volratio', source: '总手', mode: 'sameMinute', days: 5, out: '量比' },
-                        { op: 'volavg', source: '总手', period: 20, out: '量均20' }
-                      ]
-                    }, null, 2)
-                  })
-                }, '用这个模板')),
-          h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
-            h('div', { className: 'pos-linked-head' }, '快速补列（不用改逻辑，点一下就补）'),
-            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', marginTop: 6 } },
-              [
-                { label: '量均20', params: { op: 'volavg', source: '总手', period: 20, out: '量均20' } },
-                { label: '量比', params: { op: 'volratio', source: '总手', mode: 'sameMinute', days: 5, out: '量比' } },
-                { label: 'RSI6', params: { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' } },
-                { label: '均价线', params: { op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' } },
-                { label: '前低', params: { op: 'lowest', source: '最低', mode: 'today', out: '前低' } },
-                { label: 'MA5', params: { op: 'ma', source: '收盘', period: 5, out: 'MA5' } },
-                { label: 'MA10', params: { op: 'ma', source: '收盘', period: 10, out: 'MA10' } },
-                { label: 'MA20', params: { op: 'ma', source: '收盘', period: 20, out: 'MA20' } },
-                { label: 'MA60', params: { op: 'ma', source: '收盘', period: 60, out: 'MA60' } },
-                { label: '每日开涨幅', params: { op: 'openchg', source: '开盘', target: '收盘', out: '每日开涨幅' } },
-                { label: '回踩拐头', params: { op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, prior: 3, out: '回踩拐头' } },
-                { label: '分钟号', params: { op: 'minuteindex', out: '分钟号' } }
-              ].map((item) => h('button', {
-                key: item.label,
-                className: 'pos-mini',
-                disabled: Boolean(execBusy),
-                onClick: async () => {
-                  if (execBusy) return
-                  setExecBusy('column-' + item.label)
-                  try {
-                    const res = await act('applyColumn', Object.assign({ datasetId: rulesFor.id }, item.params))
-                    const added = res && res.theory && res.theory.lastRule ? res.theory.lastRule.added : []
-                    showToast('已补列：' + (added.join('、') || item.label))
-                    const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
-                    if (next) setRulesFor(next)
-                    if (dbDraft && dbDraft.id === rulesFor.id) {
-                      const got = await act('getDataset', { id: rulesFor.id })
-                      if (got && got.theory && got.theory.dataset) setDbDraft(JSON.parse(JSON.stringify(got.theory.dataset)))
-                    }
-                  } catch (err) {
-                    showToast('补列失败：' + (err.message || err))
-                  } finally {
-                    setExecBusy('')
-                  }
                 }
-              }, item.label)))),
-          h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
-            h('div', { className: 'pos-linked-head' }, '补分钟时间（导出只有日期时用）'),
-            h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 } },
-              h('select', { className: 'pos-select', value: fixPeriod, onChange: (e) => setFixPeriod(Number(e.target.value)) },
-                [1, 5, 15, 30, 60].map((n) => h('option', { key: n, value: n }, n + ' 分钟'))),
-              h('select', { className: 'pos-select', value: fixMarket, onChange: (e) => setFixMarket(e.target.value) },
-                h('option', { value: 'a' }, 'A股 / 沪深ETF'),
-                h('option', { value: 'hk' }, '港股')),
-              h('button', {
-                className: 'pos-mini', disabled: Boolean(execBusy),
-                onClick: async () => {
-                  if (execBusy) return
-                  setExecBusy('timefix')
-                  try {
-                    const res = await act('applyColumn', { datasetId: rulesFor.id, op: 'timefix', source: '时间', period: fixPeriod, mode: fixMarket })
-                    showToast('已补时间：' + fixPeriod + ' 分钟（' + (fixMarket === 'hk' ? '港股' : 'A股') + '）')
-                    const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
-                    if (next) setRulesFor(next)
-                    if (dbDraft && dbDraft.id === rulesFor.id) {
-                      const got = await act('getDataset', { id: rulesFor.id })
-                      if (got && got.theory && got.theory.dataset) setDbDraft(JSON.parse(JSON.stringify(got.theory.dataset)))
-                    }
-                  } catch (err) {
-                    showToast('补时间失败：' + (err.message || err))
-                  } finally {
-                    setExecBusy('')
-                  }
-                }
-              }, '补时间'))),
-          ruleDraft && !ruleDraft.id
-            ? h('div', { className: 'pos-card', style: { padding: 12, marginTop: 8 } },
-                h('div', { style: { display: 'flex', gap: 8 } },
-                  h('input', {
-                    className: 'pos-input', style: { flex: 1 }, placeholder: '规则名称，如：算日内均价线',
-                    value: ruleDraft.name, onChange: (e) => setRuleDraft(Object.assign({}, ruleDraft, { name: e.target.value }))
-                  }),
-                  h('button', { className: 'pos-link', onClick: () => setRuleDraft(null) }, '取消')),
-                h('textarea', {
-                  className: 'pos-input', style: { width: '100%', height: 56, marginTop: 6, padding: 8 },
-                  placeholder: '口语说明：这条规则做什么、结果写到哪一列（谁都能看懂）',
-                  value: ruleDraft.description,
-                  onChange: (e) => setRuleDraft(Object.assign({}, ruleDraft, { description: e.target.value }))
-                }),
-                h('textarea', {
-                  className: 'pos-input',
-                  style: { width: '100%', height: 90, marginTop: 6, padding: 8, fontFamily: 'Consolas, monospace' },
-                  placeholder: '执行逻辑（JSON 步骤），例如：{"steps":[{"op":"vwap","amount":"金额","volume":"总手","out":"均价线"}]}',
-                  value: ruleDraft.logic,
-                  onChange: (e) => setRuleDraft(Object.assign({}, ruleDraft, { logic: e.target.value }))
-                }),
-                h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 8 } },
-                  h('button', {
-                    className: 'pos-btn primary', disabled: ruleBusy,
-                    onClick: async () => {
-                      if (ruleBusy) return
-                      if (!ruleDraft.name.trim()) { setRuleMsg('规则名称不能为空'); return }
-                      setRuleBusy(true)
-                      try {
-                        const res = await act('saveRule', { datasetId: rulesFor.id, rule: ruleDraft })
-                        const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
+                return h('div', { key: rule.id, className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
+                  h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+                    h('strong', null, rule.name),
+                    h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+                      rule.createdAt ? String(rule.createdAt).slice(0, 10) : ''),
+                    h('button', { className: 'pos-mini', style: { marginLeft: 'auto' }, onClick: () => setRuleDraft(JSON.parse(JSON.stringify(rule))) }, '编辑'),
+                    h('button', {
+                      className: 'pos-mini',
+                      onClick: async () => {
+                        if (confirmKey !== 'rule-' + rule.id) { setConfirmKey('rule-' + rule.id); return }
+                        setConfirmKey('')
+                        const res = await act('deleteRule', { datasetId: ds.id, id: rule.id })
+                        const next = res && res.theory && (res.theory.datasets || []).find((d) => d.id === ds.id)
                         if (next) setRulesFor(next)
-                        setRuleDraft(null)
-                        setRuleMsg('规则已保存')
-                      } finally {
-                        setRuleBusy(false)
+                        setRuleMsg('已删除')
                       }
-                    }
-                  }, ruleBusy ? '保存中…' : '保存规则')))
+                    }, confirmKey === 'rule-' + rule.id ? '确认删除' : '删除'),
+                    h('button', {
+                      className: 'pos-btn primary',
+                      disabled: Boolean(execBusy),
+                      onClick: async () => {
+                        if (execBusy) return
+                        setExecBusy(rule.id)
+                        try {
+                          await act('applyRule', { datasetId: ds.id, id: rule.id })
+                          showToast('已执行规则：' + rule.name)
+                          await reloadDataset()
+                        } catch (err) {
+                          setRuleMsg('执行失败：' + (err.message || err))
+                        } finally {
+                          setExecBusy('')
+                        }
+                      }
+                    }, execBusy === rule.id ? '执行中…' : '执行')),
+                  h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } }, '说明'),
+                  h('div', { style: { fontSize: 12, whiteSpace: 'pre-wrap' } }, rule.description || '（没写说明）'),
+                  h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } }, '逻辑'),
+                  h('div', { style: { fontSize: 11, whiteSpace: 'pre-wrap', background: '#f7f8fb', padding: 8, borderRadius: 8, fontFamily: 'Consolas, monospace', maxHeight: 160, overflow: 'auto' } },
+                    rule.logic || '（没写逻辑）'))
+              }))
+          : h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } },
+              '还没保存过规则；用上面的模板或「+ 新建规则」可以存一条，下次一键复用。')
+        return h(Modal, { title: '处理规则 · ' + ds.name, onClose: () => setRulesFor(null), maxWidth: 760 },
+          h('p', { className: 'pos-sub', style: { marginTop: 0 } },
+            '顺序：补时间 → 补列 → 需要复用就存成规则。列补好后按钮变灰，再点一次可以覆盖重算。'),
+          timeCard,
+          quickCard,
+          templateCard,
+          ruleDraft && !ruleDraft.id
+            ? newRuleCard
             : h('div', { style: { marginTop: 8 } },
-                h('button', { className: 'pos-btn', onClick: () => setRuleDraft({ id: '', name: '', description: '', logic: '' }) }, '+ 新建规则')),
+                h('button', { className: 'pos-btn primary', onClick: () => setRuleDraft({ id: '', name: '', description: '', logic: '' }) }, '+ 新建规则')),
+          savedBlock,
+          standardsBlock(),
           execBusy ? h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 8 } }, '执行中… 关闭窗口不会中断，后台会跑完并写回表。') : null,
-          ruleMsg ? h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 8 } }, ruleMsg) : null)
-          : null,
+          ruleMsg ? h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 8 } }, ruleMsg) : null
+          )
+      }
+      // 字段释义（页面级弹窗，不嵌在「处理规则」弹窗里；没生成的列也能看默认规则）
+      const openMeta = (label) => {
+        const field = ((rulesFor && rulesFor.fields) || []).find((f) => f.label === label) || null
+        const meta = (field && field.meta) || {}
+        const fallback = CALC_META[label] || {}
+        const step = ((rulesFor && rulesFor.appliedColumns) || []).find((st) => String(st.out) === label) || null
+        setMetaFor(label)
+        setMetaDraft({ desc: meta.desc || fallback.desc || '', formula: meta.formula || fallback.formula || '' })
+        setCalcParams({
+          op: (step && step.op) || '',
+          above: step && step.above ? String(step.above) : (step && step.prior ? String(step.prior) : '3'),
+          band: step && step.band ? String(step.band) : '0.002',
+          pierce: step && step.pierce ? String(step.pierce) : '0'
+        })
+      }
+      const saveCalcParams = async () => {
+        if (!metaFor || !rulesFor) return
+        const res = await act('updateCalcParams', {
+          datasetId: rulesFor.id, out: metaFor,
+          params: {
+            above: Number(calcParams.above) || 3,
+            band: Number(calcParams.band) || 0.002,
+            pierce: Number(calcParams.pierce) || 0
+          }
+        })
+        if (!res) return
+        const next = (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
+        if (next) setRulesFor(next)
+        const added = (res.theory.lastRule && res.theory.lastRule.added) || []
+        showToast('参数已应用并重算：' + added.join('、'))
+      }
+      const saveMeta = async () => {
+        if (!metaFor || !rulesFor) return
+        const dsId = rulesFor.id
+        const res = await act('saveFieldMeta', { datasetId: dsId, label: metaFor, desc: metaDraft.desc, formula: metaDraft.formula })
+        if (!res) return
+        const next = (res.theory.datasets || []).find((d) => d.id === dsId)
+        if (next) setRulesFor(next)
+        setMetaFor('')
+        showToast('释义已保存')
+      }
+      const renderMetaModal = () => {
+        if (!metaFor || !rulesFor) return null
+        const field = (rulesFor.fields || []).find((f) => f.label === metaFor) || null
+        const history = (field && field.meta && field.meta.history) || []
+        return h(Modal, { title: '字段释义 · ' + metaFor, onClose: () => setMetaFor(''), maxWidth: 520 },
+          h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 8 } },
+            field
+              ? ('类型：' + (field.type === 'number' ? '数值' : field.type) + (field.unit ? ' · 单位：' + field.unit : ''))
+              : '这一列还没生成：先点名称算出来，再保存释义'),
+          h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } }, '一句话释义'),
+          h('textarea', {
+            className: 'pos-input', style: { width: '100%', height: 60, padding: 8 },
+            placeholder: '例如：回踩拐头 = 最低不破黄线、贴近 0.2% 且收阳，前 3 根在黄线上方',
+            value: metaDraft.desc,
+            onChange: (e) => setMetaDraft(Object.assign({}, metaDraft, { desc: e.target.value }))
+          }),
+          h('div', { style: { fontSize: 12, fontWeight: 600, margin: '8px 0 4px' } }, '公式 / 参数'),
+          h('textarea', {
+            className: 'pos-input', style: { width: '100%', height: 60, padding: 8 },
+            value: metaDraft.formula,
+            onChange: (e) => setMetaDraft(Object.assign({}, metaDraft, { formula: e.target.value }))
+          }),
+          calcParams.op === 'pullback'
+            ? h('div', { style: { border: '1px solid #eef1f6', borderRadius: 8, padding: 8, marginTop: 8 } },
+                h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 6 } }, '加工参数（改完点「应用并重算」）'),
+                h('div', { style: { display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, '走低根数'),
+                    h('input', { className: 'pos-input num', style: { width: 60 }, type: 'number', min: 1, max: 10, value: calcParams.above,
+                      onChange: (e) => setCalcParams(Object.assign({}, calcParams, { above: e.target.value })) })),
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, '贴近度'),
+                    h('input', { className: 'pos-input num', style: { width: 70 }, type: 'number', step: '0.1', min: 0.1, max: 5, value: (Number(calcParams.band) * 100).toFixed(2),
+                      onChange: (e) => setCalcParams(Object.assign({}, calcParams, { band: String((Number(e.target.value) || 0) / 100) })) }),
+                    h('span', { className: 'pos-muted' }, '%')),
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, '破线下穿'),
+                    h('input', { className: 'pos-input num', style: { width: 70 }, type: 'number', step: '0.1', min: 0, max: 10, value: (Number(calcParams.pierce || 0) * 100).toFixed(2),
+                      onChange: (e) => setCalcParams(Object.assign({}, calcParams, { pierce: String((Number(e.target.value) || 0) / 100) })) }),
+                    h('span', { className: 'pos-muted' }, '%')),
+                  h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '走低根数=前面几根收盘在均价线上方且依次走低；贴近度=最低价离均价线的容差；破线下穿=允许最低跌破均价线多少（>0 时启用第二种信号：破线收回+收阳）')),
+                h('div', { style: { marginTop: 6 } },
+                  h('button', { className: 'pos-mini primary', onClick: saveCalcParams }, '应用并重算')))
+            : null,
+          h('div', { style: { fontSize: 12, fontWeight: 600, margin: '8px 0 4px' } }, '调整记录'),
+          history.length
+            ? h('div', { style: { maxHeight: 140, overflow: 'auto' } },
+                history.slice().reverse().map((rec, i) => h('div', {
+                  key: i, style: { fontSize: 11, color: '#667085', lineHeight: 1.7, whiteSpace: 'pre-wrap' }
+                }, fmtLocal(rec.at) + ' · ' + rec.text)))
+            : h('div', { className: 'pos-muted', style: { fontSize: 11 } }, '还没有调整记录（改释义/公式会自动记一条）'),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
+            h('button', { className: 'pos-btn', onClick: () => setMetaFor('') }, '关闭'),
+            field ? h('button', { className: 'pos-btn primary', onClick: saveMeta }, '保存释义') : null))
+      }
+
+      // ⑤ 字段标准（原来数据库的「字段」子页签，挪进处理规则弹窗，默认收起）
+      const standardsBlock = () => h('div', { style: { border: '1px solid #eef1f6', borderRadius: 10, padding: 10, marginBottom: 8, background: '#fff' } },
+        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap' } },
+          h('strong', { style: { fontSize: 13 } }, '⑤ 字段标准（量比档 / 换手档 / 振幅档 / 27组合）'),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '共 ' + standards.length + ' 条'),
+          h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 8 } },
+            h('button', { className: 'pos-mini primary', onClick: newStandard }, '+ 新建标准'),
+            h('button', { className: 'pos-mini', onClick: () => setStdPanelOpen(!stdPanelOpen) }, stdPanelOpen ? '收起' : '展开'))),
+        h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 4 } },
+          '字段标准是「档位 / 组合」这类可执行规则的阈值（建输出表、持仓表头引用都靠它），平时不展开也不影响补列。'),
+        stdPanelOpen ? h('div', { style: { marginTop: 8, paddingTop: 8, borderTop: '1px dashed #eef1f6' } }, renderStandards()) : null)
+
+      // 字段标准（原来「字段」子页签的内容，挪进处理规则弹窗）
+      const renderStandards = () => (
+          h('div', null,
+                h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 8 } },
+                  '每一行是一个字段；点这一行展开只读详情，点右侧「编辑」才能改。'),
+                standardDraft ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
+                  h('div', { className: 'pos-fee-grid' },
+                    stdLabeled('名称', h('input', { className: 'pos-input', placeholder: '如：机构趋势股标准', value: standardDraft.name, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { name: e.target.value })) })),
+                    stdLabeled('关联标签', h('input', { className: 'pos-input', placeholder: '如：机构 / 游资', value: standardDraft.tag, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { tag: e.target.value })) })),
+                    stdLabeled('输出字段', h('input', { className: 'pos-input', placeholder: '这个标准算出什么，如：是否机构趋势', value: standardDraft.output || '', onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { output: e.target.value })) })),
+                    stdLabeled('备注', h('input', { className: 'pos-input', placeholder: '可选', value: standardDraft.note, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { note: e.target.value })) })),
+                    stdLabeled('规则来源', h('select', {
+                      className: 'pos-input',
+                      value: (standardDraft.source || {}).mode || 'manual',
+                      onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { source: Object.assign({}, standardDraft.source, { mode: e.target.value }) }))
+                    }, STD_SOURCES.map((s) => h('option', { key: s.key, value: s.key }, s.label)))),
+                    stdLabeled('来源备注', h('input', {
+                      className: 'pos-input', placeholder: '网址 / 文件名 / 谁给的（可选）',
+                      value: (standardDraft.source || {}).note || '',
+                      onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { source: Object.assign({}, standardDraft.source, { note: e.target.value }) }))
+                    })),
+                    stdLabeled('生效日期', h('input', {
+                      type: 'date', className: 'pos-input', value: standardDraft.effectiveFrom || '',
+                      onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { effectiveFrom: e.target.value }))
+                    })),
+                    stdLabeled('逻辑条件（给人看）', h('textarea', { className: 'pos-input', style: { height: 60, padding: 6 }, placeholder: '如：市值>500亿 AND 换手率<5%', value: standardDraft.logic, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { logic: e.target.value })) })),
+                    stdLabeled('内容说明', h('textarea', { className: 'pos-input', style: { height: 60, padding: 6 }, placeholder: '这个标准到底看什么', value: standardDraft.content || '', onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { content: e.target.value })) }))),
+                  h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
+                    h('button', { className: 'pos-btn', onClick: () => setStandardDraft(null) }, '取消'),
+                    h('button', { className: 'pos-btn primary', onClick: saveStandard }, '保存')))
+                  : null,
+                standards.length === 0 && !standardDraft
+                  ? h('div', { className: 'pos-empty' }, '还没有字段标准')
+                  : standards.filter((std) => !standardDraft || std.id !== standardDraft.id).map((std) => {
+                      const open = stdOpen === std.id
+                      return h('div', { key: std.id, className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
+                        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', cursor: 'pointer' }, onClick: () => {
+                          const next = open ? '' : std.id
+                          setStdOpen(next)
+                          if (!next && stdEdit && stdEdit.id === std.id) setStdEdit(null)
+                        } },
+                          h('strong', null, std.name),
+                          h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10 } }, stdKindLabel(std.kind)),
+                          std.tag ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 11 } }, std.tag) : null,
+                          h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+                            '输出：' + ((std.outputs || []).length ? (std.outputs || []).map((o) => o.label).join(' / ') : (std.output || '—'))),
+                          h('button', {
+                            className: 'pos-mini' + (stdEdit && stdEdit.id === std.id ? ' on' : ''),
+                            style: { marginLeft: 'auto' },
+                            onClick: (e) => {
+                              if (e && e.stopPropagation) e.stopPropagation()
+                              if (stdEdit && stdEdit.id === std.id) { setStdEdit(null); return }
+                              if (std.kind === 'text') setStandardDraft(JSON.parse(JSON.stringify(std)))
+                              else startStdEdit(std)
+                            }
+                          }, stdEdit && stdEdit.id === std.id ? '编辑中' : '编辑')),
+                        open ? stdDetail(std) : null)
+                    })
+          )
+      )
+
+      return h('div', { className: 'pos-root' },
+        h('style', null, CSS),
+        toast ? h('div', { className: 'pos-toast' }, toast) : null,
+        rulesFor ? renderRulesModal() : null,
+        renderMetaModal(),
+        renderPosFieldModal(),
         histOpen ? h(Modal, {
           title: histRun
             ? '测算详情'
             : '历史测算' + (btCard ? ' · ' + cardName(btCard) : ''),
-          onClose: () => { setHistOpen(false); setHistRun(null) },
+          closeLabel: histRun ? '返回列表' : '关闭',
+          onClose: () => { if (histRun) { setHistRun(null); setTradeWin(null) } else { setHistOpen(false) } },
           maxWidth: 900
         },
           histRun
@@ -4525,62 +5437,57 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'pos-muted' }, (run.rangeMode === 'date' ? (run.dateFrom || '…') + '~' + (run.dateTo || '…') : run.rangeMode === 'rows' ? '行 ' + run.rowStart + '~' + run.rowEnd : '全部数据')),
                     h('span', { className: 'pos-muted' }, '持有 ' + (run.holdDays === 0 ? '到结束' : run.holdDays + ' 根')),
                     h('span', { className: 'pos-muted' }, run.direction === 'sell' ? '卖信号' : '买信号'),
-                    h('span', { className: 'pos-muted', style: { marginLeft: 'auto' } }, String(run.at || '').slice(0, 16).replace('T', ' '))),
+                    h('span', { className: 'pos-muted', style: { marginLeft: 'auto' } }, fmtLocal(run.at))),
                   h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 10 } },
-                    h('span', null, '信号 ' + (sum.signals || 0) + ' 次'),
+                    h('span', null, run.mode === 'pair'
+                      ? '交易 ' + (sum.trades || 0) + ' 笔'
+                      : '信号 ' + (sum.signals || 0) + ' 次'),
                     h('span', null, '胜率 ' + (((sum.winRate || 0) * 100).toFixed(1)) + '%'),
                     h('span', null, '平均收益 ' + (((sum.avgReturn || 0) * 100).toFixed(2)) + '%'),
                     h('span', { className: 'pos-muted' }, '最好 ' + (((sum.best || 0) * 100).toFixed(2)) + '% · 最差 ' + (((sum.worst || 0) * 100).toFixed(2)) + '%'),
                     h('span', { className: 'pos-muted' }, '行数 ' + (sum.rows || 0))),
-                  h('div', { className: 'pos-linked-head' }, run.mode === 'pair' ? '配对交易明细（前 50 笔）' : '信号样本（前 50）'),
-                  run.mode === 'pair'
-                    ? ((run.sample || []).length
-                        ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
-                            h('table', { className: 'pos-table pos-table-preview' },
-                              h('thead', null, h('tr', null, ['开仓日', '开仓价', '平仓日', '平仓价', '持有', '收益'].map((t, k) => h('th', { key: k }, t)))),
-                              h('tbody', null, (run.sample || []).map((row, ri) => h('tr', { key: ri },
-                                h('td', null, row.openDate || '—'),
-                                h('td', null, Number(row.openPrice).toFixed(2)),
-                                h('td', null, row.closeDate || '—'),
-                                h('td', null, Number(row.closePrice).toFixed(2)),
-                                h('td', null, String(row.bars)),
-                                h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'))))))
-                        : h('div', { className: 'pos-muted' }, '这次没有配对交易'))
-                    : ((run.sample || []).length
-                        ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
-                            h('table', { className: 'pos-table pos-table-preview' },
-                              h('thead', null, h('tr', null, ['日期', '信号价', 'N 根后', '收益'].map((t, k) => h('th', { key: k }, t)))),
-                              h('tbody', null, (run.sample || []).map((row, ri) => h('tr', { key: ri },
-                                h('td', null, row.date || '—'),
-                                h('td', null, Number(row.price).toFixed(2)),
-                                h('td', null, Number(row.next).toFixed(2)),
-                                h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'))))))
-                        : h('div', { className: 'pos-muted' }, '这次没有信号样本')),
+                  h('div', { className: 'pos-linked-head' }, run.mode === 'pair' ? '配对交易明细（前 50 笔，点「看K线」看买点/卖点）' : '信号样本（前 50，点「看K线」看信号点）'),
+                  (() => {
+                    const full = (runFull && runFull.id === run.id) ? runFull : run
+                    const rowsList = (run.mode === 'pair' && Array.isArray(full.trades) && full.trades.length)
+                      ? full.trades.slice(0, 50)
+                      : (full.sample || [])
+                    if (!rowsList.length) return h('div', { className: 'pos-muted' }, run.mode === 'pair' ? '这次没有配对交易' : '这次没有信号样本')
+                    return run.mode === 'pair'
+                      ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
+                          h('table', { className: 'pos-table pos-table-preview' },
+                            h('thead', null, h('tr', null, ['开仓', '开仓价', '平仓', '平仓价', '持有', '收益', 'K线'].map((t, k) => h('th', { key: k }, t)))),
+                            h('tbody', null, rowsList.map((row, ri) => h('tr', { key: ri },
+                              h('td', null, fmtWhen(row.openAt || row.openDate)),
+                              h('td', null, Number(row.openPrice).toFixed(2)),
+                              h('td', null, fmtWhen(row.closeAt || row.closeDate)),
+                              h('td', null, Number(row.closePrice).toFixed(2)),
+                              h('td', null, String(row.bars)),
+                              h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'),
+                              h('td', null, h('button', { className: 'pos-link', onClick: () => loadTradeWin(run, ri) }, '看K线')))))))
+                      : h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
+                          h('table', { className: 'pos-table pos-table-preview' },
+                            h('thead', null, h('tr', null, ['时间', '信号价', 'N 根后', '收益', 'K线'].map((t, k) => h('th', { key: k }, t)))),
+                            h('tbody', null, rowsList.map((row, ri) => h('tr', { key: ri },
+                              h('td', null, fmtWhen(row.at || row.date)),
+                              h('td', null, Number(row.price).toFixed(2)),
+                              h('td', null, Number(row.next).toFixed(2)),
+                              h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'),
+                              h('td', null, h('button', { className: 'pos-link', onClick: () => loadTradeWin(run, ri) }, '看K线')))))))
+                  })(),
+                  tradeWin ? TradeChart({ win: tradeWin, onClose: () => setTradeWin(null) }) : null,
                   h('div', { style: { marginTop: 10, display: 'flex', justifyContent: 'flex-end' } },
-                    h('button', { className: 'pos-btn', onClick: () => setHistRun(null) }, '返回列表')))
+                    h('button', { className: 'pos-btn', onClick: () => { setHistRun(null); setTradeWin(null) } }, '返回列表')))
               })()
             : (() => {
-                const cardRuns = histAll ? btRuns : (btCard ? btRuns.filter((r) => r.cardId === btCard) : [])
-                const histTitle = histAll
-                  ? '全部策略卡的历史（共 ' + btRuns.length + ' 次）'
-                  : btCard
-                    ? '只看「' + cardName(btCard) + '」的历史（' + cardRuns.length + ' 次）'
-                    : '还没有选策略卡'
-                const headRow = h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 8 } },
-                  h('span', { className: 'pos-muted', style: { fontSize: 12 } }, histTitle),
-                  h('button', {
-                    className: 'pos-mini' + (histAll ? ' on' : ''),
-                    style: { marginLeft: 'auto' },
-                    onClick: () => setHistAll(!histAll)
-                  }, histAll ? '只看当前策略卡' : '看全部策略卡'))
-                const listNode = cardRuns.length
+                const cardRuns = btCard ? btRuns.filter((r) => r.cardId === btCard) : btRuns
+                return cardRuns.length
                   ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 420 } },
                       h('table', { className: 'pos-table pos-table-preview' },
                         h('thead', null, h('tr', null, ['时间', '策略卡', '股票', '数据表', '信号', '胜率', '操作'].map((t, k) => h('th', { key: k }, t)))),
                         h('tbody', null, cardRuns.map(btHistoryRow))))
                   : h('div', { className: 'pos-empty', style: { padding: 16 } },
-                      histAll || btCard ? '这张策略卡还没有历史测算' : '先在回测页选一张策略卡；历史只显示这张卡的记录')
-                return h('div', null, headRow, listNode)
+                      btCard ? '这张策略卡还没有历史测算' : '还没有历史测算')
               })())
           : null,
         fieldsOpen && dbDraft ? h(Modal, { title: '表字段 · ' + dbDraft.name, onClose: () => setFieldsOpen(false), maxWidth: 640 },
@@ -4636,21 +5543,13 @@ window.__ModuleLoader__.load({
             tab('logs', '交易日志'),
             tab('db', '数据库'),
             h('span', { className: 'pos-muted', style: { fontSize: 12, marginLeft: 8 } },
-          view === 'inbox' ? '共 ' + inbox.length + ' 条'                : view === 'db' && dbSub === 'fields' ? '共 ' + standards.length + ' 条'
+          view === 'inbox' ? '共 ' + inbox.length + ' 条'
                   : view === 'cards' ? '共 ' + cards.length + ' 张' + (untestedCards ? ' · ' + untestedCards + ' 张未验证' : '')
                     : view === 'backtest' ? '共 ' + ((data && data.backtests) ? data.backtests.length : 0) + ' 次回测'
                     : view === 'logs' ? '共 ' + logs.length + ' 条' + (looseLogs.length ? ' · ' + looseLogs.length + ' 条卡已删除' : '')
                       : '共 ' + dedupeDatasets(datasets).length + ' 个数据集'),
-            view === 'db' && dbSub === 'fields' ? h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, onClick: newStandard }, '+ 新建标准') : null,
             view === 'logs' ? h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, onClick: newLog }, '+ 新建日志') : null
           ),
-
-          view === 'db'
-            ? h('div', { style: { display: 'flex', gap: 4, marginBottom: 12, padding: 4, background: '#f3f5fa', borderRadius: 10, width: 'fit-content' } },
-                h('button', { className: 'pos-mini' + (dbSub === 'source' ? ' on' : ''), onClick: () => setDbSub('source') }, '数据来源'),
-                h('button', { className: 'pos-mini' + (dbSub === 'data' ? ' on' : ''), onClick: () => setDbSub('data') }, '数据表'),
-                h('button', { className: 'pos-mini' + (dbSub === 'fields' ? ' on' : ''), onClick: () => setDbSub('fields') }, '字段'))
-            : null,
 
           note ? h('div', { className: 'pos-note' }, note) : null,
 
@@ -4857,10 +5756,14 @@ window.__ModuleLoader__.load({
                               holdMax: btPair ? (btHold === 0 ? 0 : btHold) : 0
                             })
                             if (res && res.ok) {
-                              if (res.theory && res.theory.lastBacktest) setBtView(res.theory.lastBacktest)
-                              const sum = res.theory && res.theory.lastBacktest && res.theory.lastBacktest.summary
-                              const n = sum ? (sum.signals || sum.trades || 0) : 0
-                              showToast('测算成功：' + (btPair ? '配对 ' : '信号 ') + n + ' 次')
+                              // lastBacktest 是 run 的 id，不是 run 本身：要按 id 找回来再读 summary
+                              const runId = res.theory && res.theory.lastBacktest
+                              const run = runId ? ((res.theory && res.theory.backtests) || []).find((r) => r.id === runId) : null
+                              if (runId) setBtView(runId)
+                              const sum = (run && run.summary) || {}
+                              const isPair = Boolean(run && run.mode === 'pair')
+                              const n = isPair ? (sum.trades || 0) : (sum.signals || 0)
+                              showToast('测算成功：' + (isPair ? '配对 ' + n + ' 笔' : '信号 ' + n + ' 次'))
                             } else {
                               showToast('测算失败：' + ((res && res.error) || '看页面顶部提示'))
                             }
@@ -4958,7 +5861,13 @@ window.__ModuleLoader__.load({
                       },
                       [5, 15, 30, 60, 120, 240].map((n) => h('option', { key: n, value: n }, n + ' 根 K 线')).concat([
                         h('option', { key: 0, value: 0 }, '到范围结束')
-                      ]))),
+                      ])),
+                      h('select', {
+                        className: 'pos-select', value: btEntry, title: '买入价取哪一根：下一个 K 线的价格，还是信号当根的收盘价',
+                        onChange: (e) => setBtEntry(e.target.value)
+                      },
+                      h('option', { value: 'next' }, '下一根买入'),
+                      h('option', { value: 'same' }, '信号当根买入'))),
                     h('div', { style: { display: 'none', gap: 8, alignItems: 'center' } },
                       h('strong', { style: { fontSize: 12 } }, '条件（全部满足）'),
                       h('button', {
@@ -5073,65 +5982,6 @@ window.__ModuleLoader__.load({
               )
             : null,
 
-          view === 'db' && dbSub === 'fields'
-            ? h('div', null,
-                h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 8 } },
-                  '每一行是一个字段；点这一行展开只读详情，点右侧「编辑」才能改。'),
-                standardDraft ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
-                  h('div', { className: 'pos-fee-grid' },
-                    stdLabeled('名称', h('input', { className: 'pos-input', placeholder: '如：机构趋势股标准', value: standardDraft.name, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { name: e.target.value })) })),
-                    stdLabeled('关联标签', h('input', { className: 'pos-input', placeholder: '如：机构 / 游资', value: standardDraft.tag, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { tag: e.target.value })) })),
-                    stdLabeled('输出字段', h('input', { className: 'pos-input', placeholder: '这个标准算出什么，如：是否机构趋势', value: standardDraft.output || '', onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { output: e.target.value })) })),
-                    stdLabeled('备注', h('input', { className: 'pos-input', placeholder: '可选', value: standardDraft.note, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { note: e.target.value })) })),
-                    stdLabeled('规则来源', h('select', {
-                      className: 'pos-input',
-                      value: (standardDraft.source || {}).mode || 'manual',
-                      onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { source: Object.assign({}, standardDraft.source, { mode: e.target.value }) }))
-                    }, STD_SOURCES.map((s) => h('option', { key: s.key, value: s.key }, s.label)))),
-                    stdLabeled('来源备注', h('input', {
-                      className: 'pos-input', placeholder: '网址 / 文件名 / 谁给的（可选）',
-                      value: (standardDraft.source || {}).note || '',
-                      onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { source: Object.assign({}, standardDraft.source, { note: e.target.value }) }))
-                    })),
-                    stdLabeled('生效日期', h('input', {
-                      type: 'date', className: 'pos-input', value: standardDraft.effectiveFrom || '',
-                      onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { effectiveFrom: e.target.value }))
-                    })),
-                    stdLabeled('逻辑条件（给人看）', h('textarea', { className: 'pos-input', style: { height: 60, padding: 6 }, placeholder: '如：市值>500亿 AND 换手率<5%', value: standardDraft.logic, onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { logic: e.target.value })) })),
-                    stdLabeled('内容说明', h('textarea', { className: 'pos-input', style: { height: 60, padding: 6 }, placeholder: '这个标准到底看什么', value: standardDraft.content || '', onChange: (e) => setStandardDraft(Object.assign({}, standardDraft, { content: e.target.value })) }))),
-                  h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
-                    h('button', { className: 'pos-btn', onClick: () => setStandardDraft(null) }, '取消'),
-                    h('button', { className: 'pos-btn primary', onClick: saveStandard }, '保存')))
-                  : null,
-                standards.length === 0 && !standardDraft
-                  ? h('div', { className: 'pos-empty' }, '还没有字段标准')
-                  : standards.filter((std) => !standardDraft || std.id !== standardDraft.id).map((std) => {
-                      const open = stdOpen === std.id
-                      return h('div', { key: std.id, className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
-                        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', cursor: 'pointer' }, onClick: () => {
-                          const next = open ? '' : std.id
-                          setStdOpen(next)
-                          if (!next && stdEdit && stdEdit.id === std.id) setStdEdit(null)
-                        } },
-                          h('strong', null, std.name),
-                          h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10 } }, stdKindLabel(std.kind)),
-                          std.tag ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 11 } }, std.tag) : null,
-                          h('span', { className: 'pos-muted', style: { fontSize: 11 } },
-                            '输出：' + ((std.outputs || []).length ? (std.outputs || []).map((o) => o.label).join(' / ') : (std.output || '—'))),
-                          h('button', {
-                            className: 'pos-mini' + (stdEdit && stdEdit.id === std.id ? ' on' : ''),
-                            style: { marginLeft: 'auto' },
-                            onClick: (e) => {
-                              if (e && e.stopPropagation) e.stopPropagation()
-                              if (stdEdit && stdEdit.id === std.id) { setStdEdit(null); return }
-                              if (std.kind === 'text') setStandardDraft(JSON.parse(JSON.stringify(std)))
-                              else startStdEdit(std)
-                            }
-                          }, stdEdit && stdEdit.id === std.id ? '编辑中' : '编辑')),
-                        open ? stdDetail(std) : null)
-                    })
-              )
-            : null,
 
           view === 'cards'
             ? h('div', null,
@@ -5417,66 +6267,40 @@ window.__ModuleLoader__.load({
 
           view === 'db'
             ? h('div', null,
-                h('div', { style: { display: dbSub === 'source' ? 'block' : 'none' } },
-                  h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
-                    h('div', { className: 'pos-linked-head' }, '数据需求对话（先聊方案，再决定谁去找）'),
-                    data && data.chat && data.chat.length
-                      ? h('div', { style: { maxHeight: 220, overflow: 'auto', marginBottom: 8 } },
-                          data.chat.map((m, i) => h('div', {
-                            key: i,
-                            style: {
-                              padding: '6px 9px', marginBottom: 6, borderRadius: 8, fontSize: 12, whiteSpace: 'pre-wrap',
-                              background: m.role === 'user' ? '#eef4ff' : '#f7f8fb'
-                            }
-                          },
-                          h('strong', { style: { fontSize: 11, color: '#667085' } }, m.role === 'user' ? '我' : 'AI'),
-                          h('div', null, m.text))))
-                      : h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
-                          '例如：我想要全市场股票的上市日期、名称、所属行业，每周更新一次；帮我想怎么弄。'),
-                    h('div', { className: 'pos-row-inline' },
-                      h('input', {
-                        className: 'pos-input', style: { flex: 1 }, placeholder: '说说你想要什么数据…',
-                        value: chatText, onChange: (e) => setChatText(e.target.value)
-                      }),
-                      h('button', {
-                        className: 'pos-mini', disabled: chatBusy,
-                        onClick: async () => {
-                          const text = chatText.trim()
-                          if (!text || chatBusy) return
-                          setChatBusy(true)
-                          setChatText('')
-                          try { await act('aiChat', { text }) } finally { setChatBusy(false) }
-                        }
-                      }, chatBusy ? '思考中…' : '发送'),
-                      h('button', { className: 'pos-mini', onClick: async () => { await act('clearChat') } }, '清空'))),
-                  h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
-                    h('div', { className: 'pos-linked-head' }, '数据源对比（能拿什么、怎么拿）'),
-                    h('div', { className: 'pos-table-wrap', style: { maxHeight: 260 } },
-                      h('table', { className: 'pos-table' },
-                        h('thead', null, h('tr', null, ['数据', '东方财富', '同花顺', '通达信', '聚宽'].map((t, k) => h('th', { key: k }, t)))),
-                        h('tbody', null, [
-                          ['股票基础信息（代码/名称/上市日/行业）', '有（数据→基础资料）', '有（F10）', '有', '有'],
-                          ['日线 / 分钟线', '有（数据下载）', '有', '有（导出）', '有'],
-                          ['财务数据', '有', '有', '部分', '有'],
-                          ['板块 / 行业分类', '有', '有', '有', '有'],
-                          ['股东户数', '有（F10）', '有', '部分', '有'],
-                          ['导出格式', 'CSV / Excel', 'Excel', 'TXT / CSV', 'CSV / API'],
-                          ['要会员？', '部分功能', '部分功能', '基础免费', '免费额度']
-                        ].map((row, ri) => h('tr', { key: ri }, row.map((cell, ci) => h('td', { key: ci }, cell)))))),
-                    h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } },
-                      '下载后放进上面的数据文件夹，用「文件源」建表；表头要写字段名（代码/名称/上市日期…）。'))),
-                ),
-                h('div', { style: { display: dbSub === 'data' ? 'block' : 'none' } },
-                h('div', {
-                  className: 'pos-card',
-                  style: { padding: '10px 12px', marginBottom: 10, background: '#f8faff', border: '1px solid #e7ebf3' }
-                },
-                  h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } }, '取数提示：同花顺导出 1 分钟 K 线'),
-                  h('div', { className: 'pos-muted', style: { fontSize: 11, lineHeight: 1.9 } },
-                    '① 同花顺搜索个股 → ② 打开 K 线图 → ③ 选【1分】→ ④ 键盘按 0 1 再回车 → ⑤ 右键【数据导出】→ ⑥ 存成 Excel / CSV → ⑦ 回到这里点「选择文件导入」'),
-                  h('div', { className: 'pos-muted', style: { fontSize: 11, lineHeight: 1.9 } },
-                    '导入后原文件会留在数据文件夹；同名文件再导一次会覆盖成最新数据，不会多建重复表。')),
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, marginBottom: 8, flexWrap: 'wrap' } },
+                h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
+                  h('div', { className: 'pos-linked-head' }, '数据需求对话（先聊方案，再决定谁去找）'),
+                  data && data.chat && data.chat.length
+                    ? h('div', { style: { maxHeight: 220, overflow: 'auto', marginBottom: 8 } },
+                        data.chat.map((m, i) => h('div', {
+                          key: i,
+                          style: {
+                            padding: '6px 9px', marginBottom: 6, borderRadius: 8, fontSize: 12, whiteSpace: 'pre-wrap',
+                            background: m.role === 'user' ? '#eef4ff' : '#f7f8fb'
+                          }
+                        },
+                        h('strong', { style: { fontSize: 11, color: '#667085' } }, m.role === 'user' ? '我' : 'AI'),
+                        h('div', null, m.text))))
+                    : null,
+                  h('div', { className: 'pos-row-inline' },
+                    h('input', {
+                      className: 'pos-input', style: { flex: 1 }, placeholder: '例如：我想要全市场股票的上市日期、名称、所属行业，每周更新一次；帮我想怎么弄。',
+                      value: chatText, onChange: (e) => setChatText(e.target.value)
+                    }),
+                    h('button', {
+                      className: 'pos-mini', disabled: chatBusy,
+                      onClick: async () => {
+                        const text = chatText.trim()
+                        if (!text || chatBusy) return
+                        setChatBusy(true)
+                        setChatText('')
+                        try { await act('aiChat', { text }) } finally { setChatBusy(false) }
+                      }
+                    }, chatBusy ? '思考中…' : '发送'),
+                    h('button', { className: 'pos-mini', onClick: async () => { await act('clearChat') } }, '清空'))),
+                h('div', { className: 'pos-muted', style: { fontSize: 11, lineHeight: 1.9, marginBottom: 10 } },
+                  '取数提示：① 同花顺搜索个股 → ② 打开 K 线图 → ③ 选【1分】 → ④ 键盘按 0 1 再回车 → ⑤ 右键【数据导出】 → ⑥ 存成 Excel / CSV → ⑦ 回到这里点「选择文件导入」'),
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '4px 0 8px', flexWrap: 'wrap' } },
+                  h('strong', { style: { fontSize: 12 } }, '文件（数据文件夹）'),
                   h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '数据位置：'),
                   h('span', { style: { fontSize: 11, color: '#98a2b3', wordBreak: 'break-all' } },
                     data && data.dataFolder ? data.dataFolder : '（加载中）'),
@@ -5489,18 +6313,7 @@ window.__ModuleLoader__.load({
                       try { await act('scanDir', { dir: data && data.dataFolder }); showToast('扫描完成') } finally { setDataBusy('') }
                     }
                   }, dataBusy === 'scan' ? '扫描中…' : '扫描'),
-                  h('button', { className: 'pos-link', style: { fontSize: 11 }, onClick: () => setApiOpen(!apiOpen) }, 'API接口')),
-                apiOpen
-                  ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
-                      h('div', { className: 'pos-linked-head' }, 'API 接口'),
-                      h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
-                        '这里后续接东方财富 / 同花顺等数据接口（先在面板里配置，内容暂空）。'),
-                      h('div', { style: { textAlign: 'right' } },
-                        h('button', { className: 'pos-mini', onClick: () => setApiOpen(false) }, '关闭')))
-                  : null,
-                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '4px 0 8px', flexWrap: 'wrap' } },
-                  h('strong', { style: { fontSize: 12 } }, '文件（数据文件夹）'),
-                  h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '扫描后点「导入」建表，原文件留在文件夹'),
+                  h('button', { className: 'pos-link', style: { fontSize: 11 }, onClick: () => setApiOpen(!apiOpen) }, 'API接口'),
                   h('button', {
                     className: 'pos-mini primary', style: { marginLeft: 'auto' },
                     disabled: Boolean(fileBusy),
@@ -5516,6 +6329,14 @@ window.__ModuleLoader__.load({
                       if (list.length) importPickedFiles(list)
                     }
                   })),
+                apiOpen
+                  ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
+                      h('div', { className: 'pos-linked-head' }, 'API 接口'),
+                      h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
+                        '这里后续接东方财富 / 同花顺等数据接口（先在面板里配置，内容暂空）。'),
+                      h('div', { style: { textAlign: 'right' } },
+                        h('button', { className: 'pos-mini', onClick: () => setApiOpen(false) }, '关闭')))
+                  : null,
                 pendingFiles.map((f) => h('div', {
                   key: 'pending-' + f.name,
                   className: 'pos-card',
@@ -5529,8 +6350,10 @@ window.__ModuleLoader__.load({
                   onClick: () => importScanned(f)
                 }, fileBusy === f.name ? '导入中…' : (fileBusy ? '等待中' : '导入')))),
                 pendingFiles.length === 0
-                  ? h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 10 } }, '文件夹里没有待导入的文件（点上面的「扫描」刷新）')
+                  ? h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 2 } }, '文件夹里没有待导入的文件（点上面的「扫描」刷新）')
                   : null,
+                h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 10 } },
+                  '导入后原文件会留在数据文件夹；同名文件再导一次会覆盖成最新数据，不会多建重复表。'),
                 h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, margin: '10px 0 8px', paddingTop: 10, borderTop: '1px solid #eef1f6', flexWrap: 'wrap' } },
                   h('strong', { style: { fontSize: 12 } }, 'SQLite 数据库'),
                   h('span', { className: 'pos-muted', style: { fontSize: 11, wordBreak: 'break-all' } },
@@ -5580,6 +6403,7 @@ window.__ModuleLoader__.load({
                     h('strong', {
                       style: { fontSize: 13, flex: '0 0 200px', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }
                     }, ds.name),
+                    ds.id === 'ds-positions' ? h('span', { className: 'pos-chip', style: { height: 18, fontSize: 10, flexShrink: 0 } }, '自动生成') : null,
                     h('span', { className: 'pos-muted', style: { fontSize: 11, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
                       '字段 ' + (ds.fields || []).length + '：' + (ds.fields || []).map((f) => f.label).join('、').slice(0, 70)),
                     h('span', { className: 'pos-muted', style: { fontSize: 11, marginLeft: 'auto', whiteSpace: 'nowrap', flexShrink: 0 } },
@@ -5601,30 +6425,33 @@ window.__ModuleLoader__.load({
                         }
                       }
                     }, syncBusy === ds.id ? '同步中…' : '同步文件') : null,
-                    h('button', {
-                      className: 'pos-mini',
-                      style: { flexShrink: 0, whiteSpace: 'nowrap' },
-                      onClick: async (e) => {
-                        if (e && e.stopPropagation) e.stopPropagation()
-                        await openDataset(ds)
-                        setFieldsOpen(true)
-                      },
-                      title: '查看 / 编辑这张表的字段'
-                    }, '表字段'),
-                    h('button', {
-                      className: 'pos-mini',
-                      style: { flexShrink: 0, whiteSpace: 'nowrap' },
-                      onClick: (e) => {
-                        if (e && e.stopPropagation) e.stopPropagation()
-                        setRulesFor(ds)
-                        setRuleDraft(null)
-                        setRuleMsg('')
-                      },
-                      title: '处理规则：口语说明 + 执行逻辑，一键跑'
-                    }, '处理规则')),
+                    ds.id === 'ds-positions'
+                      ? h('span', { className: 'pos-muted', style: { fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' } }, '与持仓成本台同步，只读')
+                      : [
+                          h('button', {
+                            className: 'pos-mini',
+                            style: { flexShrink: 0, whiteSpace: 'nowrap' },
+                            onClick: async (e) => {
+                              if (e && e.stopPropagation) e.stopPropagation()
+                              await openDataset(ds)
+                              setFieldsOpen(true)
+                            },
+                            title: '查看 / 编辑这张表的字段'
+                          }, '表字段'),
+                          h('button', {
+                            className: 'pos-mini',
+                            style: { flexShrink: 0, whiteSpace: 'nowrap' },
+                            onClick: (e) => {
+                              if (e && e.stopPropagation) e.stopPropagation()
+                              setRulesFor(ds)
+                              setRuleDraft(null)
+                              setRuleMsg('')
+                            },
+                            title: '处理规则：口语说明 + 执行逻辑，一键跑'
+                          }, '处理规则')
+                        ]),
                     dbDraft && dbDraft.id === ds.id ? renderDraft() : null)),
                 dbDraft && !dedupeDatasets(datasets).some((d) => d.id === dbDraft.id) ? renderDraft() : null,
-),
               )
             : null
         )
@@ -5708,6 +6535,7 @@ window.__ModuleLoader__.load({
       const [addError, setAddError] = useState('')
       const [promptOpen, setPromptOpen] = useState(false)
       const [promptDraft, setPromptDraft] = useState({})
+      const [sectionsDraft, setSectionsDraft] = useState([])
       const [busy, setBusy] = useState(false)
       const [busyId, setBusyId] = useState('')
       const [busyLabel, setBusyLabel] = useState('')
@@ -5881,7 +6709,28 @@ window.__ModuleLoader__.load({
 
       const openPrompts = () => {
         setPromptDraft(Object.assign({}, prompts))
+        setSectionsDraft(((data && data.outputSections) || []).map((s) => Object.assign({}, s)))
         setPromptOpen(true)
+      }
+
+      // 输出结构编辑：改标题/说明、↑↓ 排序、增删
+      const patchSection = (index, patch) => {
+        setSectionsDraft(sectionsDraft.map((s, k) => (k === index ? Object.assign({}, s, patch) : s)))
+      }
+      const moveSection = (index, dir) => {
+        const to = index + dir
+        if (to < 0 || to >= sectionsDraft.length) return
+        const next = sectionsDraft.slice()
+        const item = next.splice(index, 1)[0]
+        next.splice(to, 0, item)
+        setSectionsDraft(next)
+      }
+      const removeSection = (index) => {
+        if (sectionsDraft.length <= 1) return
+        setSectionsDraft(sectionsDraft.filter((_, k) => k !== index))
+      }
+      const addSection = () => {
+        setSectionsDraft(sectionsDraft.concat([{ id: 'sec-' + Date.now().toString(36), title: '新的一项', hint: '' }]))
       }
 
       const renderSnapshot = (snapshot) => {
@@ -6055,14 +6904,39 @@ window.__ModuleLoader__.load({
               onChange: (e) => setPromptDraft(Object.assign({}, promptDraft, { [period.key]: e.target.value }))
             })
           )),
-          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
+          h('div', { style: { marginTop: 6, paddingTop: 10, borderTop: '1px solid #eef1f6' } },
+            h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 2 } }, '输出结构（AI 按这个顺序写，每一项一段「标题：内容」）'),
+            h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 8 } },
+              '左侧股票卡片上的「结论 / 操作建议」是按这里的标题取的；改标题后旧分析仍能显示，只是按新标题取不到就退回整段。'),
+            sectionsDraft.map((sec, i) => h('div', {
+              key: sec.id || i,
+              style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' }
+            },
+            h('span', { className: 'pos-muted', style: { fontSize: 11, width: 16 } }, String(i + 1)),
+            h('input', {
+              className: 'pos-input', style: { width: 110 }, value: sec.title,
+              onChange: (e) => patchSection(i, { title: e.target.value })
+            }),
+            h('input', {
+              className: 'pos-input', style: { flex: 1, minWidth: 220 },
+              placeholder: '这一项要写什么（会拼进提示词）',
+              value: sec.hint,
+              onChange: (e) => patchSection(i, { hint: e.target.value })
+            }),
+            h('button', { className: 'pos-mini', disabled: i === 0, onClick: () => moveSection(i, -1) }, '↑'),
+            h('button', { className: 'pos-mini', disabled: i === sectionsDraft.length - 1, onClick: () => moveSection(i, 1) }, '↓'),
+            h('button', { className: 'pos-link danger', disabled: sectionsDraft.length <= 1, onClick: () => removeSection(i) }, '删'))),
+            h('button', { className: 'pos-mini', onClick: addSection }, '+ 新增一项')),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
             h('button', {
               className: 'pos-btn',
               onClick: async () => {
                 try {
                   const json = await act('resetPrompts')
+                  const json2 = await act('resetOutputSections')
                   setPromptDraft(Object.assign({}, json.ai.prompts))
-                  showToast('已恢复默认提示词')
+                  setSectionsDraft(((json2 && json2.ai && json2.ai.outputSections) || []).map((s) => Object.assign({}, s)))
+                  showToast('已恢复默认值')
                 } catch (e) { showToast('恢复失败：' + String(e.message || e)) }
               }
             }, '恢复默认'),
@@ -6071,9 +6945,12 @@ window.__ModuleLoader__.load({
               className: 'pos-btn primary',
               onClick: async () => {
                 try {
+                  const cleanSections = sectionsDraft.filter((s) => String(s.title || '').trim())
+                  if (!cleanSections.length) { showToast('输出结构至少要留一项有标题的'); return }
                   await act('savePrompts', { prompts: promptDraft })
+                  await act('saveOutputSections', { sections: cleanSections })
                   setPromptOpen(false)
-                  showToast('提示词已保存')
+                  showToast('已保存')
                 } catch (e) { showToast('保存失败：' + String(e.message || e)) }
               }
             }, '保存'))
@@ -6127,13 +7004,22 @@ window.__ModuleLoader__.load({
                     if (!last) return h('div', { style: { fontSize: 10, color: '#98a2b3' } }, '还没分析')
                     if (last.failed) return h('div', { style: { fontSize: 10, color: '#b42318', marginTop: 2 } }, '分析失败')
                     const text = String(last.text || '')
+                    // 标题从「输出结构」里取（用户可能改过名字），取不到再退回默认四段
+                    const schema = (data && data.outputSections) || []
+                    const titles = schema.length
+                      ? schema.map((s) => String(s.title || '').trim()).filter(Boolean)
+                      : ['结论', '依据', '操作建议', '风险和失败']
+                    const titleAlt = (titles.length ? titles : ['结论', '依据', '操作建议', '风险和失败'])
+                      .map((t) => t.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')).join('|')
                     const section = (name) => {
-                      const m = text.match(new RegExp(name + '[:：]\\s*([\\s\\S]*?)(?=\\n\\s*(?:结论|依据|操作建议|风险和失败)[:：]|$)'))
+                      const m = text.match(new RegExp(name + '[:：]\\s*([\\s\\S]*?)(?=\\n\\s*(?:' + titleAlt + ')[:：]|$)'))
                       return m ? m[1] : ''
                     }
                     const clean = (s) => String(s).replace(/[#*>`]/g, ' ').replace(/\s+/g, ' ').trim()
-                    const concl = clean(section('结论') || text)
-                    const adv = clean(section('操作建议'))
+                    const conclTitle = titles[0] || '结论'
+                    const advTitle = (schema.find((s) => /操作|建议/.test(String(s.title || ''))) || { title: '操作建议' }).title
+                    const concl = clean(section(conclTitle) || text)
+                    const adv = clean(section(advTitle))
                     const dirMatch = adv.match(/(持有|减仓|加仓|回补|买入|卖出|观望|止损|止盈|清仓)/)
                     const prices = Array.from(new Set((adv.match(/\d+(?:\.\d+)?/g) || []))).slice(0, 1)
                     // 第一行：当前情况（周期：结论）；第二行：简短操作建议
