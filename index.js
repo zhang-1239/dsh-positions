@@ -5307,6 +5307,76 @@ export function apply(ctx, config) {
       state.parsedConditions = conditions
       return state
     },
+    // 图表对比大盘：按日期取 该股 / 指数 的日收盘（东财日K，前复权）
+    async getChartBenchmark(state, payload) {
+      const stockCode = str(payload?.stockCode).replace(/\D/g, '').slice(0, 8)
+      const indexCode = str(payload?.indexCode).replace(/\D/g, '').slice(0, 8) || '000300'
+      const dates = (Array.isArray(payload?.dates) ? payload.dates : [])
+        .map((d) => str(d).slice(0, 10)).filter((d) => /^\d{4}-\d{2}-\d{2}$/.test(d)).slice(0, 400)
+      if (!stockCode || !dates.length) throw bad('缺少股票代码或日期')
+      const INDEX_NAMES = { '000300': '沪深300', '000001': '上证指数', '399001': '深证成指', '399006': '创业板指', '000905': '中证500', '000016': '上证50' }
+      const stockPrefix = /^[569]/.test(stockCode) ? 'sh' : (/^[48]/.test(stockCode) ? 'bj' : 'sz')
+      const indexPrefix = indexCode.indexOf('399') === 0 ? 'sz' : 'sh'
+      const fetchText = (url) => new Promise((resolve, reject) => {
+        const lib = url.startsWith('http:') ? http : https
+        const req = lib.get(url, {
+          headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://quote.eastmoney.com/' },
+          timeout: 12000
+        }, (res) => {
+          let data = ''
+          res.setEncoding('utf8')
+          res.on('data', (chunk) => { data += chunk })
+          res.on('end', () => {
+            if (res.statusCode !== 200) { reject(new Error('HTTP ' + res.statusCode)); return }
+            resolve(data)
+          })
+        })
+        req.on('timeout', () => req.destroy(new Error('timeout')))
+        req.on('error', reject)
+      })
+      // 腾讯日K（东财 push2his 偶发被拦，腾讯接口更稳）：row = [日期, 开, 收, 高, 低, 量]
+      const fetchCloses = async (prefix, code, isIndex) => {
+        const param = prefix + code + ',day,,,1000,' + (isIndex ? '' : 'qfq')
+        const text = await fetchText('https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param=' + param)
+        const json = JSON.parse(text)
+        const node = json && json.data && json.data[prefix + code]
+        const rows = (node && (node.qfqday || node.day)) || []
+        const map = new Map()
+        for (const row of rows) {
+          if (!Array.isArray(row)) continue
+          const day = str(row[0]).slice(0, 10)
+          const close = Number(row[2])
+          if (/^\d{4}-\d{2}-\d{2}$/.test(day) && Number.isFinite(close) && close > 0) map.set(day, close)
+        }
+        if (!map.size) throw bad('行情接口没有返回数据（' + prefix + code + '）')
+        return map
+      }
+      const [stockMap, indexMap] = await Promise.all([
+        fetchCloses(stockPrefix, stockCode, false),
+        fetchCloses(indexPrefix, indexCode, true)
+      ])
+      if (!indexMap.size) throw bad('取不到 ' + (INDEX_NAMES[indexCode] || indexCode) + ' 的日线')
+      const fill = (map) => {
+        const keys = Array.from(map.keys()).sort()
+        const out = []
+        let p = -1
+        for (const day of dates) {
+          while (p + 1 < keys.length && keys[p + 1] <= day) p += 1
+          const key = p >= 0 ? keys[p] : keys[0]
+          out.push(key ? map.get(key) : null)
+        }
+        return out
+      }
+      state.lastBenchmark = {
+        indexCode,
+        indexName: INDEX_NAMES[indexCode] || indexCode,
+        dates,
+        stockCloses: fill(stockMap),
+        indexCloses: fill(indexMap),
+        at: new Date().toISOString()
+      }
+      return state
+    },
     applyColumn(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
       if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
@@ -5933,7 +6003,7 @@ export function apply(ctx, config) {
     }
   }
 
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_AI, handler: aiHandler }))
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_AI, handler: aiHandler, auth: 'anonymous' }))
 
   async function theoryHandler(req, res) {
     if (!sameOrigin(req)) { send(res, 403, { ok: false, error: '跨站请求被拒绝' }); return }
@@ -5958,7 +6028,7 @@ export function apply(ctx, config) {
         theory.datasets = dbLoadDatasets({ withRows: false })
         theory.positionsFields = state.positionsFields || []
         theory.eval27 = eval27FromStandards(theory.standards)
-        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, lastSync: null, lastWindow: null, lastHistoryFix: null, positionsFields: [], dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
+        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, lastSync: null, lastWindow: null, lastHistoryFix: null, lastBenchmark: null, positionsFields: [], dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
         send(res, 200, { ok: true, theory })
         return
       }
@@ -5969,8 +6039,8 @@ export function apply(ctx, config) {
     }
   }
 
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_THEORY, handler: theoryHandler }))
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_THEORY, handler: theoryHandler, auth: 'anonymous' }))
 
-  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE, handler }))
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE, handler, auth: 'anonymous' }))
   ctx.logger?.info?.(`positions: data dir ${dataDir}`)
 }

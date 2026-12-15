@@ -488,6 +488,17 @@ window.__ModuleLoader__.load({
       const hiddenCount = filtered.length - visible.length
       const [editing, setEditing] = useState(-1)
       const [menu, setMenu] = useState(null)
+      useEffect(() => {
+        if (!menu) return
+        if (typeof document === 'undefined' || !document.addEventListener) return
+        const onDown = (e) => {
+          const t = e.target
+          if (t && t.closest && t.closest('.pos-ctx')) return
+          setMenu(null)
+        }
+        document.addEventListener('mousedown', onDown)
+        return () => document.removeEventListener('mousedown', onDown)
+      }, [menu])
       const [selectedRows, setSelectedRows] = useState([])
       const RECENT_KEY = 'dsh-positions-recent-colors'
       const readRecent = () => {
@@ -528,7 +539,7 @@ window.__ModuleLoader__.load({
 
       return h('div', null,
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 6, marginBottom: 8, flexWrap: 'wrap' } },
-          h('span', { className: 'pos-muted', style: { fontSize: 12, marginRight: 4 } }, '历史记录 + 测算'),
+
           h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '最近'),
           h('input', {
             type: 'number', className: 'pos-input num', style: { width: 60 }, value: limitText,
@@ -627,9 +638,14 @@ window.__ModuleLoader__.load({
                 ),
                 onClick: (e) => {
                   if (e.target.closest('button, input, select, label, a')) return
-                  setSelectedRows((prev) => (prev.includes(i) ? prev.filter((x) => x !== i) : prev.concat([i])))
+                  const already = selectedRows.includes(i)
+                  // 原左键功能照旧：第一次点选中，再点一次取消选中
+                  setSelectedRows((prev) => (already ? prev.filter((x) => x !== i) : prev.concat([i])))
+                  // 第一次点：弹出同一套菜单（颜色 / 编辑 / 删除）；第二次点（取消选中）：收起菜单，不再显示
+                  if (already) setMenu(null)
+                  else setMenu({ x: e.clientX || 0, y: e.clientY || 0, index: i })
                 },
-                onDoubleClick: () => { if (!isEdit) { setEditing(i); setDraft(Object.assign({}, r)) } },
+                onDoubleClick: () => { if (!isEdit) { setMenu(null); setEditing(i); setDraft(Object.assign({}, r)) } },
                 onContextMenu: (e) => {
                   e.preventDefault()
                   e.stopPropagation()
@@ -731,7 +747,7 @@ window.__ModuleLoader__.load({
 
         menu ? h('div', {
           className: 'pos-ctx-mask',
-          onClick: () => setMenu(null),
+          style: { pointerEvents: 'none' },
           onContextMenu: (e) => { e.preventDefault(); setMenu(null) }
         },
           h('div', {
@@ -1339,6 +1355,34 @@ window.__ModuleLoader__.load({
       const maxS = secNums.length ? Math.max.apply(null, secNums) : 1
       const spanS = maxS - minS || 1
 
+      // 同期大盘（对比线，统一换算成「窗口首日 = 0%」的百分比，走右侧 % 轴）
+      const bench = props.benchmark || null
+      const benchSliceIdx = bench && Array.isArray(bench.idx) ? bench.idx.slice(range[0], range[1] + 1) : []
+      const benchOk = !!(bench && benchSliceIdx.some((v) => Number.isFinite(Number(v)) && Number(v) > 0))
+      let idxPct = []
+      let myPct = []
+      let minB = 0
+      let maxB = 1
+      if (benchOk) {
+        const mySlice = (bench.my || []).slice(range[0], range[1] + 1)
+        const baseIdx = benchSliceIdx.find((v) => Number.isFinite(Number(v)) && Number(v) > 0)
+        const baseMy = mySlice.find((v) => Number.isFinite(Number(v)))
+        idxPct = benchSliceIdx.map((v) => (Number.isFinite(Number(v)) && baseIdx ? (Number(v) / Number(baseIdx) - 1) * 100 : null))
+        myPct = mySlice.map((v) => (Number.isFinite(Number(v)) && Number.isFinite(Number(baseMy)) ? Number(v) - Number(baseMy) : null))
+        const vals = idxPct.concat(myPct).filter((v) => Number.isFinite(v))
+        if (vals.length) { minB = Math.min.apply(null, vals.concat([0])); maxB = Math.max.apply(null, vals.concat([0])) }
+        if (maxB === minB) maxB = minB + 1
+      }
+      const yB = (v) => H - P.b - (plotH * (Number(v) - minB)) / (maxB - minB)
+      const idxLast = idxPct.filter((v) => Number.isFinite(v)).slice(-1)[0]
+      const idxColor = Number.isFinite(idxLast) && idxLast >= 0 ? '#d64545' : '#16a34a'
+      const drawPct = (vals, color, key, dash) => {
+        const pts = vals.map((v, i) => (Number.isFinite(v) ? [x(i), yB(v)] : null)).filter(Boolean)
+        if (!pts.length) return null
+        const line = pts.map((pt, i) => (i === 0 ? 'M' : 'L') + pt[0].toFixed(1) + ' ' + pt[1].toFixed(1)).join(' ')
+        return h('g', { key }, h('path', { d: line, fill: 'none', stroke: color, strokeWidth: 1.6, strokeDasharray: dash || undefined }))
+      }
+
       const x = (i) => P.l + (plotW * i) / (slice.length - 1)
       const yP = (v) => H - P.b - (plotH * (Number(v) - minP)) / spanP
       const yS = (v) => H - P.b - (plotH * (Number(v) - minS)) / spanS
@@ -1388,6 +1432,9 @@ window.__ModuleLoader__.load({
             METRIC_LABEL(primary) + '：' + Number(hoverRow[primary]).toFixed(2),
             hasSecondary && Number.isFinite(secVals[hover])
               ? (secondary === 'imported' ? '对比数据' : METRIC_LABEL(secondary)) + '：' + Number(secVals[hover]).toFixed(2)
+              : '',
+            benchOk && Number.isFinite(myPct[hover]) && Number.isFinite(idxPct[hover])
+              ? '我的收益 ' + (myPct[hover] >= 0 ? '+' : '') + myPct[hover].toFixed(2) + '% ｜ ' + (bench.name || '大盘') + ' ' + (idxPct[hover] >= 0 ? '+' : '') + idxPct[hover].toFixed(2) + '%'
               : ''
           ].filter(Boolean)
         : []
@@ -1409,6 +1456,14 @@ window.__ModuleLoader__.load({
         xLabels,
         draw(primaryVals, primaryType, METRIC_COLOR(primary), yP, 'primary'),
         hasSecondary ? draw(secVals, secondaryType, METRIC_COLOR(secondary), yS, 'secondary') : null,
+        benchOk ? drawPct(idxPct, idxColor, 'bench-idx', '5 3') : null,
+        benchOk ? drawPct(myPct, '#2457d6', 'bench-my') : null,
+        benchOk ? h('text', { x: W - P.r + 8, y: yB(maxB) + 4, fontSize: 10, fill: idxColor }, (maxB >= 0 ? '+' : '') + maxB.toFixed(1) + '%') : null,
+        benchOk ? h('text', { x: W - P.r + 8, y: yB(0) + 4, fontSize: 10, fill: '#98a2b3' }, '0%') : null,
+        benchOk ? h('text', { x: W - P.r + 8, y: yB(minB) + 4, fontSize: 10, fill: idxColor }, (minB >= 0 ? '+' : '') + minB.toFixed(1) + '%') : null,
+        benchOk ? h('text', { x: P.l + 6, y: P.t + 12, fontSize: 11, fill: idxColor },
+          '同期 ' + (bench.name || '大盘') + ' ' + (Number.isFinite(idxLast) ? (idxLast >= 0 ? '+' : '') + idxLast.toFixed(2) + '%' : '—')
+          + (Number.isFinite(myPct.filter((v) => Number.isFinite(v)).slice(-1)[0]) ? ' ｜ 我的收益 ' + (myPct.filter((v) => Number.isFinite(v)).slice(-1)[0] >= 0 ? '+' : '') + myPct.filter((v) => Number.isFinite(v)).slice(-1)[0].toFixed(2) + '%' : '')) : null,
         hoverRow ? h('line', { x1: x(hover), y1: P.t, x2: x(hover), y2: H - P.b, stroke: '#c7d2e5', strokeDasharray: '4 3' }) : null,
         hoverRow ? h('g', null,
           h('rect', { x: tipX, y: 6, width: tipW, height: 16 * tipLines.length + 12, rx: 6, fill: '#1f2937', opacity: 0.92 }),
@@ -1529,6 +1584,10 @@ window.__ModuleLoader__.load({
       const [importText, setImportText] = useState('')
       const [note, setNote] = useState('')
 
+      const [benchOn, setBenchOn] = useState(true)
+      const [benchIndex, setBenchIndex] = useState('000300')
+      const [bench, setBench] = useState(null)
+      const [benchErr, setBenchErr] = useState('')
       const [windowSize, setWindowSize] = useState(saved.windowSize || 30)
       const [windowText, setWindowText] = useState(String(saved.windowSize || 30))
       const commitWindow = (raw) => {
@@ -1553,7 +1612,60 @@ window.__ModuleLoader__.load({
         setRange([Math.max(0, n - size), Math.max(0, n - 1)])
       }, [workdays, windowSize, displayPoints.length])
 
-      const parseImported = () => {
+      const stockCode = String((stock && stock.code) || (((state && state.stocks) || []).find((x) => x.name === stock.name) || {}).code || '').replace(/\D/g, '')
+
+      useEffect(() => {
+        if (!benchOn || !stockCode || !displayPoints.length) { setBench(null); setBenchErr(''); return }
+        let alive = true
+        setBenchErr('')
+        fetch('/theory/action', {
+          method: 'POST', headers: { 'content-type': 'application/json' },
+          body: JSON.stringify({ type: 'getChartBenchmark', payload: { stockCode, indexCode: benchIndex, dates: displayPoints.map((p) => p.date) } })
+        })
+          .then((res) => res.json())
+          .then((json) => {
+            if (!alive) return
+            const lb = json && json.ok && json.theory && json.theory.lastBenchmark
+            if (lb) setBench(lb)
+            else { setBench(null); setBenchErr((json && json.error) || '没取到大盘行情') }
+          })
+          .catch(() => { if (alive) { setBench(null); setBenchErr('联网取大盘行情失败') } })
+        return () => { alive = false }
+      }, [benchOn, benchIndex, stockCode, displayPoints.length, stock.name])
+
+      const benchSeries = (() => {
+        if (!bench || !Array.isArray(bench.indexCloses) || !bench.indexCloses.length) return null
+        // B 口径：截至当日的 (已实现 + 浮盈) ÷ 累计买入投入
+        const byDate = new Map()
+        let realized = 0
+        let grossBuy = 0
+        let qty = 0
+        let invest = 0
+        for (const r of all) {
+          if (r.side === '买入') { qty += r.qty; invest += r.net; grossBuy += r.net }
+          else if (r.side === '卖出') {
+            const before = qty > 0 ? invest / qty : 0
+            realized += (r.price - before) * r.qty - r.fee
+            qty -= r.qty
+            invest -= r.net
+          } else { invest += r.net }
+          byDate.set(r.date, { realized, qty, invest, grossBuy })
+        }
+        const keys = Array.from(byDate.keys()).sort()
+        let ptr = -1
+        const my = []
+        for (let i = 0; i < displayPoints.length; i += 1) {
+          const d = displayPoints[i].date
+          while (ptr + 1 < keys.length && keys[ptr + 1] <= d) ptr += 1
+          const cur = ptr >= 0 ? byDate.get(keys[ptr]) : { realized: 0, qty: 0, invest: 0, grossBuy: 0 }
+          const close = Number(bench.stockCloses[i])
+          if (!Number.isFinite(close) || cur.grossBuy <= 0) { my.push(null); continue }
+          my.push(((cur.realized + (close * cur.qty - cur.invest)) / cur.grossBuy) * 100)
+        }
+        return { name: bench.indexName || '沪深300', my, idx: bench.indexCloses }
+      })()
+
+            const parseImported = () => {
         const list = String(importText || '').split(/\r?\n/).map((line) => line.trim()).filter(Boolean).map((line) => {
           const cells = line.split(/[,\s]+/).filter(Boolean)
           return { date: cells[0], value: Number(cells[1]) }
@@ -1592,7 +1704,16 @@ window.__ModuleLoader__.load({
             className: 'pos-mini' + (workdays ? ' on' : ''),
             onClick: () => setWorkdays(!workdays),
             title: '按工作日展开，没有记录的工作日沿用前一天'
-          }, '全工作日展示')
+          }, '全工作日展示'),
+          h('label', { style: { display: 'flex', alignItems: 'center', gap: 4, fontSize: 12, marginLeft: 8 } },
+            h('input', { type: 'checkbox', checked: benchOn, onChange: (e) => setBenchOn(e.target.checked) }),
+            h('span', { className: 'pos-muted' }, '同期大盘')),
+          benchOn
+            ? h('select', { className: 'pos-select', value: benchIndex, onChange: (e) => setBenchIndex(e.target.value) },
+                [['000300', '沪深300'], ['000001', '上证指数'], ['399001', '深证成指'], ['399006', '创业板指'], ['000905', '中证500']]
+                  .map(([code, name]) => h('option', { key: code, value: code }, name)))
+            : null,
+          benchErr ? h('span', { style: { fontSize: 11, color: '#b42318' } }, benchErr) : null
         ),
 
         secondary === 'imported'
@@ -1608,10 +1729,10 @@ window.__ModuleLoader__.load({
             )
           : null,
 
-        h(ChartSvg, { points: displayPoints, primary, primaryType, secondary, secondaryType, imported, range: [start, finish] }),
+        h(ChartSvg, { points: displayPoints, primary, primaryType, secondary, secondaryType, imported, range: [start, finish], benchmark: benchSeries }),
         h(TimelineRange, { points: displayPoints, primary, range: [start, finish], onChange: setRange }),
 
-        h('p', { className: 'pos-note' }, '勾选「未计入图表」的记录只从图上隐藏，累计值仍按全部记录计算。'),
+        h('p', { className: 'pos-note' }, '勾选「未计入图表」的记录只从图上隐藏，累计值仍按全部记录计算。同期大盘：红/绿虚线 = 该指数区间涨跌（涨红跌绿，右侧 % 轴），蓝线 = 我的累计收益（(已实现+浮盈)÷累计买入投入），两条都从窗口首日 0% 起算。'),
 
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10 } },
           h('button', { className: 'pos-btn', onClick: onClose }, '关闭'),
