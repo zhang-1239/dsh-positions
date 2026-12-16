@@ -1981,10 +1981,29 @@ function normalizeCard(raw) {
   if (!isObject(raw)) return null
   const name = str(raw.name).trim()
   if (!name) return null
+  // 出场情景：多个「情景」，每个情景内部 且/或，任一情景满足就离场
+  const rawExitGroups = Array.isArray(raw.exitGroups)
+    ? raw.exitGroups.filter(isObject).map((g) => ({
+        logic: str(g.logic) === 'or' ? 'or' : 'and',
+        conditions: normalizeConditionList(g.conditions)
+      })).filter((g) => g.conditions.length).slice(0, 8)
+    : []
+  const legacyExit = normalizeConditionList(raw.exitConditions)
+  const exitGroups = rawExitGroups.length
+    ? rawExitGroups
+    : (legacyExit.length ? [{ logic: raw.exitLogic === 'or' ? 'or' : 'and', conditions: legacyExit }] : [])
+  const firstExit = exitGroups[0] || { logic: 'and', conditions: [] }
   return {
     id: str(raw.id).trim() || 'card-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6),
     name: name.slice(0, 60),
     tag: str(raw.tag).trim().slice(0, 20),
+    mainTypes: Array.isArray(raw.mainTypes)
+      ? raw.mainTypes.map((x) => str(x).trim()).filter(Boolean).slice(0, 8)
+      : (str(raw.mainType).trim() ? [str(raw.mainType).trim()] : []),
+    timeType: str(raw.timeType).trim().slice(0, 20),
+    timeSlots: Array.isArray(raw.timeSlots)
+      ? raw.timeSlots.map((x) => str(x).trim()).filter(Boolean).slice(0, 8)
+      : [],
     tags: Array.isArray(raw.tags)
       ? raw.tags.filter(isObject).map((t) => ({
           standardId: str(t.standardId).trim().slice(0, 40),
@@ -1992,10 +2011,13 @@ function normalizeCard(raw) {
         })).filter((t) => t.value).slice(0, 10)
       : [],
     conditions: normalizeConditionList(raw.conditions),
-    exitConditions: normalizeConditionList(raw.exitConditions),
+    exitConditions: firstExit.conditions,
+    exitGroups,
     filters: normalizeConditionList(raw.filters),
     stopConditions: normalizeConditionList(raw.stopConditions),
     holdDays: Math.max(0, Math.min(250, Math.round(num(raw.holdDays, 30)))),
+    noOvernight: raw.noOvernight === true,
+    exitLogic: firstExit.logic,
     action: CARD_ACTIONS.includes(raw.action) ? raw.action : 'wait',
     ifText: str(raw.ifText).slice(0, 500),
     thenText: str(raw.thenText).slice(0, 500),
@@ -4405,7 +4427,16 @@ export function apply(ctx, config) {
     }
     if (scoped.length < 3) throw bad('筛选后数据太少')
 
+    const feeSide = Math.max(0, Math.min(0.05, num(payload?.feeSide, 0)))
+    const slip = Math.max(0, num(payload?.slip, 0))
     const priceOf = (row) => Number(row.values[priceField])
+    // 下一根开盘价成交（没有开盘列时退回收盘价）
+    const openField = fields.find((f) => /^开盘/.test(f.label))
+    const openOf = (row) => {
+      if (!openField) return priceOf(row)
+      const v = Number(row.values[openField.key])
+      return Number.isFinite(v) && v > 0 ? v : priceOf(row)
+    }
     // 分时表要能显示到分钟：从「时间」列取完整时间（YYYY-MM-DD HH:MM）
     const timeField = fields.find((f) => /时间/.test(f.label)) || fields.find((f) => /日期/.test(f.label)) || null
     const minuteField = fields.find((f) => /分钟号/.test(f.label)) || null
@@ -4434,6 +4465,7 @@ export function apply(ctx, config) {
       return left !== right
     })
 
+    const noOvernight = openCard.noOvernight === true || payload?.noOvernight === true
     const trades = []
     let i = 0
     while (i < scoped.length - 2 && trades.length < 2000) {
@@ -4441,16 +4473,53 @@ export function apply(ctx, config) {
       const sameBar = payload && payload.entryMode === 'same'
       const entryIdx = sameBar ? i : i + 1
       if (entryIdx >= scoped.length) break
-      const entryPrice = priceOf(scoped[entryIdx])
+      const entryPrice = sameBar || payload?.entryMode === 'nextClose' ? priceOf(scoped[entryIdx]) : openOf(scoped[entryIdx])
       if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
+      const buyPrice = entryPrice + slip
+      const entryCost = buyPrice * (1 + feeSide)
       const lastIdx = scoped.length - 1
-      const limit = holdMax > 0 ? Math.min(lastIdx, entryIdx + holdMax) : lastIdx
-      let exitIdx = -1
-      for (let j = entryIdx + 1; j <= limit; j += 1) {
-        if (match(scoped[j], closeConds)) { exitIdx = Math.min(j + 1, lastIdx); break }
+      let limit = holdMax > 0 ? Math.min(lastIdx, entryIdx + holdMax) : lastIdx
+      const entryDay = String(scoped[entryIdx].date || '').slice(0, 10)
+      let pairDayEnd = -1
+      if (noOvernight) {
+        pairDayEnd = entryIdx
+        while (pairDayEnd + 1 < scoped.length && String(scoped[pairDayEnd + 1].date || '').slice(0, 10) === entryDay) pairDayEnd += 1
+        limit = Math.min(limit, pairDayEnd)
+        if (limit <= entryIdx) { i = entryIdx + 1; continue }
       }
-      if (exitIdx < 0) exitIdx = limit
-      const exitPrice = priceOf(scoped[exitIdx])
+      let exitIdx = -1
+      let exitAtOpen = false
+      const closeAny = closeCard.exitLogic === 'or'
+      let pairReason = 'maxHold'
+      let pairReasonDetail = '达到最大持有 / 数据末尾'
+      const keyToLabelP = new Map(fields.map((f) => [f.key, f.label]))
+      const condLabelP = (c) => {
+        const left = keyToLabelP.get(c.field) || c.field
+        const right = c.refField
+          ? (keyToLabelP.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
+          : String(c.value)
+        return left + ' ' + c.op + ' ' + right
+      }
+      for (let j = entryIdx + 1; j <= limit; j += 1) {
+        const matched = closeAny
+          ? closeConds.filter((c) => match(scoped[j], [c]))
+          : (match(scoped[j], closeConds) ? closeConds : [])
+        if (matched.length) {
+          exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
+          exitIdx = Math.min(j + 1, lastIdx, limit)
+          pairReason = 'exit'
+          pairReasonDetail = '平仓卡：' + matched.map(condLabelP).join(' 且 ')
+          break
+        }
+      }
+      if (exitIdx < 0) {
+        exitIdx = limit
+        exitAtOpen = false
+        const hitDayEnd = noOvernight && pairDayEnd > entryIdx && limit >= pairDayEnd
+        pairReason = hitDayEnd ? 'dayEnd' : 'maxHold'
+        pairReasonDetail = hitDayEnd ? '当日清仓（今天最后一根）' : '到期离场（' + (holdMax > 0 ? '持有上限 ' + holdMax + ' 根' : '数据末尾') + '）'
+      }
+      const exitPrice = exitAtOpen ? openOf(scoped[exitIdx]) : priceOf(scoped[exitIdx])
       if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
       trades.push({
         openDate: scoped[entryIdx].date,
@@ -4460,7 +4529,10 @@ export function apply(ctx, config) {
         closeAt: whenOf(scoped[exitIdx]),
         closePrice: Math.round(exitPrice * 1000) / 1000,
         bars: exitIdx - entryIdx,
-        ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000
+        ret: Math.round(((Math.max(0, exitPrice - slip) * (1 - feeSide)) / entryCost - 1) * 1000000) / 1000000,
+        grossRet: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000,
+        reason: pairReason,
+        reasonDetail: pairReasonDetail
       })
       i = exitIdx + 1
     }
@@ -4487,7 +4559,7 @@ export function apply(ctx, config) {
       cardName: openCard.name + ' → ' + closeCard.name,
       pairOpenCardId: openCard.id,
       pairCloseCardId: closeCard.id,
-      holdMax,
+      holdMax, feeSide, slip,
       datasetId: ds.id,
       datasetName: ds.name,
       rows: scoped.length,
@@ -4507,7 +4579,7 @@ export function apply(ctx, config) {
       exitConditions: closeConds,
       summary,
       sample: trades.slice(0, 50),
-      trades: trades.slice(0, 200)
+      trades: trades.slice(0, 2000)
     }
     state.backtests = [run].concat(state.backtests || []).slice(0, 20)
     state.lastBacktest = run.id
@@ -4540,15 +4612,27 @@ export function apply(ctx, config) {
         refField: refField ? (labelToKey.get(refField) || refField) : '',
         value
       })
-    }).filter((c) => (fieldKeys.has(c.field) || c.field === '持仓涨幅' || c.field === '持仓跌幅') && (!c.refField || fieldKeys.has(c.refField)))
+    }).filter((c) => (fieldKeys.has(c.field) || c.field === '持仓涨幅' || c.field === '持仓跌幅' || c.field === '现价' || c.field === '成本价' || c.field === '持仓成本')
+      && (!c.refField || fieldKeys.has(c.refField) || c.refField === '持仓涨幅' || c.refField === '持仓跌幅' || c.refField === '现价' || c.refField === '成本价' || c.refField === '持仓成本'))
     const entry = resolve(card.conditions)
-    const exitC = resolve(card.exitConditions)
+    const rawExitGroups = Array.isArray(card.exitGroups) && card.exitGroups.length
+      ? card.exitGroups
+      : (Array.isArray(card.exitConditions) && card.exitConditions.length
+        ? [{ logic: card.exitLogic === 'or' ? 'or' : 'and', conditions: card.exitConditions }]
+        : [])
+    const exitGroups = rawExitGroups.map((g) => ({
+      logic: g.logic === 'or' ? 'or' : 'and',
+      rawCount: (g.conditions || []).length,
+      conditions: resolve(g.conditions || [])
+    }))
+    const exitC = exitGroups.length ? exitGroups[0].conditions : []
+    const anyExit = exitGroups.some((g) => g.conditions.length)
     const filters = resolve(card.filters)
     const stopC = resolve(card.stopConditions)
     const isSellCard = card.action === 'sell'
-    if (!entry.length && !exitC.length) throw bad('这张卡还没有入场/出场信号，只有过滤不能回测')
+    if (!entry.length && !anyExit) throw bad('这张卡还没有入场/出场信号，只有过滤不能回测')
     if (entry.length !== (card.conditions || []).length) throw bad('入场条件有列不在表里')
-    if (exitC.length !== (card.exitConditions || []).length) throw bad('出场条件有列不在表里')
+    if (exitGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('出场条件有列不在表里')
     if (filters.length !== (card.filters || []).length) throw bad('过滤条件有列不在表里')
 
     const priceField = str(payload?.priceField)
@@ -4580,16 +4664,33 @@ export function apply(ctx, config) {
     }
     if (scoped.length < 3) throw bad('筛选后数据太少')
 
+    const feeSide = Math.max(0, Math.min(0.05, num(payload?.feeSide, 0)))
+    const slip = Math.max(0, num(payload?.slip, 0))
     const priceOf = (row) => Number(row.values[priceField])
+    // 下一根开盘价成交（没有开盘列时退回收盘价）
+    const openField = fields.find((f) => /^开盘/.test(f.label))
+    const openOf = (row) => {
+      if (!openField) return priceOf(row)
+      const v = Number(row.values[openField.key])
+      return Number.isFinite(v) && v > 0 ? v : priceOf(row)
+    }
     const matchCond = (row, c, ctx) => {
       let left
-      if (c.field === '持仓涨幅') left = ctx && ctx.entry ? (priceOf(row) / ctx.entry - 1) * 100 : NaN
-      else if (c.field === '持仓跌幅') left = ctx && ctx.entry ? (1 - priceOf(row) / ctx.entry) * 100 : NaN
+      const dynValue = (name) => {
+        if (name === '持仓涨幅') return ctx && ctx.entry ? (priceOf(row) / ctx.entry - 1) * 100 : NaN
+        if (name === '持仓跌幅') return ctx && ctx.entry ? (1 - priceOf(row) / ctx.entry) * 100 : NaN
+        if (name === '现价') return priceOf(row)
+        if (name === '成本价' || name === '持仓成本') return ctx && ctx.entry ? ctx.entry : NaN
+        return undefined
+      }
+      const dv = dynValue(c.field)
+      if (dv !== undefined) left = dv
       else left = Number(row.values[c.field])
       let right
       if (c.refField) {
         const factor = Number(c.refFactor)
-        right = Number(row.values[c.refField]) * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
+        const rv = dynValue(c.refField)
+        right = (rv !== undefined ? rv : Number(row.values[c.refField])) * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
       } else right = Number(c.value)
       if (!Number.isFinite(left) || !Number.isFinite(right)) {
         const a = String(row.values[c.field] === undefined ? '' : row.values[c.field])
@@ -4608,31 +4709,90 @@ export function apply(ctx, config) {
     const matchAll = (row, list, ctx) => list.every((c) => matchCond(row, c, ctx))
     const passFilter = (row) => filters.every((c) => matchCond(row, c))
 
+    const noOvernight = card.noOvernight === true || payload?.noOvernight === true
     let trades = []
-    if (!isSellCard && entry.length && exitC.length) {
+    if (!isSellCard && entry.length && anyExit) {
       if (stopC.length !== (card.stopConditions || []).length) throw bad('兜底/止损条件有列不在表里')
       let i = 0
       while (i < scoped.length - 2 && trades.length < 2000) {
         if (!matchAll(scoped[i], entry) || !passFilter(scoped[i])) { i += 1; continue }
-        const entryIdx = i + 1
+        const sameBar = payload && payload.entryMode === 'same'
+        const entryIdx = sameBar ? i : i + 1
         if (entryIdx >= scoped.length) break
-        const entryPrice = priceOf(scoped[entryIdx])
+        const entryPrice = sameBar || payload?.entryMode === 'nextClose' ? priceOf(scoped[entryIdx]) : openOf(scoped[entryIdx])
         if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
+        const buyPrice = entryPrice + slip
+        const entryCost = buyPrice * (1 + feeSide)
         const lastIdx = scoped.length - 1
-        const limit = holdDays > 0 ? Math.min(lastIdx, entryIdx + holdDays) : lastIdx
-        let exitIdx = -1
-        let reason = 'maxHold'
-        for (let j = entryIdx + 1; j <= limit; j += 1) {
-          if (stopC.length && matchAll(scoped[j], stopC, { entry: entryPrice })) { exitIdx = Math.min(j + 1, lastIdx); reason = 'stop'; break }
-          if (matchAll(scoped[j], exitC, { entry: entryPrice })) { exitIdx = Math.min(j + 1, lastIdx); reason = 'exit'; break }
+        let limit = holdDays > 0 ? Math.min(lastIdx, entryIdx + holdDays) : lastIdx
+        const entryDay = String(scoped[entryIdx].date || '').slice(0, 10)
+        // 当日清仓（不留隔夜）：可持有范围截到入场当天最后一根
+        let dayEnd = -1
+        if (noOvernight) {
+          dayEnd = entryIdx
+          while (dayEnd + 1 < scoped.length && String(scoped[dayEnd + 1].date || '').slice(0, 10) === entryDay) dayEnd += 1
+          limit = Math.min(limit, dayEnd)
+          if (limit <= entryIdx) { i = entryIdx + 1; continue }
         }
-        if (exitIdx < 0) { exitIdx = limit; reason = 'maxHold' }
-        const exitPrice = priceOf(scoped[exitIdx])
-        if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
-        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitPrice * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000, reason })
+        let exitIdx = -1
+        let exitAtOpen = false
+        let reason = 'maxHold'
+        let reasonDetail = ''
+        const keyToLabel = new Map(fields.map((f) => [f.key, f.label]))
+        const condLabel = (c) => {
+          const left = keyToLabel.get(c.field) || c.field
+          const right = c.refField
+            ? (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
+            : String(c.value)
+          return left + ' ' + c.op + ' ' + right
+        }
+        for (let j = entryIdx + 1; j <= limit; j += 1) {
+          if (stopC.length) {
+            const stopHit = stopC.find((c) => matchCond(scoped[j], c, { entry: entryCost }))
+            if (stopHit) {
+              exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
+              exitIdx = Math.min(j + 1, lastIdx, limit)
+              reason = 'stop'
+              reasonDetail = '兜底：' + condLabel(stopHit)
+              break
+            }
+          }
+          const matchedGroups = []
+          exitGroups.forEach((g, gi) => {
+            if (!g.conditions.length) return
+            const matched = g.logic === 'or'
+              ? g.conditions.filter((c) => matchCond(scoped[j], c, { entry: entryCost }))
+              : (g.conditions.every((c) => matchCond(scoped[j], c, { entry: entryCost })) ? g.conditions : [])
+            if (matched.length) matchedGroups.push({ gi, logic: g.logic, conditions: matched })
+          })
+          if (matchedGroups.length) {
+            exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
+            exitIdx = Math.min(j + 1, lastIdx, limit)
+            reason = 'exit'
+            reasonDetail = '出场：' + matchedGroups.map((m) => '情景' + (m.gi + 1) + '（' + (m.logic === 'or' ? '或' : '且') + '）：' + m.conditions.map(condLabel).join(m.logic === 'or' ? ' 或 ' : ' 且 ')).join('；')
+            break
+          }
+        }
+        if (exitIdx < 0) {
+          exitIdx = limit
+          exitAtOpen = false
+          const hitDayEnd = noOvernight && dayEnd > entryIdx && limit >= dayEnd
+          reason = hitDayEnd ? 'dayEnd' : 'maxHold'
+          reasonDetail = hitDayEnd
+            ? '当日清仓（今天最后一根）'
+            : '到期离场（' + (holdDays > 0 ? '持有上限 ' + holdDays + ' 根' : '数据末尾') + '）'
+        }
+        const exitFill = exitAtOpen ? openOf(scoped[exitIdx]) : priceOf(scoped[exitIdx])
+        const sellPrice = Math.max(0, exitFill - slip)
+        const grossRet = exitFill / entryPrice - 1
+        const netRet = (sellPrice * (1 - feeSide)) / entryCost - 1
+        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitFill * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round(netRet * 1000000) / 1000000, grossRet: Math.round(grossRet * 1000000) / 1000000, reason, reasonDetail })
         i = exitIdx + 1
       }
       if (!trades.length) throw bad('没有出现完整的配对交易')
+      // 入场条件一共命中多少次（不受「持仓中不重复开仓」限制），方便对比 交易笔数
+      let entrySignals = 0
+      for (const row of scoped) { if (matchAll(row, entry) && passFilter(row)) entrySignals += 1 }
       const rets = trades.map((t) => t.ret)
       const wins = rets.filter((r) => r > 0).length
       const run = {
@@ -4641,9 +4801,9 @@ export function apply(ctx, config) {
         datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-        holdDays, direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
+        holdDays, noOvernight, feeSide, slip, exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
         summary: { rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length, avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets), avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length), stopExits: trades.filter((t) => t.reason === 'stop').length },
-        sample: trades.slice(0, 50), trades: trades.slice(0, 200)
+        sample: trades.slice(0, 50), trades: trades.slice(0, 2000)
       }
       state.backtests = [run].concat(state.backtests || []).slice(0, 20)
       state.lastBacktest = run.id
@@ -5442,6 +5602,14 @@ export function apply(ctx, config) {
       state.dataset = dataset
       return state
     },
+    // 某条回测的完整记录（含逐笔明细）：列表里不再带 trades/sample，点「查看详情」时按需取
+    getBacktest(state, payload) {
+      const id = str(payload?.id).trim()
+      const run = (state.backtests || []).find((r) => r.id === id)
+      if (!run) throw bad('这条记录不在了')
+      state.lastRunDetail = run
+      return state
+    },
     // 某笔回测附近的 K 线（给「看K线」用）：返回开仓前 before 根到平仓后 after 根
     getTradeWindow(state, payload) {
       const runId = str(payload?.runId).trim()
@@ -6016,7 +6184,7 @@ export function apply(ctx, config) {
         theory.positionsFields = state.positionsFields || []
         theory.dataFolder = dataFolder
         theory.dbFile = dbFile
-        send(res, 200, { ok: true, dataDir, theory })
+        send(res, 200, { ok: true, dataDir, theory: publicTheory(theory) })
         return
       }
       if (req.method === 'POST' && suffix === '/action') {
@@ -6028,8 +6196,8 @@ export function apply(ctx, config) {
         theory.datasets = dbLoadDatasets({ withRows: false })
         theory.positionsFields = state.positionsFields || []
         theory.eval27 = eval27FromStandards(theory.standards)
-        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, lastSync: null, lastWindow: null, lastHistoryFix: null, lastBenchmark: null, positionsFields: [], dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
-        send(res, 200, { ok: true, theory })
+        persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, lastSync: null, lastWindow: null, lastHistoryFix: null, lastBenchmark: null, lastRunDetail: null, positionsFields: [], dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
+        send(res, 200, { ok: true, theory: publicTheory(theory) })
         return
       }
       send(res, 404, { ok: false, error: 'not found' })

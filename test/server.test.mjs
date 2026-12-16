@@ -643,9 +643,16 @@ try {
   assert.strictEqual(btRun.summary.computed, 3, '3 行都应有输出')
   assert.strictEqual(btRun.summary.band.low, 1, '1% 应落低档')
   assert.strictEqual(btRun.summary.band.high, 2, '5%/10% 应落高档')
-  assert.strictEqual(btRun.sample.length, 3, '样本应保留逐行输入输出')
+  assert.strictEqual(btRun.sample.length, 0, '列表响应不带 sample（详情再取）')
+  // 列表响应里不再带逐笔明细；点「查看详情」时用 getBacktest 单独取
+  assert.deepStrictEqual(btRun.trades, [], '列表里的回测不应带逐笔 trades')
+  assert.ok(btRun.tradeCount === 0 || typeof btRun.tradeCount === 'number', '应给 tradeCount')
+  const detail = await post('/theory/action', { type: 'getBacktest', payload: { id: btRun.id } })
+  assert.strictEqual(detail.status, 200, 'getBacktest 应成功')
+  assert.strictEqual(detail.body.theory.lastRunDetail.id, btRun.id, '应返回这条回测')
+  assert.strictEqual(detail.body.theory.lastRunDetail.sample.length, 3, '详情里应有逐笔明细')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-bt' } })
-  console.log('OK 回测：流式逐行 + 汇总 + 样本')
+  console.log('OK 回测：流式逐行 + 汇总 + 样本（列表不带明细，getBacktest 取详情）')
 
   // 策略卡回测：条件 + 未来 N 日收益
   await post('/theory/action', {
@@ -743,9 +750,10 @@ try {
   })
   const minRun = btMin.body.theory.backtests[0]
   assert.ok(minRun, '分钟回测应产生记录')
-  assert.ok(minRun.trades.length >= 1, '分钟回测应有配对交易')
-  assert.ok(/09:\d{2}/.test(String(minRun.trades[0].openAt)), '开仓时间应带时分：' + minRun.trades[0].openAt)
-  assert.ok(/09:\d{2}/.test(String(minRun.trades[0].closeAt)), '平仓时间应带时分：' + minRun.trades[0].closeAt)
+  const minDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: minRun.id } })).body.theory.lastRunDetail
+  assert.ok(minDetail.trades.length >= 1, '分钟回测应有配对交易')
+  assert.ok(/09:\d{2}/.test(String(minDetail.trades[0].openAt)), '开仓时间应带时分：' + minDetail.trades[0].openAt)
+  assert.ok(/09:\d{2}/.test(String(minDetail.trades[0].closeAt)), '平仓时间应带时分：' + minDetail.trades[0].closeAt)
   const win = await post('/theory/action', { type: 'getTradeWindow', payload: { runId: minRun.id, index: 0, before: 2, after: 2 } })
   assert.ok(win.body.theory.lastWindow, '应返回 K 线窗口：' + JSON.stringify(win.body).slice(0, 200))
   const w = win.body.theory.lastWindow
@@ -799,8 +807,9 @@ try {
     payload: { cardId: 'card-notime', datasetId: 'ds-noTime', priceField: 't5', holdDays: 3 }
   })
   const noTimeRun = btNoTime.body.theory.backtests[0]
-  assert.ok(noTimeRun && noTimeRun.trades.length, '应有配对交易')
-  assert.ok(/09:\d{2}/.test(String(noTimeRun.trades[0].openAt)), '只有日期时也应用分钟号推算出时分：' + noTimeRun.trades[0].openAt)
+  const noTimeDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: noTimeRun.id } })).body.theory.lastRunDetail
+  assert.ok(noTimeDetail && noTimeDetail.trades.length, '应有配对交易')
+  assert.ok(/09:\d{2}/.test(String(noTimeDetail.trades[0].openAt)), '只有日期时也应用分钟号推算出时分：' + noTimeDetail.trades[0].openAt)
   const winNoTime = await post('/theory/action', { type: 'getTradeWindow', payload: { runId: noTimeRun.id, index: 0, before: 1, after: 1 } })
   assert.ok(/09:\d{2}/.test(String(winNoTime.body.theory.lastWindow.bars[0].t)), 'K 线时间也应带时分')
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-notime', keepLogs: true } })
@@ -1260,6 +1269,263 @@ try {
   assert.ok(withCode, '应建出这只股票')
   assert.strictEqual(withCode.code, '512000', '选中代码应写进股票')
   console.log('OK 记账带代码：选中的东财代码写到股票上')
+
+  // 动态字段：现价 / 成本价（AI 生成的卡常用「现价 >= 成本价×1.01」这种写法）
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-dyn', name: '动态字段表',
+        fields: [
+          { key: 'd_time', label: '时间', type: 'text' },
+          { key: 'd_close', label: '收盘', type: 'number' }
+        ],
+        rows: [1, 1.02, 1.05, 1.08, 1.1].map((v, i) => ({
+          date: '2026-11-11',
+          values: { d_time: '09:3' + i, d_close: v }
+        }))
+      }
+    }
+  })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: 'card-dyn', name: '动态字段卡', action: 'wait',
+        conditions: [{ field: '现价', op: '>', value: 1 }],
+        exitConditions: [{ field: '现价', op: '>=', value: '', refField: '成本价', refFactor: 1.01 }]
+      }
+    }
+  })
+  const dynRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-dyn', datasetId: 'ds-dyn', priceField: 'd_close', holdDays: 10 }
+  })
+  assert.strictEqual(dynRun.status, 200, '动态字段卡应能回测：' + JSON.stringify(dynRun.body && dynRun.body.error))
+  const dynDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: dynRun.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.ok(dynDetail.trades.length >= 1, '用 现价/成本价 写的出场条件应能产生交易')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-dyn' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-dyn', keepLogs: true } })
+  console.log('OK 动态字段：现价 / 成本价 可用于入场和出场条件')
+
+  // 当日清仓（不留隔夜）：回测在入场当天最后一根强制离场
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-night', name: '两天表',
+        fields: [
+          { key: 'n_time', label: '时间', type: 'text' },
+          { key: 'n_close', label: '收盘', type: 'number' }
+        ],
+        rows: [
+          { date: '2026-11-11', values: { n_time: '2026-11-11 09:30', n_close: 10 } },
+          { date: '2026-11-11', values: { n_time: '2026-11-11 09:31', n_close: 10.1 } },
+          { date: '2026-11-11', values: { n_time: '2026-11-11 09:32', n_close: 10.2 } },
+          { date: '2026-11-12', values: { n_time: '2026-11-12 09:30', n_close: 10.5 } },
+          { date: '2026-11-12', values: { n_time: '2026-11-12 09:31', n_close: 10.6 } }
+        ]
+      }
+    }
+  })
+  const makeCard = async (noOvernight) => {
+    const saved = await post('/theory/action', {
+      type: 'saveCard',
+      payload: {
+        card: {
+          id: '', name: '隔夜测试卡' + (noOvernight ? '-不留' : '-可留'), action: 'wait',
+          noOvernight: noOvernight === true,
+          conditions: [{ field: '收盘', op: '>', value: 0 }],
+          exitConditions: [{ field: '收盘', op: '>', value: 999 }],
+          stopConditions: []
+        }
+      }
+    })
+    return saved.body.theory.cards.find((c) => c.name === '隔夜测试卡' + (noOvernight ? '-不留' : '-可留'))
+  }
+  const cardStay = await makeCard(false)
+  const cardDay = await makeCard(true)
+  const runStay = await post('/theory/action', { type: 'runBacktest', payload: { cardId: cardStay.id, datasetId: 'ds-night', priceField: 'n_close', holdDays: 0 } })
+  const runDay = await post('/theory/action', { type: 'runBacktest', payload: { cardId: cardDay.id, datasetId: 'ds-night', priceField: 'n_close', holdDays: 0 } })
+  const stayDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: runStay.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  const dayDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: runDay.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.notStrictEqual(stayDetail.trades[0].closeDate, stayDetail.trades[0].openDate, '不留隔夜关闭时应可以持到第二天')
+  assert.strictEqual(dayDetail.trades[0].closeDate, dayDetail.trades[0].openDate, '当日清仓：应在入场当天离场')
+  assert.strictEqual(dayDetail.trades[0].reason, 'dayEnd', '当日清仓的离场原因应为 dayEnd')
+  assert.strictEqual(runDay.body.theory.backtests[0].noOvernight, true, '回测记录应记下 noOvernight')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-night' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: cardStay.id } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: cardDay.id } })
+  console.log('OK 当日清仓（不留隔夜）：入场当天最后一根强制离场')
+
+  // 出场条件 且 / 或
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-exit', name: '出场关系表',
+        fields: [
+          { key: 'e_time', label: '时间', type: 'text' },
+          { key: 'e_close', label: '收盘', type: 'number' }
+        ],
+        rows: [10, 11, 12, 13, 14].map((v, i) => ({
+          date: '2026-11-11',
+          values: { e_time: '2026-11-11 09:3' + i, e_close: v }
+        }))
+      }
+    }
+  })
+  const mkExitCard = async (logic) => {
+    const saved = await post('/theory/action', {
+      type: 'saveCard',
+      payload: {
+        card: {
+          id: '', name: '出场关系卡-' + logic, action: 'wait', exitLogic: logic,
+          conditions: [{ field: '收盘', op: '>', value: 0 }],
+          exitConditions: [
+            { field: '收盘', op: '>', value: 999 },
+            { field: '收盘', op: '>', value: 11 }
+          ],
+          stopConditions: []
+        }
+      }
+    })
+    return saved.body.theory.cards.find((c) => c.name === '出场关系卡-' + logic)
+  }
+  const cardAnd = await mkExitCard('and')
+  const cardOr = await mkExitCard('or')
+  const runAnd = await post('/theory/action', { type: 'runBacktest', payload: { cardId: cardAnd.id, datasetId: 'ds-exit', priceField: 'e_close', holdDays: 0 } })
+  const runOr = await post('/theory/action', { type: 'runBacktest', payload: { cardId: cardOr.id, datasetId: 'ds-exit', priceField: 'e_close', holdDays: 0 } })
+  const andDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: runAnd.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  const orDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: runOr.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.strictEqual(andDetail.trades[0].reason, 'maxHold', '且：一条永远不满足，只能到期离场')
+  assert.strictEqual(orDetail.trades[0].reason, 'exit', '或：任一条满足就离场')
+  assert.ok(orDetail.trades[0].bars < andDetail.trades[0].bars, '或比且更早离场')
+  assert.ok(/收盘/.test(orDetail.trades[0].reasonDetail || ''), '离场应记下触发它的条件：' + orDetail.trades[0].reasonDetail)
+  assert.ok(/到期/.test(andDetail.trades[0].reasonDetail || ''), '到期离场应有说明')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-exit' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: cardAnd.id } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: cardOr.id } })
+  console.log('OK 出场条件：且 / 或 可选（AND 要全满足，OR 任一满足）')
+
+  // 出场情景：每个情景内部 且/或，任一情景满足就离场
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-scene', name: '情景表',
+        fields: [
+          { key: 's_time', label: '时间', type: 'text' },
+          { key: 's_close', label: '收盘', type: 'number' }
+        ],
+        rows: [10, 11, 12, 13, 14].map((v, i) => ({
+          date: '2026-11-11',
+          values: { s_time: '2026-11-11 09:3' + i, s_close: v }
+        }))
+      }
+    }
+  })
+  const sceneCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '情景测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', value: 0 }],
+        exitGroups: [
+          { logic: 'and', conditions: [{ field: '收盘', op: '>', value: 999 }, { field: '收盘', op: '>', value: 11 }] },
+          { logic: 'or', conditions: [{ field: '收盘', op: '>', value: 999 }, { field: '收盘', op: '>', value: 11 }] }
+        ],
+        stopConditions: []
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '情景测试卡')
+  assert.strictEqual(sceneCard.exitGroups.length, 2, '应存下两个出场情景')
+  const sceneRun = await post('/theory/action', { type: 'runBacktest', payload: { cardId: sceneCard.id, datasetId: 'ds-scene', priceField: 's_close', holdDays: 0 } })
+  const sceneDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: sceneRun.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.strictEqual(sceneDetail.trades[0].reason, 'exit', '情景二（或）应触发离场')
+  assert.ok(/情景2/.test(sceneDetail.trades[0].reasonDetail || ''), '离场原因应写明情景二：' + sceneDetail.trades[0].reasonDetail)
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-scene' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: sceneCard.id } })
+  console.log('OK 出场情景：情景内 且/或 + 任一情景满足即离场')
+
+  // 成本：手续费（单边）+ 滑点（每边价格）都从收益里扣
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-cost', name: '成本表',
+        fields: [
+          { key: 'c_time', label: '时间', type: 'text' },
+          { key: 'c_close', label: '收盘', type: 'number' }
+        ],
+        rows: [10, 11, 12, 13, 14].map((v, i) => ({
+          date: '2026-11-11',
+          values: { c_time: '2026-11-11 09:3' + i, c_close: v }
+        }))
+      }
+    }
+  })
+  const costCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '成本测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', value: 0 }],
+        exitConditions: [{ field: '收盘', op: '>', value: 999 }],
+        stopConditions: []
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '成本测试卡')
+  const costNo = await post('/theory/action', { type: 'runBacktest', payload: { cardId: costCard.id, datasetId: 'ds-cost', priceField: 'c_close', holdDays: 0 } })
+  const costYes = await post('/theory/action', { type: 'runBacktest', payload: { cardId: costCard.id, datasetId: 'ds-cost', priceField: 'c_close', holdDays: 0, feeSide: 2.18 / 36300, slip: 0.001 } })
+  const noDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: costNo.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  const yesDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: costYes.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.ok(yesDetail.trades[0].ret < noDetail.trades[0].ret, '扣成本后收益应更低')
+  assert.ok(Math.abs(yesDetail.trades[0].grossRet - noDetail.trades[0].ret) < 0.0001, 'grossRet 应等于不扣成本的收益')
+  assert.strictEqual(costYes.body.theory.backtests[0].feeSide, 2.18 / 36300)
+  assert.strictEqual(costYes.body.theory.backtests[0].slip, 0.001)
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-cost' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: costCard.id } })
+  console.log('OK 回测成本：单边手续费 + 每边滑点 从收益里扣（并记 grossRet）')
+
+  // 成交价：下一根开盘价（入场和触发离场都用下一根开盘；没有开盘列退回收盘）
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-open', name: '开盘表',
+        fields: [
+          { key: 'o_time', label: '时间', type: 'text' },
+          { key: 'o_open', label: '开盘', type: 'number' },
+          { key: 'o_close', label: '收盘', type: 'number' }
+        ],
+        rows: [
+          { date: '2026-11-11', values: { o_time: '2026-11-11 09:30', o_open: 10, o_close: 10 } },
+          { date: '2026-11-11', values: { o_time: '2026-11-11 09:31', o_open: 11, o_close: 12 } },
+          { date: '2026-11-11', values: { o_time: '2026-11-11 09:32', o_open: 13, o_close: 14 } }
+        ]
+      }
+    }
+  })
+  const openCardT = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '开盘成交测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', value: 0 }],
+        exitConditions: [{ field: '收盘', op: '>', value: 999 }],
+        stopConditions: []
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '开盘成交测试卡')
+  const openRun = await post('/theory/action', { type: 'runBacktest', payload: { cardId: openCardT.id, datasetId: 'ds-open', priceField: 'o_close', holdDays: 0, entryMode: 'next' } })
+  const openDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: openRun.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  const tOpen = openDetail.trades[0]
+  assert.strictEqual(tOpen.openPrice, 11, '入场应按下一根开盘价 11 成交')
+  assert.ok(Math.abs(tOpen.grossRet - (14 / 11 - 1)) < 0.0001, '毛收益应按 11 入场、到期收盘 14 离场：' + tOpen.grossRet)
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-open' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: openCardT.id } })
+  console.log('OK 成交价：下一根开盘价（入场/离场），信号当根收盘/下一根收盘可选')
 
   console.log('\nALL PASS')
 } finally {
