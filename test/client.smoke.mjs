@@ -94,6 +94,7 @@ const theory = {
     }
   ],
   cards: [{ id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察', conditions: [{ field: 'f1', op: '>', value: 1 }] }],
+  localTemplates: [{ id: 'local-0', name: '回踩拐头', description: '依赖均价线：最低不破黄线', desc: '', formula: '', steps: [{ op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, prior: 3, out: '回踩拐头' }] }],
   datasets: [{
     id: 'ds-1',
     name: '板块强度',
@@ -318,6 +319,9 @@ await rulesBtn.props.onClick()
 tree = await render()
 all = texts(tree).join('\n')
 assert.ok(all.includes('⑤ 字段标准'), '处理规则弹窗里应有字段标准区块')
+assert.ok(all.includes('① 补分钟时间') && all.includes('分钟号'), '① 补时间后面应有「分钟号」按钮')
+assert.ok(all.includes('本机模板') && all.includes('回踩拐头') && all.includes('用这个模板'), '③ 内置模板里应显示本机模板（不随插件发布）')
+assert.ok(!all.includes('进阶'), '快速补列不应再有进阶行（已挪到 ①/③）')
 assert.ok(!all.includes('分档标准（可执行）'), '默认收起时不该展开标准列表')
 await clickExact('展开')
 all = texts(tree).join('\n')

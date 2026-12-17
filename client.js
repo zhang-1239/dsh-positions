@@ -3007,9 +3007,6 @@ window.__ModuleLoader__.load({
       { group: 'common', label: 'MA20', hint: '收盘价 20 期均线', params: { op: 'ma', source: '收盘', period: 20, out: 'MA20' } },
       { group: 'common', label: 'MA60', hint: '收盘价 60 期均线', params: { op: 'ma', source: '收盘', period: 60, out: 'MA60' } },
       { group: 'common', label: '每日开涨幅', hint: '（收盘−开盘）/开盘×100', params: { op: 'openchg', source: '开盘', target: '收盘', out: '每日开涨幅' } },
-      { group: 'adv', label: '回踩拐头', hint: '依赖均价线：最低不破黄线、贴近 0.2% 且收阳（可开“破线收回”）', params: { op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, prior: 3, out: '回踩拐头' } },
-      { group: 'adv', label: '分钟号', hint: '当天第几根 K 线', params: { op: 'minuteindex', out: '分钟号' } },
-      { group: 'adv', label: '低于均线根数', hint: '连续多少根收盘低于均价线×0.997（按日重置）', params: { op: 'belowvwap', vwap: '均价线', source: '收盘', factor: 0.997, out: '低于均线根数' } }
     ]
 
     // 每个快速补列字段的默认释义 / 公式（扳手弹窗里没存过释义时用它兜底）
@@ -3024,15 +3021,7 @@ window.__ModuleLoader__.load({
       MA20: { desc: '收盘价 20 期简单均线', formula: 'MA20 = 前 20 根收盘的算术平均' },
       MA60: { desc: '收盘价 60 期简单均线', formula: 'MA60 = 前 60 根收盘的算术平均' },
       每日开涨幅: { desc: '（收盘 − 开盘）/ 开盘 × 100，只看当天内部的涨幅', formula: '(收盘 − 开盘) / 开盘 × 100' },
-      回踩拐头: {
-        desc: '①回踩不破：前 N 根收盘在均价线上方且依次走低，本根最低贴近均价线、收阳、收盘站上均价线；②破线收回（开启下穿容差后）：最低跌破均价线、收盘又站上、收阳',
-        formula: '① 前 N 根收盘>均价线且走低，最低距均价线 ≤ 贴近度，收盘>开盘，收盘>均价线；② 最低 < 均价线×(1-下穿容差) 至 < 均价线，收盘>均价线，收盘>开盘 → 1，否则 0'
-      },
-      分钟号: { desc: '当天第几根 K 线（从 1 开始，跨日重置）', formula: '分钟号 = 当天累计根数' },
-      低于均线根数: {
-        desc: '连续多少根 K 线收盘价低于均价线 0.3%（跌破后连续计数，回到均价线上方归零，每天重置）',
-        formula: '收盘 < 均价线 × 0.997 时计数 +1，否则归零；跨日重置'
-      }
+      分钟号: { desc: '当天第几根 K 线（从 1 开始，跨日重置）', formula: '分钟号 = 当天累计根数' }
     }
 
     function evalStrategy(strategy, values) {
@@ -3468,7 +3457,7 @@ window.__ModuleLoader__.load({
       const [btDir, setBtDir] = useState('sell')
       // 默认不限制持有（'到范围结束'）；想限制时在回测表单里选 5/15/30/... 根 K 线
       const [btHold, setBtHold] = useState(0)
-      // 成本：ETF 无印花税，只有手续费（单边 2.18/36300 ≈ 0.00601%），滑点按 0.001 元/股
+      // 成本：ETF 无印花税，只有手续费（默认单边约 0.00601%），滑点按 0.001 元/股
       const [btFeePct, setBtFeePct] = useState(0.00601)
       const [btSlip, setBtSlip] = useState(0.001)
       const [btEntry, setBtEntry] = useState('next')
@@ -5233,7 +5222,7 @@ window.__ModuleLoader__.load({
             }
           }, '⚙'))
         }
-        const extraCols = applied.filter((s) => !CALC_COLS.some((c) => c.label === s.out))
+        const extraCols = applied.filter((s) => !CALC_COLS.some((c) => c.label === s.out) && s.out !== '时间' && s.out !== '分钟号')
           .concat(fields
             .filter((f) => String(f.key).indexOf('calc-') === 0 &&
               !CALC_COLS.some((c) => c.label === f.label) &&
@@ -5293,7 +5282,7 @@ window.__ModuleLoader__.load({
               depText ? h('div', { style: { fontSize: 11, color: '#b42318', marginTop: 4 } }, depText) : null)
           : null
         const timeCard = h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
-          h('div', { className: 'pos-linked-head' }, '① 补分钟时间（导出只有日期时用）'),
+          h('div', { className: 'pos-linked-head', style: { fontWeight: 700 } }, '① 补分钟时间（导出只有日期时用）'),
           h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 6 } },
             h('select', { className: 'pos-select', value: fixPeriod, onChange: (e) => setFixPeriod(Number(e.target.value)) },
               [1, 5, 15, 30, 60].map((n) => h('option', { key: n, value: n }, n + ' 分钟'))),
@@ -5316,17 +5305,35 @@ window.__ModuleLoader__.load({
                 }
               }
             }, execBusy === 'timefix' ? '补时间中…' : '补时间'),
-            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '把「时间」列写成 YYYY-MM-DD HH:MM')))
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '把「时间」列写成 YYYY-MM-DD HH:MM'),
+            h('button', {
+              className: 'pos-mini' + (hasCol('分钟号') ? '' : ' primary'), disabled: Boolean(execBusy),
+              title: '当天第几根 K 线（跨日重置）',
+              onClick: async () => {
+                if (execBusy) return
+                setExecBusy('minuteindex')
+                try {
+                  await act('applyColumn', { datasetId: ds.id, op: 'minuteindex', out: '分钟号' })
+                  showToast('已计算：分钟号')
+                  await reloadDataset()
+                } catch (err) {
+                  showToast('分钟号失败：' + (err.message || err))
+                } finally {
+                  setExecBusy('')
+                }
+              }
+            }, execBusy === 'minuteindex' ? '计算中…' : ('分钟号' + (hasCol('分钟号') ? ' ✓' : '')))))
         const quickCard = h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 8 } },
-          h('div', { className: 'pos-linked-head' }, '② 快速补列（点名称就算进表里）'),
+          h('div', { className: 'pos-linked-head', style: { fontWeight: 700 } }, '② 快速补列（点名称就算进表里）'),
           h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 4 } },
             '点名称 = 计算 / 覆盖重算；点 ⚙ = 看这一列的规则和释义。蓝色还没生成，灰色 ✓ 已生成'),
           h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 6 } },
             CALC_COLS.filter((c) => c.group === 'common').map(colPill)),
-          h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6, paddingTop: 6, borderTop: '1px dashed #eef1f6' } },
-            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '进阶'),
-            CALC_COLS.filter((c) => c.group === 'adv').map(colPill),
-            extraCols.map(extraPill)),
+          extraCols.length
+            ? h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', marginTop: 6, paddingTop: 6, borderTop: '1px dashed #eef1f6' } },
+                h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '本机规则列'),
+                extraCols.map(extraPill))
+            : null,
           generatedBlock,
           deletedBlock,
           h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px dashed #eef1f6', display: 'flex', alignItems: 'center', gap: 8 } },
@@ -5359,7 +5366,18 @@ window.__ModuleLoader__.load({
                 ]
               }, null, 2)
             })
-          }, '用这个模板'))
+          }, '用这个模板'),
+          ((data && data.localTemplates) || []).length
+            ? h('div', { style: { marginTop: 8, paddingTop: 6, borderTop: '1px dashed #c7d2fe' } },
+                h('div', { className: 'pos-muted', style: { fontSize: 11 } }, '本机模板（只存在本机数据目录，不随插件发布）'),
+                ((data && data.localTemplates) || []).map((t, ti) => h('div', { key: t.id || ti, style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 } },
+                  h('strong', { style: { fontSize: 12 } }, t.name),
+                  h('span', { className: 'pos-muted', style: { fontSize: 11, flex: 1 } }, t.description || ''),
+                  h('button', {
+                    className: 'pos-mini',
+                    onClick: () => setRuleDraft({ id: '', name: t.name, description: t.description || '', logic: JSON.stringify({ steps: t.steps || [] }, null, 2) })
+                  }, '用这个模板'))))
+            : null)
         const newRuleCard = h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 8 } },
           h('div', { style: { display: 'flex', gap: 8 } },
             h('input', {
@@ -5505,9 +5523,10 @@ window.__ModuleLoader__.load({
         const field = ((rulesFor && rulesFor.fields) || []).find((f) => f.label === label) || null
         const meta = (field && field.meta) || {}
         const fallback = CALC_META[label] || {}
+        const localT = ((data && data.localTemplates) || []).find((t) => t.name === label) || {}
         const step = ((rulesFor && rulesFor.appliedColumns) || []).find((st) => String(st.out) === label) || null
         setMetaFor(label)
-        setMetaDraft({ desc: meta.desc || fallback.desc || '', formula: meta.formula || fallback.formula || '' })
+        setMetaDraft({ desc: meta.desc || fallback.desc || localT.desc || '', formula: meta.formula || fallback.formula || localT.formula || '' })
         setCalcParams({
           op: (step && step.op) || '',
           above: step && step.above ? String(step.above) : (step && step.prior ? String(step.prior) : '3'),
@@ -5553,7 +5572,7 @@ window.__ModuleLoader__.load({
           h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 4 } }, '一句话释义'),
           h('textarea', {
             className: 'pos-input', style: { width: '100%', height: 60, padding: 8 },
-            placeholder: '例如：回踩拐头 = 最低不破黄线、贴近 0.2% 且收阳，前 3 根在黄线上方',
+            placeholder: '例如：均价线 = 当日累计成交额 ÷ 累计成交量，每天开盘重置',
             value: metaDraft.desc,
             onChange: (e) => setMetaDraft(Object.assign({}, metaDraft, { desc: e.target.value }))
           }),

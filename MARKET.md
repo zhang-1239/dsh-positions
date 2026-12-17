@@ -17,7 +17,7 @@
 然后在本地：
 
 ```bat
-cd /d D:\PositionsWorkbench\plugin
+cd /d <插件目录>
 git init
 git add .
 git commit -m "feat: positions cost workbench v0.1.0"
@@ -26,7 +26,7 @@ git remote add origin https://github.com/zhang-1239/dsh-positions.git
 git push -u origin main
 ```
 
-> 没装 git 的话，用 GitHub Desktop「Add local repository」把 `D:\PositionsWorkbench\plugin` 加进去，再 Publish。
+> 没装 git 的话，用 GitHub Desktop「Add local repository」把 `<插件目录>` 加进去，再 Publish。
 
 ## 2. 发布 npm
 
@@ -34,7 +34,7 @@ git push -u origin main
 
 ```bat
 npm login
-cd /d D:\PositionsWorkbench\plugin
+cd /d <插件目录>
 npm publish --access public
 ```
 

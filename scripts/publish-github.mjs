@@ -35,7 +35,8 @@ async function api(method, path, body) {
   return json
 }
 
-const SKIP = new Set(['node_modules', '.git', 'data', 'scripts', '.npm-cache', 'secrets'])
+// backup/ 里是每轮开发备份，含 HANDOVER.md（个人策略/回测/成本记录），不能推到公开仓库
+const SKIP = new Set(['node_modules', '.git', 'data', 'scripts', '.npm-cache', 'secrets', 'backup', 'test'])
 function walk(dir, out = []) {
   for (const name of readdirSync(dir)) {
     if (SKIP.has(name)) continue

@@ -874,7 +874,11 @@ try {
       }
     }
   })
-  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-pull' } })
+  const pullApply = await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: 'ds-pull', op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, prior: 3, out: '回踩拐头' }
+  })
+  assert.strictEqual(pullApply.status, 200, '显式 applyColumn 应成功：' + JSON.stringify(pullApply.body && pullApply.body.error))
   const pull = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-pull' } })).body.theory.dataset
   const pullKey = pull.fields.find((f) => f.label === '回踩拐头').key
   assert.strictEqual(Number(pull.rows[3].values[pullKey]), 1, '第 4 根应命中回踩拐头：' + JSON.stringify(pull.rows.map((r) => r.values[pullKey])))
@@ -903,7 +907,11 @@ try {
       }
     }
   })
-  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-param' } })
+  const paramApply = await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: 'ds-param', op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, prior: 3, out: '回踩拐头' }
+  })
+  assert.strictEqual(paramApply.status, 200, '显式 applyColumn 应成功：' + JSON.stringify(paramApply.body && paramApply.body.error))
   const beforeParam = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-param' } })).body.theory.dataset
   const pq = beforeParam.fields.find((f) => f.label === '回踩拐头').key
   const beforeVal = Number(beforeParam.rows[1].values[pq])
@@ -978,7 +986,11 @@ try {
       }
     }
   })
-  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-below' } })
+  const belowApply = await post('/theory/action', {
+    type: 'applyColumn',
+    payload: { datasetId: 'ds-below', op: 'belowvwap', vwap: '均价线', source: '收盘', factor: 0.997, out: '低于均线根数' }
+  })
+  assert.strictEqual(belowApply.status, 200, '显式 applyColumn 应成功：' + JSON.stringify(belowApply.body && belowApply.body.error))
   const below = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-below' } })).body.theory.dataset
   const belowKey = below.fields.find((f) => f.label === '低于均线根数').key
   const streakVals = below.rows.map((r) => Number(r.values[belowKey]))
@@ -1527,7 +1539,21 @@ try {
   await post('/theory/action', { type: 'deleteCard', payload: { id: openCardT.id } })
   console.log('OK 成交价：下一根开盘价（入场/离场），信号当根收盘/下一根收盘可选')
 
-  console.log('\nALL PASS')
+    // 本机模板：存在用户数据目录，只在 /theory/state 返回，不写进 theory.json
+  writeFileSync(join(dir, 'local-templates.json'), JSON.stringify([
+    { name: '回踩拐头', description: '依赖均价线', steps: [{ op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, prior: 3, out: '回踩拐头' }] }
+  ]), 'utf8')
+  const withTpl = await get('/theory/state')
+  assert.ok(Array.isArray(withTpl.body.theory.localTemplates), 'state 应带 localTemplates')
+  assert.strictEqual(withTpl.body.theory.localTemplates[0].name, '回踩拐头')
+  assert.strictEqual(withTpl.body.theory.localTemplates[0].steps[0].op, 'pullback')
+  await post('/theory/action', { type: 'saveCard', payload: { card: { id: 'card-tpl', name: '模板测试卡', conditions: [], exitConditions: [] } } })
+  const stored = JSON.parse(readFileSync(join(dir, 'theory.json'), 'utf8'))
+  assert.strictEqual(stored.localTemplates, undefined, '本机模板不应写进 theory.json')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-tpl' } })
+  console.log('OK 本机模板：只从用户数据目录读取，不写进 theory.json（不随插件发布）')
+
+console.log('\nALL PASS')
 } finally {
   server.close()
   for (const dispose of disposers.reverse()) {

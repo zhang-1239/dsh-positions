@@ -3577,6 +3577,22 @@ export function apply(ctx, config) {
   }
 
   const theoryFile = join(dataDir, 'theory.json')
+  // 本机模板：放在用户数据目录，不随插件（npm/github）发布；处理规则 ③ 内置模板 里展示
+  const localTemplatesFile = join(dataDir, 'local-templates.json')
+  function loadLocalTemplates() {
+    try {
+      const raw = JSON.parse(readFileSync(localTemplatesFile, 'utf8'))
+      if (!Array.isArray(raw)) return []
+      return raw.filter(isObject).map((t, i) => ({
+        id: str(t.id) || 'local-' + i,
+        name: str(t.name).trim().slice(0, 60),
+        description: str(t.description).slice(0, 500),
+        desc: str(t.desc).slice(0, 1000),
+        formula: str(t.formula).slice(0, 1000),
+        steps: Array.isArray(t.steps) ? t.steps.filter(isObject) : []
+      })).filter((t) => t.name && t.steps.length).slice(0, 50)
+    } catch { return [] }
+  }
   function loadTheory() {
     try {
       return normalizeTheoryStore(JSON.parse(readFileSync(theoryFile, 'utf8')))
@@ -3959,12 +3975,13 @@ export function apply(ctx, config) {
         }
         added.push(str(step.out) || '每日开涨幅')
       } else if (op === 'pullback') {
-        const outField = ensureCalcField(dataset, str(step.out) || '回踩拐头', '')
+        if (!str(step.out)) throw bad('加工列缺少输出列名')
+        const outField = ensureCalcField(dataset, str(step.out), '')
         const vwapField = findFieldByLabel(dataset, step.vwap || '均价线')
         const lowField = findFieldByLabel(dataset, step.low || '最低')
         const closeField = findFieldByLabel(dataset, step.source || '收盘')
         const openField = findFieldByLabel(dataset, step.open || '开盘')
-        if (!vwapField || !lowField || !closeField || !openField) throw bad('回踩拐头需要 均价线/最低/收盘/开盘 四列')
+        if (!vwapField || !lowField || !closeField || !openField) throw bad('pullback 需要 均价线/最低/收盘/开盘 四列')
         const vwapKey = vwapField.key
         const lowKey = lowField.key
         const closeKey = closeField.key
@@ -4015,12 +4032,13 @@ export function apply(ctx, config) {
           }
           row.values[outField] = ok ? 1 : 0
         }
-        added.push(str(step.out) || '回踩拐头')
+        added.push(str(step.out))
       } else if (op === 'belowvwap') {
-        const outField = ensureCalcField(dataset, str(step.out) || '低于均线根数', '')
+        if (!str(step.out)) throw bad('加工列缺少输出列名')
+        const outField = ensureCalcField(dataset, str(step.out), '')
         const vwapField = findFieldByLabel(dataset, step.vwap || '均价线')
         const closeField = findFieldByLabel(dataset, step.source || '收盘')
-        if (!vwapField || !closeField) throw bad('低于均线根数需要 均价线/收盘 两列')
+        if (!vwapField || !closeField) throw bad('belowvwap 需要 均价线/收盘 两列')
         const factor = num(step.factor, 0.997) || 0.997
         let streak = 0
         let currentDay = null
@@ -4034,7 +4052,7 @@ export function apply(ctx, config) {
           else streak = 0
           row.values[outField] = streak
         }
-        added.push(str(step.out) || '低于均线根数')
+        added.push(str(step.out))
       } else if (op === 'volavg') {
         const outField = ensureCalcField(dataset, str(step.out) || '量均', '')
         const sourceKey = findFieldByLabel(dataset, step.source)
@@ -4067,9 +4085,7 @@ export function apply(ctx, config) {
     MA20: { op: 'ma', source: '收盘', period: 20, out: 'MA20' },
     MA60: { op: 'ma', source: '收盘', period: 60, out: 'MA60' },
     每日开涨幅: { op: 'openchg', source: '开盘', target: '收盘', out: '每日开涨幅' },
-    回踩拐头: { op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, above: 3, descending: true, yang: true, out: '回踩拐头' },
     分钟号: { op: 'minuteindex', out: '分钟号' },
-    低于均线根数: { op: 'belowvwap', vwap: '均价线', source: '收盘', factor: 0.997, out: '低于均线根数' }
   }
   // 把表里已有、但没记加工参数的加工列补进 appliedColumns（返回补了几条）
   function inferAppliedSteps(dataset) {
@@ -5348,7 +5364,7 @@ export function apply(ctx, config) {
       state.datasets = dbLoadDatasets({ withRows: false })
       return state
     },
-    // 删加工列：cascade=true 时连带删掉依赖它的列（如 均价线 → 回踩拐头）
+    // 删加工列：cascade=true 时连带删掉依赖它的列
     deleteColumn(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
       if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
@@ -5767,7 +5783,7 @@ export function apply(ctx, config) {
       }
       return state
     },
-    // 改某一列的加工参数（回踩拐头：走低根数 / 贴近度）并重算
+    // 改某一列的加工参数（如走低根数 / 贴近度）并重算
     updateCalcParams(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
       const out = str(payload?.out).trim()
@@ -5877,7 +5893,7 @@ export function apply(ctx, config) {
         throw bad('文件列数变了（原来 ' + expectCols + ' 列，现在 ' + table.header.length + ' 列），先别同步，核对一下表头')
       }
       rebuildRowsFromTable(current, table)
-      // 同步会重建行，加工列（均价线/回踩拐头…）按记录自动重算
+      // 同步会重建行，加工列按记录自动重算
       const { done, errors } = recomputeAppliedColumns(current)
       dbSaveDataset(current)
       state.datasets = dbLoadDatasets()
@@ -6184,7 +6200,9 @@ export function apply(ctx, config) {
         theory.positionsFields = state.positionsFields || []
         theory.dataFolder = dataFolder
         theory.dbFile = dbFile
-        send(res, 200, { ok: true, dataDir, theory: publicTheory(theory) })
+        const pubState = publicTheory(theory)
+        pubState.localTemplates = loadLocalTemplates()
+        send(res, 200, { ok: true, dataDir, theory: pubState })
         return
       }
       if (req.method === 'POST' && suffix === '/action') {
@@ -6197,7 +6215,9 @@ export function apply(ctx, config) {
         theory.positionsFields = state.positionsFields || []
         theory.eval27 = eval27FromStandards(theory.standards)
         persistTheory(Object.assign({}, theory, { datasets: [], dbInfo: null, lastQuery: null, lastScan: null, lastImport: null, lastSync: null, lastWindow: null, lastHistoryFix: null, lastBenchmark: null, lastRunDetail: null, positionsFields: [], dataFolder: '', aiDraft: null, netProbe: null, dataset: null, parsedConditions: null }))
-        send(res, 200, { ok: true, theory: publicTheory(theory) })
+        const pubAfter = publicTheory(theory)
+        pubAfter.localTemplates = loadLocalTemplates()
+        send(res, 200, { ok: true, theory: pubAfter })
         return
       }
       send(res, 404, { ok: false, error: 'not found' })
