@@ -33,7 +33,16 @@ const POSITIONS_LOCKED = '「持仓」表由持仓成本台自动生成：数据
 export const inject = ['webServer', 'llm', 'agentDefaultModel', 'attachments']
 
 // 给测试用（不改运行时行为）
-export const __test = { buildAiPrompt, normalizeOutputSections, tradeTimeOf, evalStockExpr, stockCalcVars }
+export const __test = {
+  buildAiPrompt,
+  buildAiBoardPrompt,
+  parseAiBoardCell,
+  normalizeOutputSections,
+  tradeTimeOf,
+  evalStockExpr,
+  stockCalcVars,
+  setAiFetch: (fn) => { aiFetchOverride = typeof fn === 'function' ? fn : null }
+}
 
 /* ------------------------------------------------------------------ 数据目录 */
 
@@ -1953,6 +1962,80 @@ function computeStandardValue(standards, id, values, seen) {
   return {}
 }
 
+function standardInvolved(standards, std) {
+  const out = []
+  const walk = (s2) => {
+    if (!s2 || out.some((x) => x.id === s2.id)) return
+    out.push(s2)
+    for (const inp of s2.inputs || []) if (inp.type === 'standard' && inp.ref) walk((standards || []).find((x) => x.id === inp.ref))
+  }
+  walk(std)
+  return out
+}
+
+// 字段标准的输入列 → 当前表列（先 inputMap，再 label 精确，再去空格/%/括号/结尾「率」的模糊匹配；「行业」找不到时跳过用默认阈值）
+function standardInputMapping(standards, ds, std) {
+  const involved = standardInvolved(standards, std)
+  const leafLabel = {}
+  for (const s2 of involved) for (const inp of s2.inputs || []) if (inp.type !== 'standard') leafLabel[inp.key] = inp.label || inp.key
+  const fields = ds.fields || []
+  const norm = (v) => String(v === undefined || v === null ? '' : v).replace(/[%％\s（）()]/g, '').replace(/率$/, '')
+  const mapping = {}
+  for (const key of Object.keys(leafLabel)) {
+    const label = leafLabel[key]
+    let fk = str((ds.inputMap || {})[key]).trim()
+    if (fk && !fields.some((f) => f.key === fk)) fk = ''
+    if (!fk) {
+      let hit = fields.find((f) => f.label === label)
+      if (!hit) hit = fields.find((f) => norm(f.label) && norm(f.label) === norm(label))
+      if (hit) fk = hit.key
+    }
+    if (!fk) {
+      if (label === '行业' || key === 'industry') continue
+      throw bad('找不到输入列：' + label + '（先在 ② 快速补列 或导入带这一列的数据）')
+    }
+    mapping[key] = fk
+  }
+  return { involved, mapping }
+}
+
+function validateFieldDraft(standards, std) {
+  if (!std || !std.name) return '字段名称不能为空'
+  if ((standards || []).some((x) => x.name === std.name)) return '已有同名字段：' + std.name + '（换个名字）'
+  if (std.kind === 'band') {
+    const first = (std.inputs || []).find((i) => i.type !== 'standard')
+    if (!first) return '分档字段至少要有一个数值输入列'
+    if (first.key === 'industry' || first.label === '行业') return '分档字段的第一个输入应该是数值列（行业列放后面）'
+    if (!(std.outputs || []).length) return '分档字段至少要有一个输出'
+    if (!(std.outputs || []).some((o) => o.key === 'band')) return '分档字段的输出 key 必须是 band'
+    const eng = std.engine || {}
+    if (eng.mode === 'constant') {
+      const lo = Number(eng.thresholds && eng.thresholds.low)
+      const mid = Number(eng.thresholds && eng.thresholds.mid)
+      if (!Number.isFinite(lo) || !Number.isFinite(mid) || lo > mid) return '阈值需要满足 low <= mid'
+    }
+    return ''
+  }
+  if (std.kind === 'combo') {
+    const refs = (std.inputs || []).filter((i) => i.type === 'standard' && i.ref)
+    if (refs.length < 1) return '组合字段需要引用已有的分档字段'
+    for (const r of refs) {
+      const hit = (standards || []).find((x) => x.id === r.ref)
+      if (!hit || hit.kind !== 'band') return '组合字段引用的分档字段不存在：' + r.ref
+    }
+    for (const k2 of ['volBand', 'turnBand', 'ampBand']) {
+      if (!refs.some((r) => r.key === k2)) return '组合字段输入 key 需要是 volBand / turnBand / ampBand'
+    }
+    if (!((std.engine || {}).combos || []).length) return '组合字段缺少组合规则'
+    if (!(std.outputs || []).length) return '组合字段至少要有一个输出'
+    if ((std.outputs || []).some((o) => !['id', 'meaning', 'value', 'score'].includes(o.key))) return '组合字段输出 key 只能是 id / meaning / value / score'
+    return ''
+  }
+  if (!std.logic && !std.content) return '文本字段需要写清规则/说明'
+  if (!std.output) return '文本字段需要写输出名'
+  return ''
+}
+
 function normalizeConditionList(list, limit) {
   return Array.isArray(list)
     ? list.filter(isObject).map((c) => ({
@@ -1981,6 +2064,18 @@ function normalizeCard(raw) {
   if (!isObject(raw)) return null
   const name = str(raw.name).trim()
   if (!name) return null
+  // 入场情景：多个「情景」，每个情景内部 且/或，任一情景满足就入场
+  const rawEntryGroups = Array.isArray(raw.entryGroups)
+    ? raw.entryGroups.filter(isObject).map((g) => ({
+        logic: str(g.logic) === 'or' ? 'or' : 'and',
+        conditions: normalizeConditionList(g.conditions)
+      })).filter((g) => g.conditions.length).slice(0, 8)
+    : []
+  const legacyEntry = normalizeConditionList(raw.conditions)
+  const entryGroups = rawEntryGroups.length
+    ? rawEntryGroups
+    : (legacyEntry.length ? [{ logic: 'and', conditions: legacyEntry }] : [])
+  const firstEntry = entryGroups[0] || { logic: 'and', conditions: [] }
   // 出场情景：多个「情景」，每个情景内部 且/或，任一情景满足就离场
   const rawExitGroups = Array.isArray(raw.exitGroups)
     ? raw.exitGroups.filter(isObject).map((g) => ({
@@ -2010,7 +2105,8 @@ function normalizeCard(raw) {
           value: str(t.value).trim().slice(0, 30)
         })).filter((t) => t.value).slice(0, 10)
       : [],
-    conditions: normalizeConditionList(raw.conditions),
+    conditions: firstEntry.conditions,
+    entryGroups,
     exitConditions: firstExit.conditions,
     exitGroups,
     filters: normalizeConditionList(raw.filters),
@@ -2217,6 +2313,14 @@ function normalizeAppliedColumns(raw) {
     for (const key of numKeys) {
       const n = Number(s[key])
       if (s[key] !== undefined && s[key] !== '' && Number.isFinite(n)) step[key] = n
+    }
+    if (step.op === 'standard') {
+      step.standardId = str(s.standardId).trim().slice(0, 60)
+      step.outputKey = str(s.outputKey).trim().slice(0, 60)
+      step.outType = str(s.outType).trim().slice(0, 20)
+      step.outOptions = Array.isArray(s.outOptions) ? s.outOptions.map((o) => str(o)).filter(Boolean).slice(0, 30) : []
+      if (isObject(s.mapping)) step.mapping = s.mapping
+      if (Array.isArray(s.standards)) step.standards = s.standards.filter(isObject)
     }
     return step
   }).filter((s) => s.op && s.out).slice(0, 40)
@@ -2470,6 +2574,9 @@ const AI_PERIODS = {
   monthly: { key: 'monthly', label: '月线', kind: 'kline', klt: 103, bars: 36 }
 }
 
+// 图表单独取数可以比 AI 分析多拿一些历史（AI 提示词只放最近 12 根，不增加 token）
+const AI_CHART_BARS = { daily: 250, weekly: 150, monthly: 80 }
+
 const AI_PROMPT_DEFAULTS = {
   minute: '重点分析今天的盘中分时：现价与均价线（VWAP）的位置关系、分时量能变化、RSI(6/12) 是否超买超卖、上午/尾盘的强弱；给出今天剩余时间的观察点和操作建议。',
   daily: '重点分析日线趋势与量价：MA5/10/20/60 的排列、RSI(6/12/24)、MACD、近 20 日支撑压力、换手与量能；给出未来 1-2 周的走势判断和操作建议。',
@@ -2570,6 +2677,64 @@ function normalizeAiStock(raw) {
   }
 }
 
+function normalizeAiBoardSnapshot(raw) {
+  if (!isObject(raw)) return null
+  return {
+    asOf: str(raw.asOf).slice(0, 40),
+    price: aiNumberOrNull(raw.price),
+    changePct: aiNumberOrNull(raw.changePct)
+  }
+}
+
+function normalizeAiBoardCell(raw) {
+  if (!isObject(raw)) return null
+  const failed = raw.failed === true
+  const cell = {
+    conclusion: str(raw.conclusion).trim().slice(0, 12),
+    action: str(raw.action).trim().slice(0, 12),
+    key: str(raw.key).trim().slice(0, 40),
+    failed,
+    at: str(raw.at).slice(0, 40) || new Date().toISOString(),
+    snapshot: normalizeAiBoardSnapshot(raw.snapshot)
+  }
+  const error = str(raw.error).trim().slice(0, 200)
+  if (error) cell.error = error
+  const lastError = str(raw.lastError).trim().slice(0, 200)
+  if (lastError) cell.lastError = lastError
+  if (!cell.conclusion && !cell.action && !cell.key && !cell.failed) return null
+  return cell
+}
+
+function normalizeAiBoard(raw, stocks) {
+  const src = isObject(raw) ? raw : {}
+  const ids = new Set((stocks || []).map((stock) => stock.id))
+  const sel = isObject(src.selection) ? src.selection : {}
+  const stockIds = []
+  for (const item of Array.isArray(sel.stockIds) ? sel.stockIds : []) {
+    const id = str(item).trim()
+    if (!ids.has(id) || stockIds.includes(id)) continue
+    stockIds.push(id)
+  }
+  const periods = []
+  for (const item of Array.isArray(sel.periods) ? sel.periods : []) {
+    const key = str(item).trim()
+    if (!AI_PERIODS[key] || periods.includes(key)) continue
+    periods.push(key)
+  }
+  const cells = {}
+  const srcCells = isObject(src.cells) ? src.cells : {}
+  for (const composite of Object.keys(srcCells)) {
+    const parts = composite.split('|')
+    const stockId = parts[0]
+    const period = parts[1]
+    if (!ids.has(stockId) || !AI_PERIODS[period]) continue
+    const cell = normalizeAiBoardCell(srcCells[composite])
+    if (cell) cells[composite] = cell
+    if (Object.keys(cells).length >= AI_MAX_STOCKS * Object.keys(AI_PERIODS).length) break
+  }
+  return { selection: { stockIds, periods }, cells }
+}
+
 function normalizeAiStore(raw) {
   const src = isObject(raw) ? raw : {}
   const srcPrompts = isObject(src.prompts) ? src.prompts : {}
@@ -2591,10 +2756,18 @@ function normalizeAiStore(raw) {
       if (stocks.length >= AI_MAX_STOCKS) break
     }
   }
-  return { stocks, prompts, outputSections: normalizeOutputSections(src.outputSections) }
+  return {
+    stocks,
+    prompts,
+    outputSections: normalizeOutputSections(src.outputSections),
+    board: normalizeAiBoard(src.board, stocks)
+  }
 }
 
+let aiFetchOverride = null
+
 async function aiFetchJson(url) {
+  if (aiFetchOverride) return aiFetchOverride(url)
   const attempt = () => new Promise((resolve, reject) => {
     const lib = url.startsWith('http:') ? http : https
     const req = lib.get(url, {
@@ -2673,63 +2846,254 @@ async function aiSearchStocks(query) {
   return results
 }
 
+function aiTencentSymbol(stock) {
+  const code = str(stock.code).replace(/\D/g, '')
+  if (!code) return ''
+  const prefix = /^[569]/.test(code) ? 'sh' : (/^[48]/.test(code) ? 'bj' : 'sz')
+  return prefix + code
+}
+
+function aiFetchTextNative(url) {
+  return new Promise((resolve, reject) => {
+    const lib = url.startsWith('http:') ? http : https
+    const req = lib.get(url, {
+      headers: { 'user-agent': 'Mozilla/5.0', referer: 'https://gu.qq.com/', accept: 'application/json' },
+      timeout: AI_TIMEOUT_MS
+    }, (res) => {
+      if (res.statusCode >= 300 && res.statusCode < 400 && res.headers.location) {
+        res.resume()
+        resolve(aiFetchTextNative(new URL(res.headers.location, url).toString()))
+        return
+      }
+      if (res.statusCode !== 200) { res.resume(); reject(new Error('HTTP ' + res.statusCode)); return }
+      let data = ''
+      res.setEncoding('utf8')
+      res.on('data', (chunk) => { data += chunk })
+      res.on('end', () => resolve(data))
+    })
+    req.on('timeout', () => req.destroy(new Error('timeout')))
+    req.on('error', reject)
+  })
+}
+
+// 腾讯日/周/月 K 线：东财 push2his 本机常被 ECONNRESET，作为兜底。
+// row = [日期, 开, 收, 高, 低, 量(手)]；没有成交额/换手，记为 NaN 显示为 —
+async function aiTencentKlineData(stock, period) {
+  const symbol = aiTencentSymbol(stock)
+  if (!symbol) throw new Error('股票代码不合法')
+  const kind = period.key === 'daily' ? 'day' : (period.key === 'weekly' ? 'week' : 'month')
+  const url = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param='
+    + encodeURIComponent(symbol + ',' + kind + ',,,' + period.bars + ',qfq')
+  let json
+  try {
+    json = JSON.parse(await aiFetchTextNative(url))
+  } catch (error) {
+    throw new Error('腾讯行情解析失败：' + (error?.message || error))
+  }
+  const node = json && json.data && json.data[symbol]
+  const rows = node && (node['qfq' + kind] || node[kind])
+  if (!Array.isArray(rows) || !rows.length) {
+    throw new Error('行情接口没有返回数据（可能停牌、代码无效或市场未开盘）')
+  }
+  const bars = []
+  for (const row of rows) {
+    if (!Array.isArray(row)) continue
+    const date = str(row[0]).slice(0, 10)
+    const open = Number(row[1])
+    const close = Number(row[2])
+    const high = Number(row[3])
+    const low = Number(row[4])
+    const volume = Number(row[5])
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(close) || close <= 0) continue
+    bars.push({
+      date, open, close, high, low, volume,
+      amount: NaN, amplitude: NaN, changePct: NaN, change: NaN, turnover: NaN
+    })
+  }
+  if (!bars.length) throw new Error('行情数据解析失败')
+  for (let i = 0; i < bars.length; i++) {
+    const prev = i > 0 ? bars[i - 1].close : null
+    if (prev && prev > 0) {
+      bars[i].change = bars[i].close - prev
+      bars[i].changePct = (bars[i].close / prev - 1) * 100
+      bars[i].amplitude = (bars[i].high - bars[i].low) / prev * 100
+    }
+  }
+  return { name: stock.name, bars }
+}
+
+// 腾讯分时：lines = "HHMM 价 累计量(手) 累计额(元)"
+async function aiTencentTrendsData(stock) {
+  const symbol = aiTencentSymbol(stock)
+  if (!symbol) throw new Error('股票代码不合法')
+  const url = 'https://web.ifzq.gtimg.cn/appstock/app/minute/query?code=' + encodeURIComponent(symbol)
+  let json
+  try {
+    json = JSON.parse(await aiFetchTextNative(url))
+  } catch (error) {
+    throw new Error('腾讯分时解析失败：' + (error?.message || error))
+  }
+  const node = json && json.data && json.data[symbol]
+  const raw = node && node.data && Array.isArray(node.data.data) ? node.data.data : []
+  if (!raw.length) throw new Error('行情接口没有返回分时数据（可能停牌或市场未开盘）')
+  const dateRaw = str(node.data.date)
+  const day = /^\d{8}$/.test(dateRaw)
+    ? dateRaw.slice(0, 4) + '-' + dateRaw.slice(4, 6) + '-' + dateRaw.slice(6, 8)
+    : ''
+  const qt = node.qt && Array.isArray(node.qt[symbol]) ? node.qt[symbol] : []
+  const preClose = Number(qt[4])
+  const points = []
+  let prevVolume = 0
+  let prevAmount = 0
+  for (const line of raw) {
+    const parts = String(line).trim().split(/\s+/)
+    const hhmm = str(parts[0]).padStart(4, '0')
+    if (!/^\d{4}$/.test(hhmm)) continue
+    const price = Number(parts[1])
+    if (!Number.isFinite(price) || price <= 0) continue
+    const cumVolume = Number(parts[2]) || 0
+    const cumAmount = Number(parts[3]) || 0
+    const volume = Math.max(0, cumVolume - prevVolume)
+    const amount = Math.max(0, cumAmount - prevAmount)
+    prevVolume = cumVolume
+    prevAmount = cumAmount
+    points.push({
+      time: (day ? day + ' ' : '') + hhmm.slice(0, 2) + ':' + hhmm.slice(2, 4),
+      open: price,
+      price,
+      high: price,
+      low: price,
+      volume,
+      amount,
+      avg: cumVolume > 0 ? cumAmount / (cumVolume * 100) : price
+    })
+  }
+  if (!points.length) throw new Error('分时数据解析失败')
+  return {
+    name: stock.name,
+    points,
+    preClose: Number.isFinite(preClose) && preClose > 0 ? preClose : points[0].price,
+    decimal: 2
+  }
+}
+
 async function aiKlineData(stock, period) {
   const url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + encodeURIComponent(stock.quoteId)
     + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61'
     + '&klt=' + period.klt + '&fqt=1&end=20500101&lmt=' + period.bars
-  const json = await aiFetchJson(url)
-  const data = json && json.data
-  if (!data || !Array.isArray(data.klines) || !data.klines.length) {
-    throw new Error('行情接口没有返回数据（可能停牌、代码无效或市场未开盘）')
-  }
-  const bars = data.klines.map((line) => {
-    const parts = String(line).split(',')
-    return {
-      date: str(parts[0]).slice(0, 10),
-      open: Number(parts[1]),
-      close: Number(parts[2]),
-      high: Number(parts[3]),
-      low: Number(parts[4]),
-      volume: Number(parts[5]),
-      amount: Number(parts[6]),
-      amplitude: Number(parts[7]),
-      changePct: Number(parts[8]),
-      change: Number(parts[9]),
-      turnover: Number(parts[10])
+  let emError = null
+  try {
+    const json = await aiFetchJson(url)
+    const data = json && json.data
+    if (!data || !Array.isArray(data.klines) || !data.klines.length) {
+      throw new Error('返回为空')
     }
-  }).filter((bar) => Number.isFinite(bar.close))
-  if (!bars.length) throw new Error('行情数据解析失败')
-  return { name: str(data.name), bars }
+    const bars = data.klines.map((line) => {
+      const parts = String(line).split(',')
+      return {
+        date: str(parts[0]).slice(0, 10),
+        open: Number(parts[1]),
+        close: Number(parts[2]),
+        high: Number(parts[3]),
+        low: Number(parts[4]),
+        volume: Number(parts[5]),
+        amount: Number(parts[6]),
+        amplitude: Number(parts[7]),
+        changePct: Number(parts[8]),
+        change: Number(parts[9]),
+        turnover: Number(parts[10])
+      }
+    }).filter((bar) => Number.isFinite(bar.close))
+    if (!bars.length) throw new Error('解析失败')
+    return { name: str(data.name), bars }
+  } catch (error) {
+    emError = error
+  }
+  try {
+    return await aiTencentKlineData(stock, period)
+  } catch (fallbackError) {
+    throw new Error('行情接口失败（东方财富：' + (emError?.message || emError) + '；腾讯：' + (fallbackError?.message || fallbackError) + '）')
+  }
 }
 
 async function aiTrendsData(stock) {
   const url = 'https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=' + encodeURIComponent(stock.quoteId)
     + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13'
     + '&fields2=f51,f52,f53,f54,f55,f56,f57,f58&ndays=1&iscr=0'
-  const json = await aiFetchJson(url)
-  const data = json && json.data
-  if (!data || !Array.isArray(data.trends) || !data.trends.length) {
-    throw new Error('行情接口没有返回分时数据（可能停牌或市场未开盘）')
-  }
-  const points = data.trends.map((line) => {
-    const parts = String(line).split(',')
-    return {
-      time: str(parts[0]).slice(0, 16),
-      open: Number(parts[1]),
-      price: Number(parts[2]),
-      high: Number(parts[3]),
-      low: Number(parts[4]),
-      volume: Number(parts[5]),
-      amount: Number(parts[6]),
-      avg: Number(parts[7])
+  let emError = null
+  try {
+    const json = await aiFetchJson(url)
+    const data = json && json.data
+    if (!data || !Array.isArray(data.trends) || !data.trends.length) {
+      throw new Error('返回为空')
     }
-  }).filter((point) => Number.isFinite(point.price))
-  if (!points.length) throw new Error('分时数据解析失败')
+    const points = data.trends.map((line) => {
+      const parts = String(line).split(',')
+      return {
+        time: str(parts[0]).slice(0, 16),
+        open: Number(parts[1]),
+        price: Number(parts[2]),
+        high: Number(parts[3]),
+        low: Number(parts[4]),
+        volume: Number(parts[5]),
+        amount: Number(parts[6]),
+        avg: Number(parts[7])
+      }
+    }).filter((point) => Number.isFinite(point.price))
+    if (!points.length) throw new Error('分时数据解析失败')
+    return {
+      name: str(data.name),
+      points,
+      preClose: Number(data.preClose),
+      decimal: Number(data.decimal)
+    }
+  } catch (error) {
+    emError = error
+  }
+  try {
+    return await aiTencentTrendsData(stock)
+  } catch (fallbackError) {
+    throw new Error('分时行情失败（东方财富：' + (emError?.message || emError) + '；腾讯：' + (fallbackError?.message || fallbackError) + '）')
+  }
+}
+
+async function aiChartData(stock, periodKey) {
+  const period = AI_PERIODS[periodKey]
+  if (period.kind === 'minute') {
+    const data = await aiTrendsData(stock)
+    const points = data.points.map((point) => ({
+      t: point.time,
+      p: point.price,
+      avg: point.avg,
+      v: point.volume
+    }))
+    return {
+      period: periodKey,
+      label: period.label,
+      name: data.name || stock.name,
+      code: stock.code,
+      asOf: points.length ? points[points.length - 1].t : '',
+      preClose: Number.isFinite(data.preClose) ? data.preClose : null,
+      points
+    }
+  }
+  const limit = AI_CHART_BARS[periodKey] || period.bars
+  const data = await aiKlineData(stock, Object.assign({}, period, { bars: limit }))
+  const bars = data.bars.map((bar) => ({
+    t: bar.date,
+    o: bar.open,
+    h: bar.high,
+    l: bar.low,
+    c: bar.close,
+    v: bar.volume
+  }))
   return {
-    name: str(data.name),
-    points,
-    preClose: Number(data.preClose),
-    decimal: Number(data.decimal)
+    period: periodKey,
+    label: period.label,
+    name: data.name || stock.name,
+    code: stock.code,
+    asOf: bars.length ? bars[bars.length - 1].t : '',
+    bars
   }
 }
 
@@ -2951,6 +3315,64 @@ function buildAiPrompt(stock, period, analysis, template, extra, sections) {
     '严格按下面的顺序写，每项单独一段，格式是「标题：内容」：',
     steps.join('\n')
   ].join('\n')
+}
+
+// 对比矩阵：只要关键字，不要完整分析（省 token），输出 JSON 再解析
+function buildAiBoardPrompt(stock, period, analysis, template) {
+  const focus = str(template).trim()
+  return [
+    '你是 A 股技术分析助手。只根据下面给出的行情数据，给一个最简短的结论，不要分析过程。',
+    '',
+    '【股票】' + stock.name + '（' + stock.code + (stock.market ? ' · ' + stock.market : '') + '）',
+    '【周期】' + period.label + '（数据截至 ' + analysis.snapshot.asOf + '，来源：东方财富公开行情）',
+    '',
+    analysis.block,
+    '',
+    focus ? '【用户关注点】' + aiTemplateText(focus, stock, period).slice(0, 400) : '【用户关注点】无，按周期常规重点判断',
+    '',
+    '【输出格式】只输出一个 JSON 对象，不要代码块、不要解释：',
+    '{"conclusion":"偏多|偏空|震荡","action":"持有|加仓|减仓|观望|止损","key":"1-2 个关键数字，如 支撑1487/压力1535 或 RSI6 28"}',
+    'conclusion 只能是 偏多 / 偏空 / 震荡；action 只能是 持有 / 加仓 / 减仓 / 观望 / 止损；key 不超过 24 个字。'
+  ].join('\n')
+}
+
+function parseAiBoardCell(raw) {
+  const source = String(raw || '').trim()
+  const cleaned = source.replace(/^```(?:json)?\s*/i, '').replace(/```$/i, '').trim()
+  let obj = null
+  try {
+    obj = JSON.parse(cleaned)
+  } catch {
+    const hit = /\{[\s\S]*\}/.exec(cleaned)
+    if (hit) {
+      try { obj = JSON.parse(hit[0]) } catch { /* ignore */ }
+    }
+  }
+  const pick = (keys) => {
+    if (!isObject(obj)) return ''
+    for (const key of keys) {
+      if (typeof obj[key] === 'string' && obj[key].trim()) return obj[key].trim()
+    }
+    return ''
+  }
+  let conclusion = pick(['conclusion', '结论', '判定', '方向'])
+  let action = pick(['action', '操作', '操作建议', '建议'])
+  let key = pick(['key', '关键', '关键数字', '关键位'])
+  if (!conclusion && !action && !key) {
+    const grab = (re) => {
+      const hit = re.exec(cleaned)
+      return hit ? hit[1].trim() : ''
+    }
+    conclusion = grab(/结论[:：]\s*([^\n;；,，]{1,16})/)
+    action = grab(/操作(?:建议)?[:：]\s*([^\n;；,，]{1,16})/)
+    key = grab(/关键(?:数字|位)?[:：]\s*([^\n]{1,40})/)
+    if (!conclusion && !action && !key) key = cleaned.replace(/\s+/g, ' ').slice(0, 40)
+  }
+  return {
+    conclusion: conclusion.slice(0, 12),
+    action: action.slice(0, 12),
+    key: key.slice(0, 40)
+  }
 }
 
 function buildAiFollowPrompt(stock, snapshot, transcript, text) {
@@ -3589,6 +4011,14 @@ export function apply(ctx, config) {
         description: str(t.description).slice(0, 500),
         desc: str(t.desc).slice(0, 1000),
         formula: str(t.formula).slice(0, 1000),
+        tag: str(t.tag).slice(0, 60),
+        version: Math.max(1, Math.round(num(t.version, 1))),
+        effectiveFrom: str(t.effectiveFrom).slice(0, 20),
+        source: isObject(t.source)
+          ? { mode: str(t.source.mode) || 'manual', note: str(t.source.note).slice(0, 300), updatedAt: str(t.source.updatedAt) }
+          : { mode: 'manual', note: '', updatedAt: '' },
+        content: str(t.content).slice(0, 2000),
+        note: str(t.note).slice(0, 500),
         steps: Array.isArray(t.steps) ? t.steps.filter(isObject) : []
       })).filter((t) => t.name && t.steps.length).slice(0, 50)
     } catch { return [] }
@@ -3741,7 +4171,7 @@ export function apply(ctx, config) {
     try { dbRead.close() } catch { /* ignore */ }
   })
 
-  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback', 'belowvwap']
+  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback', 'belowvwap', 'standard']
 
   function findFieldByLabel(dataset, label) {
     const key = str(label).trim()
@@ -4068,6 +4498,24 @@ export function apply(ctx, config) {
           rows[i].values[outField] = out
         }
         added.push(str(step.out) || '量均')
+      } else if (op === 'standard') {
+        const outLabel = str(step.out)
+        if (!outLabel) throw bad('字段标准缺少输出列名')
+        let outField = (dataset.fields || []).find((f) => f.label === outLabel)
+        if (!outField) {
+          const key = 'calc-' + Date.now().toString(36) + '-' + Math.random().toString(36).slice(2, 5)
+          outField = { key, label: outLabel.slice(0, 40), type: str(step.outType) || 'text', unit: '', options: Array.isArray(step.outOptions) ? step.outOptions : [] }
+          dataset.fields = (dataset.fields || []).concat([outField])
+        }
+        const stds = Array.isArray(step.standards) ? step.standards : []
+        const mapping = isObject(step.mapping) ? step.mapping : {}
+        for (const row of rows) {
+          const values = {}
+          for (const k of Object.keys(mapping)) values[k] = row.values[mapping[k]]
+          const result = computeStandardValue(stds, str(step.standardId), values)
+          row.values[outField.key] = result[step.outputKey] === undefined ? undefined : result[step.outputKey]
+        }
+        added.push(outLabel)
       }
     }
     return added
@@ -4179,6 +4627,10 @@ export function apply(ctx, config) {
     }
     if (op === 'timefix') {
       return { desc: '按固定' + num(s.period, 1) + '分钟周期给每根 K 线补出 HH:MM', formula: '第 k 根 = 09:30 + k×' + num(s.period, 1) + ' 分钟（跳过午休）' }
+    }
+    if (op === 'standard') {
+      const std2 = (s.standards || []).find((x) => x.id === s.standardId) || {}
+      return { desc: '由字段标准「' + (str(std2.name) || '字段标准') + '」按行计算', formula: '字段标准「' + (str(std2.name) || '字段标准') + '」的输出' }
     }
     return { desc: '', formula: '' }
   }
@@ -4409,11 +4861,19 @@ export function apply(ctx, config) {
         refField: refField ? (labelToKey.get(refField) || refField) : ''
       })
     }).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
-    const openConds = resolveConds(openCard.conditions)
+    const openRawGroups = Array.isArray(openCard.entryGroups) && openCard.entryGroups.length
+      ? openCard.entryGroups
+      : (Array.isArray(openCard.conditions) && openCard.conditions.length ? [{ logic: 'and', conditions: openCard.conditions }] : [])
+    const openGroups = openRawGroups.map((g) => ({
+      logic: g.logic === 'or' ? 'or' : 'and',
+      rawCount: (g.conditions || []).length,
+      conditions: resolveConds(g.conditions || [])
+    }))
+    const openConds = openGroups.length ? openGroups[0].conditions : []
     const closeConds = resolveConds(closeCard.conditions)
-    if (!openConds.length) throw bad('开仓卡没有结构化条件')
+    if (!openGroups.some((g) => g.conditions.length)) throw bad('开仓卡没有结构化条件')
     if (!closeConds.length) throw bad('平仓卡没有结构化条件')
-    if (openConds.length !== (openCard.conditions || []).length) throw bad('开仓卡有条件列不在表里')
+    if (openGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('开仓卡有条件列不在表里')
     if (closeConds.length !== (closeCard.conditions || []).length) throw bad('平仓卡有条件列不在表里')
 
     const priceField = str(payload?.priceField)
@@ -4485,7 +4945,13 @@ export function apply(ctx, config) {
     const trades = []
     let i = 0
     while (i < scoped.length - 2 && trades.length < 2000) {
-      if (!match(scoped[i], openConds)) { i += 1; continue }
+      let openGi = -1
+      for (let gi = 0; gi < openGroups.length; gi += 1) {
+        const g = openGroups[gi]
+        if (!g.conditions.length) continue
+        if (g.logic === 'or' ? g.conditions.some((c) => match(scoped[i], [c])) : match(scoped[i], g.conditions)) { openGi = gi; break }
+      }
+      if (openGi < 0) { i += 1; continue }
       const sameBar = payload && payload.entryMode === 'same'
       const entryIdx = sameBar ? i : i + 1
       if (entryIdx >= scoped.length) break
@@ -4547,6 +5013,9 @@ export function apply(ctx, config) {
         bars: exitIdx - entryIdx,
         ret: Math.round(((Math.max(0, exitPrice - slip) * (1 - feeSide)) / entryCost - 1) * 1000000) / 1000000,
         grossRet: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000,
+        entryGroup: openGi + 1,
+        entryDetail: '入场情景 ' + (openGi + 1) + '（' + (openGroups[openGi].logic === 'or' ? '或' : '且') + '）',
+        exitGroup: 0,
         reason: pairReason,
         reasonDetail: pairReasonDetail
       })
@@ -4630,7 +5099,16 @@ export function apply(ctx, config) {
       })
     }).filter((c) => (fieldKeys.has(c.field) || c.field === '持仓涨幅' || c.field === '持仓跌幅' || c.field === '现价' || c.field === '成本价' || c.field === '持仓成本')
       && (!c.refField || fieldKeys.has(c.refField) || c.refField === '持仓涨幅' || c.refField === '持仓跌幅' || c.refField === '现价' || c.refField === '成本价' || c.refField === '持仓成本'))
-    const entry = resolve(card.conditions)
+    const rawEntryGroups = Array.isArray(card.entryGroups) && card.entryGroups.length
+      ? card.entryGroups
+      : (Array.isArray(card.conditions) && card.conditions.length ? [{ logic: 'and', conditions: card.conditions }] : [])
+    const entryGroups = rawEntryGroups.map((g) => ({
+      logic: g.logic === 'or' ? 'or' : 'and',
+      rawCount: (g.conditions || []).length,
+      conditions: resolve(g.conditions || [])
+    }))
+    const entry = entryGroups.length ? entryGroups[0].conditions : []
+    const anyEntry = entryGroups.some((g) => g.conditions.length)
     const rawExitGroups = Array.isArray(card.exitGroups) && card.exitGroups.length
       ? card.exitGroups
       : (Array.isArray(card.exitConditions) && card.exitConditions.length
@@ -4646,14 +5124,17 @@ export function apply(ctx, config) {
     const filters = resolve(card.filters)
     const stopC = resolve(card.stopConditions)
     const isSellCard = card.action === 'sell'
-    if (!entry.length && !anyExit) throw bad('这张卡还没有入场/出场信号，只有过滤不能回测')
-    if (entry.length !== (card.conditions || []).length) throw bad('入场条件有列不在表里')
+    if (!anyEntry && !anyExit) throw bad('这张卡还没有入场/出场信号，只有过滤不能回测')
+    if (entryGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('入场条件有列不在表里')
     if (exitGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('出场条件有列不在表里')
     if (filters.length !== (card.filters || []).length) throw bad('过滤条件有列不在表里')
 
     const priceField = str(payload?.priceField)
     if (!priceField || !fieldKeys.has(priceField)) throw bad('价格列不对')
     const holdDays = Math.max(0, Math.round(num(payload?.holdDays, card.holdDays || 30)))
+    const entryHit = (row) => entryGroups.some((g) => g.conditions.length && (g.logic === 'or'
+      ? g.conditions.some((c) => matchCond(row, c))
+      : g.conditions.every((c) => matchCond(row, c))))
     const timeField = fields.find((f) => /时间/.test(f.label)) || fields.find((f) => /日期/.test(f.label)) || null
     const minuteField = fields.find((f) => /分钟号/.test(f.label)) || null
     const whenOf = (row) => tradeTimeOf(row, timeField, minuteField)
@@ -4729,9 +5210,29 @@ export function apply(ctx, config) {
     let trades = []
     if (!isSellCard && entry.length && anyExit) {
       if (stopC.length !== (card.stopConditions || []).length) throw bad('兜底/止损条件有列不在表里')
+      const keyToLabel = new Map(fields.map((f) => [f.key, f.label]))
+      const condLabel = (c) => {
+        const left = keyToLabel.get(c.field) || c.field
+        const right = c.refField
+          ? (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
+          : String(c.value)
+        return left + ' ' + c.op + ' ' + right
+      }
+      const entryGroupOf = (row) => {
+        for (let gi = 0; gi < entryGroups.length; gi += 1) {
+          const g = entryGroups[gi]
+          if (!g.conditions.length) continue
+          const ok = g.logic === 'or' ? g.conditions.some((c) => matchCond(row, c)) : g.conditions.every((c) => matchCond(row, c))
+          if (ok) return gi
+        }
+        return -1
+      }
+      const entryGroupText = (gi) => '入场情景 ' + (gi + 1) + '（' + (entryGroups[gi].logic === 'or' ? '或' : '且') + '）：' + entryGroups[gi].conditions.map(condLabel).join(entryGroups[gi].logic === 'or' ? ' 或 ' : ' 且 ')
       let i = 0
       while (i < scoped.length - 2 && trades.length < 2000) {
-        if (!matchAll(scoped[i], entry) || !passFilter(scoped[i])) { i += 1; continue }
+        const egi = entryGroupOf(scoped[i])
+        if (egi < 0 || !passFilter(scoped[i])) { i += 1; continue }
+        const entryDetail = entryGroupText(egi)
         const sameBar = payload && payload.entryMode === 'same'
         const entryIdx = sameBar ? i : i + 1
         if (entryIdx >= scoped.length) break
@@ -4754,14 +5255,7 @@ export function apply(ctx, config) {
         let exitAtOpen = false
         let reason = 'maxHold'
         let reasonDetail = ''
-        const keyToLabel = new Map(fields.map((f) => [f.key, f.label]))
-        const condLabel = (c) => {
-          const left = keyToLabel.get(c.field) || c.field
-          const right = c.refField
-            ? (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
-            : String(c.value)
-          return left + ' ' + c.op + ' ' + right
-        }
+        let exitGroup = 0
         for (let j = entryIdx + 1; j <= limit; j += 1) {
           if (stopC.length) {
             const stopHit = stopC.find((c) => matchCond(scoped[j], c, { entry: entryCost }))
@@ -4785,6 +5279,7 @@ export function apply(ctx, config) {
             exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
             exitIdx = Math.min(j + 1, lastIdx, limit)
             reason = 'exit'
+            exitGroup = matchedGroups[0].gi + 1
             reasonDetail = '出场：' + matchedGroups.map((m) => '情景' + (m.gi + 1) + '（' + (m.logic === 'or' ? '或' : '且') + '）：' + m.conditions.map(condLabel).join(m.logic === 'or' ? ' 或 ' : ' 且 ')).join('；')
             break
           }
@@ -4802,13 +5297,13 @@ export function apply(ctx, config) {
         const sellPrice = Math.max(0, exitFill - slip)
         const grossRet = exitFill / entryPrice - 1
         const netRet = (sellPrice * (1 - feeSide)) / entryCost - 1
-        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitFill * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round(netRet * 1000000) / 1000000, grossRet: Math.round(grossRet * 1000000) / 1000000, reason, reasonDetail })
+        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitFill * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round(netRet * 1000000) / 1000000, grossRet: Math.round(grossRet * 1000000) / 1000000, reason, reasonDetail, entryGroup: egi + 1, entryDetail, exitGroup })
         i = exitIdx + 1
       }
       if (!trades.length) throw bad('没有出现完整的配对交易')
       // 入场条件一共命中多少次（不受「持仓中不重复开仓」限制），方便对比 交易笔数
       let entrySignals = 0
-      for (const row of scoped) { if (matchAll(row, entry) && passFilter(row)) entrySignals += 1 }
+      for (const row of scoped) { if (entryHit(row) && passFilter(row)) entrySignals += 1 }
       const rets = trades.map((t) => t.ret)
       const wins = rets.filter((r) => r > 0).length
       const run = {
@@ -4817,7 +5312,7 @@ export function apply(ctx, config) {
         datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-        holdDays, noOvernight, feeSide, slip, exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
+        holdDays, noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
         summary: { rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length, avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets), avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length), stopExits: trades.filter((t) => t.reason === 'stop').length },
         sample: trades.slice(0, 50), trades: trades.slice(0, 2000)
       }
@@ -4832,7 +5327,8 @@ export function apply(ctx, config) {
     const samples = []
     const rets = []
     for (let i = 0; i < scoped.length - 1; i += 1) {
-      if (!matchAll(scoped[i], signalList) || (entry.length && !passFilter(scoped[i]))) continue
+      const singleHit = anyEntry ? entryHit(scoped[i]) : matchAll(scoped[i], exitC)
+      if (!singleHit || (anyEntry && !passFilter(scoped[i]))) continue
       const baseIdx = i
       const j = holdDays === 0 ? scoped.length - 1 : Math.min(scoped.length - 1, i + holdDays)
       if (j <= baseIdx) continue
@@ -4916,6 +5412,38 @@ export function apply(ctx, config) {
       if (!std) throw bad('标准名称不能为空')
       upsertStandard(state, std)
       state.eval27 = eval27FromStandards(state.standards)
+      return state
+    },
+    saveLocalTemplate(state, payload) {
+      const t = isObject(payload?.template) ? payload.template : null
+      if (!t) throw bad('模板内容不对')
+      const name = str(t.name).trim().slice(0, 60)
+      if (!name) throw bad('模板名称不能为空')
+      const steps = Array.isArray(t.steps) ? t.steps.filter(isObject) : []
+      if (!steps.length) throw bad('规则明细不能为空')
+      const clean = {
+        name,
+        description: str(t.description).slice(0, 500),
+        desc: str(t.desc).slice(0, 1000),
+        formula: str(t.formula).slice(0, 1000),
+        tag: str(t.tag).slice(0, 60),
+        version: Math.max(1, Math.round(num(t.version, 1))),
+        effectiveFrom: str(t.effectiveFrom).slice(0, 20),
+        source: isObject(t.source)
+          ? { mode: str(t.source.mode) || 'manual', note: str(t.source.note).slice(0, 300), updatedAt: new Date().toISOString() }
+          : { mode: 'manual', note: '', updatedAt: new Date().toISOString() },
+        content: str(t.content).slice(0, 2000),
+        note: str(t.note).slice(0, 500),
+        steps
+      }
+      let list = []
+      try { const raw = JSON.parse(readFileSync(localTemplatesFile, 'utf8')); if (Array.isArray(raw)) list = raw.filter(isObject) } catch { list = [] }
+      const at = list.findIndex((x) => str(x.name) === name)
+      if (at >= 0) list[at] = Object.assign({}, list[at], clean)
+      else list.push(clean)
+      const tmp = localTemplatesFile + '.tmp'
+      writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8')
+      renameSync(tmp, localTemplatesFile)
       return state
     },
     deleteStandard(state, payload) {
@@ -5590,6 +6118,129 @@ export function apply(ctx, config) {
       state.lastRule = { datasetId: ds.id, added, at: new Date().toISOString() }
       return state
     },
+    previewStandard(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const draft = normalizeStandard(isObject(payload?.standard) ? payload.standard : null)
+      if (!draft) throw bad('字段草稿不对')
+      if (draft.kind === 'text') {
+        state.lastFieldPreview = { ok: false, at: new Date().toISOString(), datasetId: ds.id, standardName: draft.name, message: '文本字段只做说明/定义，不能按行算进表' }
+        return state
+      }
+      const all = (state.standards || []).filter((x) => x.id !== draft.id).concat([draft])
+      let mapping
+      try { mapping = standardInputMapping(all, ds, draft).mapping } catch (error) {
+        state.lastFieldPreview = { ok: false, at: new Date().toISOString(), datasetId: ds.id, standardName: draft.name, message: str(error && error.message ? error.message : error) }
+        return state
+      }
+      const rows = ds.rows || []
+      let computed = 0
+      const counts = {}
+      const samples = []
+      for (const row of rows) {
+        const values = {}
+        for (const k of Object.keys(mapping)) values[k] = row.values[mapping[k]]
+        const result = computeStandardValue(all, draft.id, values)
+        const outs = (draft.outputs || []).filter((o) => result[o.key] !== undefined && result[o.key] !== '')
+        if (!outs.length) continue
+        computed++
+        const firstVal = String(result[outs[0].key])
+        counts[firstVal] = (counts[firstVal] || 0) + 1
+        if (samples.length < 5) {
+          const resultObj = {}
+          for (const o of draft.outputs || []) resultObj[o.key] = result[o.key]
+          samples.push({ date: row.date || '', result: resultObj })
+        }
+      }
+      state.lastFieldPreview = {
+        ok: true, at: new Date().toISOString(), datasetId: ds.id, standardName: draft.name,
+        rows: rows.length, computed, counts, samples
+      }
+      return state
+    },
+    async aiFieldChat(state, payload) {
+      const rawMsgs = Array.isArray(payload?.messages) ? payload.messages.filter(isObject) : []
+      const messages = rawMsgs
+        .map((m) => ({ role: m.role === 'assistant' ? 'assistant' : 'user', text: str(m.text).trim().slice(0, 2000) }))
+        .filter((m) => m.text)
+        .slice(-20)
+      if (!messages.length) throw bad('先说一句你想要什么字段')
+      const datasetId = str(payload?.datasetId).trim()
+      let ds = null
+      try { ds = dbLoadDatasets({ withRows: false }).find((d) => d.id === datasetId) || null } catch { ds = null }
+      const columns = ds ? (ds.fields || []).map((f) => f.label + '(' + f.type + ')') : []
+      const stds = (state.standards || []).map((x) => ({
+        id: x.id, name: x.name, kind: x.kind, tag: x.tag,
+        inputs: (x.inputs || []).map((i) => ({ key: i.key, label: i.label, type: i.type, ref: i.ref || '' })),
+        outputs: (x.outputs || []).map((o) => ({ key: o.key, label: o.label, type: o.type }))
+      }))
+      const draft = isObject(payload?.draft) ? payload.draft : null
+      const prompt = [
+        '你是「持仓成本台」的字段设计助手。用户想创建一个自定义字段（字段标准）。',
+        '重要：现在只是想法讨论阶段，不要声称已经创建/保存/写入；用户在前端点「保存字段」才会真正保存。不要编造表里没有的列。',
+        '现有字段标准引擎只支持三种：',
+        '1) band 分档：一个数值输入列按阈值分 低/中/高。inputs 至少有一个非 standard 输入（如 {"key":"amp","label":"振幅","type":"number"}）；如需按行业用阈值，mode 用 industry 并在 inputs 加 {"key":"industry","label":"行业","type":"enum"}；engine: {"mode":"constant","thresholds":{"low":数字,"mid":数字}} 或 {"mode":"industry","thresholds":{"low":数字,"mid":数字},"industries":[{"name":"默认","low":数字,"mid":数字}]}；outputs 必须有 {"key":"band","label":"输出显示名","type":"enum","options":["低","中","高"]}。',
+        '2) combo 组合：引用已有分档字段（inputs 的三项 key 必须分别是 volBand / turnBand / ampBand，type=standard、ref=已有分档字段 id、refOutput="band"），engine: {"combos":[{"id":1,"vol":"低|中|高","turn":"低|中|高","amp":"低|中|高","meaning":"市场含义","value":"实战价值","score":1}]}；outputs 的 key 只能是 id / meaning / value / score。',
+        '3) text 文本：只能做说明/条件定义，不能按行算进表；output 写输出名，logic 写条件，content 写说明。能落成可计算列时优先用 band/combo。',
+        '如果用户想要的东西现有引擎表达不了（例如任意 AND/OR 条件、脚本、技术指标），要诚实说明目前做不了，并建议最接近的可行方案，不要硬编。',
+        '字段 JSON 结构：{"name":"字段名","tag":"标签","kind":"band|combo|text","inputs":[...],"outputs":[...],"engine":{...},"logic":"","content":"说明","note":""}',
+        '当前表：' + (ds ? ds.name : '（未选择具体表）'),
+        '当前表列：' + (columns.length ? columns.join('、') : '—'),
+        '已有字段标准：' + JSON.stringify(stds),
+        '上一版草稿（用户可能在改它，没有就写 无）：' + (draft ? JSON.stringify(draft) : '无'),
+        '对话：',
+        messages.map((m) => (m.role === 'user' ? '用户：' : '助手：') + m.text).join('\n'),
+        '回复规则：信息不够就先问清楚，draft 填 null；信息够了就给出 draft 并简短说明它算什么、用哪些列、阈值。',
+        '只输出 JSON：{"reply":"给用户看的中文回复","draft":null 或 {字段 JSON}}，不要 Markdown、不要多余文字。'
+      ].join('\n')
+      const result = await askHarnessText(ctx, prompt, { temperature: 0.2 })
+      if (!result.ok) throw bad(result.error || '模型不可用')
+      let parsed = null
+      const match = String(result.text || '').match(/\{[\s\S]*\}/)
+      if (match) { try { parsed = JSON.parse(match[0]) } catch { parsed = null } }
+      const reply = parsed && typeof parsed.reply === 'string' ? parsed.reply.slice(0, 2000) : String(result.text || '').slice(0, 2000)
+      let draftOut = null
+      let warning = ''
+      if (parsed && isObject(parsed.draft)) {
+        const std = normalizeStandard(parsed.draft)
+        if (!std) warning = 'AI 给的字段草稿不完整（缺少名称等）'
+        else {
+          const err = validateFieldDraft(state.standards, std)
+          if (err) warning = err
+          else { std.id = ''; draftOut = std }
+        }
+      }
+      state.lastFieldChat = { at: new Date().toISOString(), datasetId: ds ? ds.id : '', reply, draft: draftOut, warning }
+      return state
+    },
+    applyStandard(state, payload) {
+      const datasetId = str(payload?.datasetId).trim()
+      if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
+      const ds = dbLoadDatasets().find((d) => d.id === datasetId)
+      if (!ds) throw bad('找不到数据集')
+      const std = (state.standards || []).find((x) => x.id === str(payload?.standardId))
+      if (!std) throw bad('找不到字段标准')
+      if (std.kind === 'text') throw bad('文本类字段标准没有可计算的输出')
+      const outputs = Array.isArray(std.outputs) ? std.outputs.filter((o) => o && str(o.key)) : []
+      if (!outputs.length) throw bad('这个字段标准没有输出字段')
+      const { involved, mapping } = standardInputMapping(state.standards, ds, std)
+      const single = outputs.length === 1
+      const steps = outputs.map((o) => ({
+        op: 'standard', standardId: std.id, outputKey: o.key,
+        out: single ? std.name : (std.name + '·' + (o.label || o.key)),
+        outType: o.type === 'number' ? 'number' : (o.type === 'enum' ? 'enum' : 'text'),
+        outOptions: Array.isArray(o.options) ? o.options : [],
+        standards: involved, mapping
+      }))
+      const added = applyRuleToDataset(ds, { logic: JSON.stringify({ steps }) })
+      recordAppliedSteps(ds, steps)
+      tagAppliedMeta(ds)
+      dbSaveDataset(ds)
+      state.datasets = dbLoadDatasets({ withRows: false })
+      state.lastRule = { datasetId: ds.id, added, at: new Date().toISOString() }
+      return state
+    },
     applyRule(state, payload) {
       const datasetId = str(payload?.datasetId).trim()
       if (datasetId === 'ds-positions') throw bad(POSITIONS_LOCKED)
@@ -5911,6 +6562,72 @@ export function apply(ctx, config) {
       state.eval27 = eval27FromStandards(state.standards)
       return state
     },
+    importFieldPackage(state, payload) {
+      const pkg = isObject(payload?.package) ? payload.package : null
+      if (!pkg) throw bad('没有要导入的字段内容')
+      if (pkg.format && pkg.format !== 'dsh-positions-field-package') throw bad('这不是持仓成本台的字段分享文档')
+      const standardsIn = Array.isArray(pkg.standards) ? pkg.standards.filter(isObject) : []
+      const templatesIn = Array.isArray(pkg.localTemplates) ? pkg.localTemplates.filter(isObject) : []
+      if (!standardsIn.length && !templatesIn.length) throw bad('文档里没有字段内容')
+      const added = []
+      const updated = []
+      const skipped = []
+      // id 不存在但同名已存在 → 复用同名那条的 id（包里引用它的字段也要跟着改 ref）
+      const idRemap = {}
+      for (const raw of standardsIn) {
+        const std = normalizeStandard(raw)
+        if (!std) continue
+        if (!(state.standards || []).some((x) => x.id === std.id)) {
+          const sameName = (state.standards || []).find((x) => x.name === std.name)
+          if (sameName) idRemap[std.id] = sameName.id
+        }
+      }
+      for (const raw of standardsIn) {
+        const std = normalizeStandard(raw)
+        if (!std) { skipped.push('字段标准'); continue }
+        if (idRemap[std.id]) std.id = idRemap[std.id]
+        for (const inp of std.inputs || []) if (inp.type === 'standard' && inp.ref && idRemap[inp.ref]) inp.ref = idRemap[inp.ref]
+        const existed = (state.standards || []).some((x) => x.id === std.id)
+        upsertStandard(state, std)
+        if (existed) updated.push(std.name); else added.push(std.name)
+      }
+      state.eval27 = eval27FromStandards(state.standards)
+      const templates = []
+      if (templatesIn.length) {
+        let list = []
+        try { const raw = JSON.parse(readFileSync(localTemplatesFile, 'utf8')); if (Array.isArray(raw)) list = raw.filter(isObject) } catch { list = [] }
+        for (const raw of templatesIn) {
+          const name = str(raw.name).trim().slice(0, 60)
+          const steps = Array.isArray(raw.steps) ? raw.steps.filter(isObject) : []
+          if (!name || !steps.length) { skipped.push('本机模板'); continue }
+          const clean = {
+            name,
+            description: str(raw.description).slice(0, 500),
+            desc: str(raw.desc).slice(0, 1000),
+            formula: str(raw.formula).slice(0, 1000),
+            tag: str(raw.tag).slice(0, 60),
+            version: Math.max(1, Math.round(num(raw.version, 1))),
+            effectiveFrom: str(raw.effectiveFrom).slice(0, 20),
+            source: isObject(raw.source)
+              ? { mode: str(raw.source.mode) || 'manual', note: str(raw.source.note).slice(0, 300), updatedAt: new Date().toISOString() }
+              : { mode: 'manual', note: '', updatedAt: new Date().toISOString() },
+            content: str(raw.content).slice(0, 2000),
+            note: str(raw.note).slice(0, 500),
+            steps
+          }
+          const at = list.findIndex((x) => str(x.name) === name)
+          if (at >= 0) list[at] = Object.assign({}, list[at], clean); else list.push(clean)
+          templates.push(name)
+        }
+        if (templates.length) {
+          const tmp = localTemplatesFile + '.tmp'
+          writeFileSync(tmp, JSON.stringify(list, null, 2), 'utf8')
+          renameSync(tmp, localTemplatesFile)
+        }
+      }
+      state.lastFieldImport = { at: new Date().toISOString(), added, updated, templates, skipped }
+      return state
+    },
     saveStandards(state, payload) {
       const list = Array.isArray(payload?.standards) ? payload.standards.map(normalizeStandard).filter(Boolean) : []
       for (const std of list) {
@@ -6011,6 +6728,16 @@ export function apply(ctx, config) {
       const next = state.stocks.filter((stock) => stock.id !== id)
       if (next.length === state.stocks.length) throw bad('找不到这只股票')
       state.stocks = next
+      if (state.board) {
+        if (state.board.selection) {
+          state.board.selection.stockIds = (state.board.selection.stockIds || []).filter((sid) => sid !== id)
+        }
+        if (isObject(state.board.cells)) {
+          for (const key of Object.keys(state.board.cells)) {
+            if (key.startsWith(id + '|')) delete state.board.cells[key]
+          }
+        }
+      }
       return state
     },
 
@@ -6045,6 +6772,81 @@ export function apply(ctx, config) {
 
     resetOutputSections(state) {
       state.outputSections = AI_OUTPUT_DEFAULTS.map((s) => Object.assign({}, s))
+      return state
+    },
+
+    saveBoardSelection(state, payload) {
+      const valid = new Set(state.stocks.map((stock) => stock.id))
+      const stockIds = []
+      for (const item of Array.isArray(payload?.stockIds) ? payload.stockIds : []) {
+        const id = str(item).trim()
+        if (!valid.has(id) || stockIds.includes(id)) continue
+        stockIds.push(id)
+      }
+      const periods = []
+      for (const item of Array.isArray(payload?.periods) ? payload.periods : []) {
+        const key = str(item).trim()
+        if (!AI_PERIODS[key] || periods.includes(key)) continue
+        periods.push(key)
+      }
+      if (!state.board) state.board = { selection: { stockIds: [], periods: [] }, cells: {} }
+      state.board.selection = { stockIds, periods }
+      return state
+    },
+
+    async analyzeBoardCell(state, payload) {
+      const stock = state.stocks.find((item) => item.id === str(payload?.id).trim())
+      if (!stock) throw bad('找不到这只股票')
+      const periodKey = aiPeriodKey(payload?.period)
+      const period = AI_PERIODS[periodKey]
+      const force = payload?.force === true
+      if (!state.board) state.board = { selection: { stockIds: [], periods: [] }, cells: {} }
+      if (!isObject(state.board.cells)) state.board.cells = {}
+      const key = stock.id + '|' + periodKey
+      const old = state.board.cells[key]
+      // 默认复用缓存：已生成的格子不重复调用模型；「全部重算」才传 force
+      if (!force && old && !old.failed) return state
+      try {
+        const data = period.kind === 'minute'
+          ? await aiTrendsData(stock)
+          : await aiKlineData(stock, period)
+        const analysis = period.kind === 'minute' ? aiMinuteAnalysis(data) : aiKlineAnalysis(period, data)
+        const template = state.prompts[periodKey] || AI_PROMPT_DEFAULTS[periodKey]
+        const result = await askHarnessText(ctx, buildAiBoardPrompt(stock, period, analysis, template), { temperature: 0.2 })
+        if (!result.ok) throw new Error(result.error || '模型不可用')
+        const text = String(result.text || '').trim()
+        if (!text) throw new Error('模型没有返回内容')
+        const parsed = parseAiBoardCell(text)
+        if (!parsed.conclusion && !parsed.action && !parsed.key) throw new Error('模型没有返回关键字')
+        state.board.cells[key] = {
+          conclusion: parsed.conclusion,
+          action: parsed.action,
+          key: parsed.key,
+          failed: false,
+          at: new Date().toISOString(),
+          snapshot: {
+            asOf: analysis.snapshot.asOf,
+            price: analysis.snapshot.price,
+            changePct: analysis.snapshot.changePct
+          }
+        }
+      } catch (error) {
+        const message = String(error?.message || error).slice(0, 200)
+        if (old && !old.failed) {
+          // 重算失败时保留旧关键字，只在格子里挂一个提示
+          state.board.cells[key] = Object.assign({}, old, { lastError: message })
+        } else {
+          state.board.cells[key] = {
+            conclusion: '',
+            action: '',
+            key: '',
+            failed: true,
+            error: message,
+            at: new Date().toISOString(),
+            snapshot: null
+          }
+        }
+      }
       return state
     },
 
@@ -6168,6 +6970,19 @@ export function apply(ctx, config) {
     try {
       if (req.method === 'GET' && (suffix === '/state' || suffix === '/')) {
         send(res, 200, { ok: true, dataDir, ai })
+        return
+      }
+      if (req.method === 'GET' && suffix === '/chart') {
+        const id = str(url.searchParams.get('id')).trim()
+        const stock = ai.stocks.find((item) => item.id === id)
+        if (!stock) { send(res, 404, { ok: false, error: '找不到这只股票' }); return }
+        const periodKey = aiPeriodKey(url.searchParams.get('period'))
+        try {
+          const chart = await aiChartData(stock, periodKey)
+          send(res, 200, { ok: true, chart })
+        } catch (error) {
+          send(res, 200, { ok: false, error: error?.message || '读取K线失败' })
+        }
         return
       }
       if (req.method === 'POST' && suffix === '/action') {

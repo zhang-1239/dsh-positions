@@ -8,6 +8,11 @@ import { apply, __test } from '../index.js'
 const dir = mkdtempSync(join(tmpdir(), 'positions-test-'))
 const routes = []
 const disposers = []
+const llmState = {
+  calls: 0,
+  text: '{"conclusion":"偏多","action":"持有","key":"支撑10.20/压力11.00"}',
+  fail: ''
+}
 const ctx = {
   effect: (fn) => {
     const disposer = fn()
@@ -1456,6 +1461,7 @@ try {
   const sceneDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: sceneRun.body.theory.backtests[0].id } })).body.theory.lastRunDetail
   assert.strictEqual(sceneDetail.trades[0].reason, 'exit', '情景二（或）应触发离场')
   assert.ok(/情景2/.test(sceneDetail.trades[0].reasonDetail || ''), '离场原因应写明情景二：' + sceneDetail.trades[0].reasonDetail)
+  assert.strictEqual(sceneDetail.trades[0].exitGroup, 2, '交易应记录出场情景 2')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-scene' } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: sceneCard.id } })
   console.log('OK 出场情景：情景内 且/或 + 任一情景满足即离场')
@@ -1551,7 +1557,288 @@ try {
   const stored = JSON.parse(readFileSync(join(dir, 'theory.json'), 'utf8'))
   assert.strictEqual(stored.localTemplates, undefined, '本机模板不应写进 theory.json')
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-tpl' } })
+  // 本机模板保存：维度回写 local-templates.json
+  const saveTpl = await post('/theory/action', {
+    type: 'saveLocalTemplate',
+    payload: { template: {
+      name: '回踩拐头', description: '改过的规则摘要', desc: '新一句话', formula: '新公式',
+      tag: '本机', version: 2, effectiveFrom: '2026-12-01',
+      source: { mode: 'manual', note: '来源备注' }, content: '内容说明', note: '备注',
+      steps: [{ op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, prior: 3, out: '回踩拐头' }]
+    } }
+  })
+  assert.strictEqual(saveTpl.status, 200, '保存本机模板应成功：' + JSON.stringify(saveTpl.body && saveTpl.body.error))
+  const tplSaved = JSON.parse(readFileSync(join(dir, 'local-templates.json'), 'utf8'))[0]
+  assert.strictEqual(tplSaved.tag, '本机', '本机模板标签应落盘')
+  assert.strictEqual(tplSaved.version, 2, '本机模板版本应落盘')
+  assert.strictEqual(tplSaved.description, '改过的规则摘要')
+  assert.ok(tplSaved.source && tplSaved.source.updatedAt, '保存时应更新最近更新时间')
+  const afterTplState = await get('/theory/state')
+  assert.strictEqual(afterTplState.body.theory.localTemplates[0].tag, '本机', 'state 应返回新的本机模板维度')
   console.log('OK 本机模板：只从用户数据目录读取，不写进 theory.json（不随插件发布）')
+
+  // 字段分享包导入：字段标准 + 本机模板；重复导入记覆盖
+  const pkg = {
+    format: 'dsh-positions-field-package', version: 1, name: '分享测试',
+    standards: [{
+      id: 'std-share-test', name: '分享测试', kind: 'band',
+      inputs: [{ key: 'amp', label: '振幅', type: 'number' }],
+      outputs: [{ key: 'band', label: '分享测试', type: 'enum', options: ['低', '中', '高'] }],
+      engine: { mode: 'constant', thresholds: { low: 1, mid: 3 } }
+    }],
+    localTemplates: [{
+      name: '分享模板', description: '来自分享', tag: '分享', version: 2,
+      steps: [{ op: 'ma', period: 5, target: '收盘', out: '分享MA5' }]
+    }]
+  }
+  const imp1 = await post('/theory/action', { type: 'importFieldPackage', payload: { package: pkg } })
+  assert.strictEqual(imp1.status, 200, '导入字段包应成功：' + JSON.stringify(imp1.body && imp1.body.error))
+  assert.deepStrictEqual(imp1.body.theory.lastFieldImport.added, ['分享测试'])
+  assert.deepStrictEqual(imp1.body.theory.lastFieldImport.templates, ['分享模板'])
+  const sharedStd = imp1.body.theory.standards.find((x) => x.id === 'std-share-test')
+  assert.ok(sharedStd && sharedStd.name === '分享测试', '导入后应出现该字段标准')
+  assert.ok(imp1.body.theory.localTemplates.some((x) => x.name === '分享模板' && x.tag === '分享'), '导入后应出现该本机模板')
+  const imp2 = await post('/theory/action', { type: 'importFieldPackage', payload: { package: pkg } })
+  assert.deepStrictEqual(imp2.body.theory.lastFieldImport.updated, ['分享测试'])
+  assert.deepStrictEqual(imp2.body.theory.lastFieldImport.added, [], '重复导入不应重复新增')
+  const badPkg = await post('/theory/action', { type: 'importFieldPackage', payload: { package: { format: 'other', standards: [] } } })
+  assert.strictEqual(badPkg.status, 400, '不是字段分享文档应拒绝')
+  await post('/theory/action', { type: 'deleteStandard', payload: { id: 'std-share-test' } })
+  console.log('OK 字段分享导入：字段标准 + 本机模板 / 重复覆盖 / 拒绝异格式')
+
+  // 字段标准：点药丸=把输出列算进当前表（再点覆盖重算，不重复加列）
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: { dataset: {
+      id: 'ds-std-apply', name: '标准算列表',
+      fields: [
+        { key: 'f_amp', label: '振幅', type: 'number' },
+        { key: 'f_ind', label: '行业', type: 'text' }
+      ],
+      rows: [0.5, 3, 5].map((v) => ({ date: '2026-12-01', values: { f_amp: v, f_ind: '默认' } }))
+    } }
+  })
+  const stdApply = await post('/theory/action', { type: 'applyStandard', payload: { datasetId: 'ds-std-apply', standardId: 'std-band-amp' } })
+  assert.strictEqual(stdApply.status, 200, '字段标准算列应成功：' + JSON.stringify(stdApply.body && stdApply.body.error))
+  const stdDs = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-std-apply' } })).body.theory.dataset
+  const ampField = stdDs.fields.find((f) => f.label === '振幅档')
+  assert.ok(ampField, '应生成「振幅档」列：' + JSON.stringify(stdDs.fields.map((f) => f.label)))
+  assert.deepStrictEqual(stdDs.rows.map((r) => r.values[ampField.key]), ['低', '中', '高'], '分档应算对')
+  assert.ok(stdDs.appliedColumns.some((x) => x.op === 'standard' && x.out === '振幅档'), '应记入加工项（可重算/删除）')
+  const stdApply2 = await post('/theory/action', { type: 'applyStandard', payload: { datasetId: 'ds-std-apply', standardId: 'std-band-amp' } })
+  assert.strictEqual(stdApply2.status, 200)
+  const stdDs2 = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-std-apply' } })).body.theory.dataset
+  assert.strictEqual(stdDs2.fields.filter((f) => f.label === '振幅档').length, 1, '重复点击不应重复加列')
+  assert.deepStrictEqual(stdDs2.rows.map((r) => r.values[ampField.key]), ['低', '中', '高'], '重复点击应覆盖重算')
+  const stdRecalc = await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-std-apply' } })
+  assert.strictEqual(stdRecalc.status, 200, '重算加工列应成功')
+  const stdDs3 = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-std-apply' } })).body.theory.dataset
+  assert.deepStrictEqual(stdDs3.rows.map((r) => r.values[ampField.key]), ['低', '中', '高'], '重算加工列后字段标准列应保持')
+  const stdNoInput = await post('/theory/action', { type: 'applyStandard', payload: { datasetId: 'ds-std-apply', standardId: 'std-band-vol' } })
+  assert.strictEqual(stdNoInput.status, 400, '缺输入列时应给出明确错误')
+  assert.ok(String(stdNoInput.body.error).includes('量比'), '错误应指出缺哪一列：' + stdNoInput.body.error)
+  // 字段草稿试算：只读，不写列
+  const pv = await post('/theory/action', {
+    type: 'previewStandard',
+    payload: { datasetId: 'ds-std-apply', standard: {
+      name: '振幅测试', kind: 'band',
+      inputs: [{ key: 'amp', label: '振幅', type: 'number' }, { key: 'industry', label: '行业', type: 'enum' }],
+      outputs: [{ key: 'band', label: '振幅测试', type: 'enum', options: ['低', '中', '高'] }],
+      engine: { mode: 'industry', thresholds: { low: 1, mid: 3 }, industries: [{ name: '默认', low: 2, mid: 4 }] }
+    } }
+  })
+  assert.strictEqual(pv.status, 200, '试算应成功：' + JSON.stringify(pv.body && pv.body.error))
+  assert.strictEqual(pv.body.theory.lastFieldPreview.ok, true)
+  assert.strictEqual(pv.body.theory.lastFieldPreview.computed, 3, '三行都应算出')
+  assert.deepStrictEqual(pv.body.theory.lastFieldPreview.counts, { 低: 1, 中: 1, 高: 1 }, '试算分档计数应正确')
+  const pvDs = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-std-apply' } })).body.theory.dataset
+  assert.ok(!pvDs.fields.some((f) => f.label === '振幅测试'), '试算不应把列写进表')
+  const pvMiss = await post('/theory/action', {
+    type: 'previewStandard',
+    payload: { datasetId: 'ds-std-apply', standard: {
+      name: '缺列测试', kind: 'band',
+      inputs: [{ key: 'vol', label: '量比', type: 'number' }],
+      outputs: [{ key: 'band', label: '缺列测试', type: 'enum', options: ['低', '中', '高'] }],
+      engine: { mode: 'constant', thresholds: { low: 1, mid: 3 } }
+    } }
+  })
+  assert.strictEqual(pvMiss.body.theory.lastFieldPreview.ok, false, '缺输入列应返回失败说明')
+  assert.ok(String(pvMiss.body.theory.lastFieldPreview.message).includes('量比'), '应指出缺哪列')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-std-apply' } })
+  console.log('OK 字段标准算列：点名称把输出列算进表 / 覆盖重算 / 缺输入列提示')
+
+  // 入场情景：每个情景内部 且/或，任一情景满足就入场
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-entry', name: '入场情景表',
+        fields: [
+          { key: 'e2_time', label: '时间', type: 'text' },
+          { key: 'e2_close', label: '收盘', type: 'number' }
+        ],
+        rows: [10, 11, 12, 13, 14].map((v, i) => ({
+          date: '2026-11-11',
+          values: { e2_time: '2026-11-11 09:3' + i, e2_close: v }
+        }))
+      }
+    }
+  })
+  const entryCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '入场情景测试卡', action: 'wait',
+        entryGroups: [
+          { logic: 'and', conditions: [{ field: '收盘', op: '>', value: 999 }, { field: '收盘', op: '>', value: 0 }] },
+          { logic: 'or', conditions: [{ field: '收盘', op: '>', value: 999 }, { field: '收盘', op: '>', value: 11 }] }
+        ],
+        exitConditions: [{ field: '收盘', op: '>', value: 999 }],
+        stopConditions: []
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '入场情景测试卡')
+  assert.strictEqual(entryCard.entryGroups.length, 2, '应存下两个入场情景')
+  assert.strictEqual(entryCard.conditions.length, 2, 'conditions 同步为第一个情景')
+  const entryRun = await post('/theory/action', { type: 'runBacktest', payload: { cardId: entryCard.id, datasetId: 'ds-entry', priceField: 'e2_close', holdDays: 0 } })
+  assert.strictEqual(entryRun.status, 200, '入场情景卡应能回测：' + JSON.stringify(entryRun.body && entryRun.body.error))
+  const entryRunRec = entryRun.body.theory.backtests[0]
+  assert.strictEqual(entryRunRec.entryGroups.length, 2, '回测记录应记下入场情景')
+  const entryDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: entryRunRec.id } })).body.theory.lastRunDetail
+  assert.ok(entryDetail.trades.length >= 1, '第二情景（或）应触发入场')
+  assert.strictEqual(entryDetail.trades[0].entryGroup, 2, '交易应记录入场情景 2')
+  assert.ok(/入场情景 2/.test(entryDetail.trades[0].entryDetail || ''), 'entryDetail 应写明入场情景：' + entryDetail.trades[0].entryDetail)
+  assert.strictEqual(entryDetail.trades[0].exitGroup, 0, '强制离场没有出场情景')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-entry' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: entryCard.id } })
+  console.log('OK 入场情景：情景内 且/或 + 任一情景满足即入场')
+
+  // ===== AI 对比面板：多股票 × 多周期关键字 / 缓存 / 失败保留旧结果 =====
+  try {
+    ctx.llm = {
+      stream: async () => {
+        llmState.calls++
+        if (llmState.fail) throw new Error(llmState.fail)
+        return { text: llmState.text }
+      }
+    }
+    ctx.agentDefaultModel = { currentSelection: () => ({ provider: 'test-provider', model: 'test-model' }) }
+    const bars = []
+    for (let i = 0; i < 70; i++) {
+      const date = new Date(Date.UTC(2026, 0, 1 + i)).toISOString().slice(0, 10)
+      const close = 10 + i * 0.1
+      bars.push([date, (close - 0.05).toFixed(2), close.toFixed(2), (close + 0.1).toFixed(2),
+        (close - 0.1).toFixed(2), String(1000 + i), '0', '1.5', '1.0', '0.1', '0.5'].join(','))
+    }
+    const trends = Array.from({ length: 30 }, (_, i) => {
+      const price = (10 + Math.sin(i / 4) * 0.05).toFixed(2)
+      return ['2026-12-08 09:' + String(30 + i).padStart(2, '0'), price, price, price, price, '100', '100000', '10.02'].join(',')
+    })
+    let lastKlineUrl = ''
+    __test.setAiFetch(async (url) => {
+      const target = String(url)
+      if (target.includes('/kline/get')) {
+        lastKlineUrl = target
+        return { data: { name: '测试股', klines: bars } }
+      }
+      if (target.includes('/trends2/get')) return { data: { name: '测试股', preClose: 10, decimal: 2, trends } }
+      if (target.includes('searchapi.eastmoney.com')) {
+        return {
+          QuotationCodeTable: {
+            Data: [{ Code: '600000', Name: '测试浦发', QuoteID: '1.600000', SecurityTypeName: '沪A', Classify: 'AStock' }]
+          }
+        }
+      }
+      throw new Error('测试没有 stub 这个地址：' + target)
+    })
+
+    // 解析器容错：纯 JSON / 代码块 / 标题格式
+    assert.strictEqual(__test.parseAiBoardCell('{"conclusion":"偏空","action":"减仓","key":"压力11"}').action, '减仓')
+    assert.strictEqual(__test.parseAiBoardCell('```json\n{"conclusion":"震荡","action":"观望","key":"RSI6 50"}\n```').conclusion, '震荡')
+    assert.ok(__test.parseAiBoardCell('结论：偏多\n操作：持有\n关键数字：支撑10').conclusion.includes('偏多'))
+    assert.ok(__test.buildAiBoardPrompt(
+      { name: '测试', code: '600000', market: '沪A' },
+      { label: '日线', kind: 'day' },
+      { snapshot: { asOf: '2026-12-08' }, block: '【数据】' }
+    ).includes('只输出一个 JSON 对象'))
+
+    const boardAdded = await post('/ai/action', { type: 'addStock', payload: { code: '600000', name: '测试浦发', quoteId: '1.600000', market: '沪A' } })
+    assert.strictEqual(boardAdded.status, 200)
+    const boardStockId = boardAdded.body.ai.stocks[0].id
+    assert.ok(boardAdded.body.ai.board && Array.isArray(boardAdded.body.ai.board.selection.stockIds), 'ai 应带 board 结构')
+    const boardSel = await post('/ai/action', {
+      type: 'saveBoardSelection',
+      payload: { stockIds: [boardStockId, '不存在'], periods: ['daily', 'minute', 'bad'] }
+    })
+    assert.deepStrictEqual(boardSel.body.ai.board.selection.stockIds, [boardStockId], '无效股票 id 应过滤')
+    assert.deepStrictEqual(boardSel.body.ai.board.selection.periods, ['daily', 'minute'], '无效周期应过滤')
+
+    llmState.calls = 0
+    llmState.text = '{"conclusion":"偏多","action":"持有","key":"支撑10.20/压力11.00"}'
+    const boardDaily = await post('/ai/action', { type: 'analyzeBoardCell', payload: { id: boardStockId, period: 'daily' } })
+    const dailyCell = boardDaily.body.ai.board.cells[boardStockId + '|daily']
+    assert.ok(dailyCell && !dailyCell.failed, '应存下日线关键字')
+    assert.strictEqual(dailyCell.conclusion, '偏多')
+    assert.strictEqual(dailyCell.action, '持有')
+    assert.ok(dailyCell.key.includes('支撑'))
+    assert.ok(dailyCell.at, '应记录生成时间')
+    assert.strictEqual(llmState.calls, 1, '逐格调用一次模型')
+    assert.strictEqual(boardDaily.body.ai.stocks[0].messages.length, 0, '对比面板不写入单股对话记录')
+
+    const boardCached = await post('/ai/action', { type: 'analyzeBoardCell', payload: { id: boardStockId, period: 'daily' } })
+    assert.strictEqual(llmState.calls, 1, '已缓存的格子默认不重复调用模型')
+    assert.ok(boardCached.body.ai.board.cells[boardStockId + '|daily'])
+
+    const boardForced = await post('/ai/action', { type: 'analyzeBoardCell', payload: { id: boardStockId, period: 'daily', force: true } })
+    assert.strictEqual(llmState.calls, 2, '全部重算才再次调用模型')
+    assert.strictEqual(boardForced.status, 200)
+
+    const boardMinute = await post('/ai/action', { type: 'analyzeBoardCell', payload: { id: boardStockId, period: 'minute' } })
+    const minuteCell = boardMinute.body.ai.board.cells[boardStockId + '|minute']
+    assert.ok(minuteCell && !minuteCell.failed, '分时格子应生成')
+    assert.strictEqual(minuteCell.snapshot.asOf, '2026-12-08 09:59')
+
+    // 模型失败：已有格子保留旧关键字 + lastError；没有旧格子则存 failed
+    llmState.calls = 0
+    llmState.fail = '模型超时'
+    const overwritten = await post('/ai/action', { type: 'analyzeBoardCell', payload: { id: boardStockId, period: 'daily', force: true } })
+    const keptCell = overwritten.body.ai.board.cells[boardStockId + '|daily']
+    assert.strictEqual(keptCell.conclusion, '偏多', '重算失败应保留旧结论')
+    assert.ok(keptCell.lastError, '应记录上次失败原因')
+
+    const failedCell = await post('/ai/action', { type: 'analyzeBoardCell', payload: { id: boardStockId, period: 'weekly' } })
+    const weeklyCell = failedCell.body.ai.board.cells[boardStockId + '|weekly']
+    assert.strictEqual(weeklyCell.failed, true, '新格子失败应标 failed')
+    assert.ok(weeklyCell.error.includes('模型超时'))
+    llmState.fail = ''
+    llmState.text = '{"conclusion":"偏多","action":"持有","key":"支撑10.20"}'
+
+    const boardLoaded = await get('/ai/state')
+    assert.ok(boardLoaded.body.ai.board.cells[boardStockId + '|daily'], 'board 应随 ai.json 落盘')
+
+    // K线图接口：日线多取历史、分时给点；不写 ai 状态
+    const chartDaily = await get('/ai/chart?id=' + boardStockId + '&period=daily')
+    assert.strictEqual(chartDaily.status, 200)
+    assert.ok(chartDaily.body.ok, 'K线接口应返回 ok')
+    assert.strictEqual(chartDaily.body.chart.period, 'daily')
+    assert.strictEqual(chartDaily.body.chart.bars.length, 70)
+    assert.ok(lastKlineUrl.includes('lmt=250'), '图表日线应请求 250 根（比 AI 提示词的 120 多）')
+    assert.ok(chartDaily.body.chart.bars[0].o !== undefined && chartDaily.body.chart.bars[0].c !== undefined, 'K线应有 OHLC')
+    const chartMinute = await get('/ai/chart?id=' + boardStockId + '&period=minute')
+    assert.ok(chartMinute.body.ok && chartMinute.body.chart.points.length === 30, '分时图应返回分钟点')
+    assert.strictEqual(chartMinute.body.chart.points[0].avg, 10.02, '分时点应带均价')
+    const chartMissing = await get('/ai/chart?id=没有这个id&period=daily')
+    assert.strictEqual(chartMissing.status, 404, '不存在的股票应 404')
+
+    const boardRemoved = await post('/ai/action', { type: 'removeStock', payload: { id: boardStockId } })
+    assert.ok(!boardRemoved.body.ai.board.selection.stockIds.includes(boardStockId), '删股票应清理选择')
+    assert.ok(!boardRemoved.body.ai.board.cells[boardStockId + '|daily'], '删股票应清理格子')
+    console.log('OK AI 对比面板：多选/筛选/逐格关键字/缓存/全部重算/失败保留旧值/删股清理')
+  } finally {
+    __test.setAiFetch(null)
+    delete ctx.llm
+    delete ctx.agentDefaultModel
+  }
 
 console.log('\nALL PASS')
 } finally {

@@ -164,6 +164,23 @@ globalThis.fetch = async (url, opts = {}) => {
       const ds = body.payload.dataset
       theory.datasets = theory.datasets.filter((d) => d.id !== ds.id).concat([ds])
     }
+    if (body.type === 'aiFieldChat') {
+      theory.lastFieldChat = {
+        at: '2026-12-17T00:00:00.000Z',
+        reply: '好的，先给你一版草稿，你看看阈值要不要改。',
+        draft: {
+          name: '振幅测试', tag: '测试', kind: 'band',
+          inputs: [{ key: 'amp', label: '振幅', type: 'number' }],
+          outputs: [{ key: 'band', label: '振幅测试', type: 'enum', options: ['低', '中', '高'] }],
+          engine: { mode: 'constant', thresholds: { low: 1, mid: 3 }, industries: [] },
+          logic: '', content: '按振幅分档', note: ''
+        },
+        warning: ''
+      }
+    }
+    if (body.type === 'previewStandard') {
+      theory.lastFieldPreview = { ok: true, rows: 3, computed: 2, counts: { 低: 1, 高: 1 }, samples: [{ date: '2026-01-05', result: { band: '低' } }] }
+    }
   }
   return { ok: true, status: 200, json: async () => ({ ok: true, theory }) }
 }
@@ -318,15 +335,48 @@ assert.ok(rulesBtn, '表行应有「处理规则」按钮')
 await rulesBtn.props.onClick()
 tree = await render()
 all = texts(tree).join('\n')
-assert.ok(all.includes('⑤ 字段标准'), '处理规则弹窗里应有字段标准区块')
 assert.ok(all.includes('① 补分钟时间') && all.includes('分钟号'), '① 补时间后面应有「分钟号」按钮')
-assert.ok(all.includes('本机模板') && all.includes('回踩拐头') && all.includes('用这个模板'), '③ 内置模板里应显示本机模板（不随插件发布）')
+assert.ok(all.includes('③ 本地字段') && all.includes('回踩拐头'), '③ 本地字段里应显示本机模板字段（展示方式和字段一样）')
+assert.ok(!all.includes('本机模板') && !all.includes('日内四件套'), '不应再有「内置模板/本机模板」区块')
+const localPill = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('回踩拐头'))
+assert.ok(localPill && String(localPill.props.className).includes('primary'), '还没生成的本机字段应是蓝色（primary），和上面字段一样')
 assert.ok(!all.includes('进阶'), '快速补列不应再有进阶行（已挪到 ①/③）')
-assert.ok(!all.includes('分档标准（可执行）'), '默认收起时不该展开标准列表')
-await clickExact('展开')
+// 字段释义：每个字段都有 类型/标签/版本/被引用/规则来源/最近更新/输入输出/规则摘要/规则明细
+const avgPill = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('均价线'))
+assert.ok(avgPill, '应有均价线字段')
+const gearBtn = findButtonIn(avgPill, '⚙')
+assert.ok(gearBtn, '字段应有 ⚙')
+gearBtn.props.onClick({ stopPropagation() {} })
+tree = await render()
 all = texts(tree).join('\n')
-assert.ok(all.includes('分档标准（可执行）'), '展开后应显示字段标准列表')
-await clickExact('收起')
+assert.ok(all.includes('字段释义 · 均价线'), '应打开字段释义弹窗')
+assert.ok(all.includes('字段维度'), '字段释义里应有字段维度区块')
+assert.ok(all.includes('规则来源') && all.includes('输入字段') && all.includes('输出字段') && all.includes('规则摘要') && all.includes('规则明细'), '字段释义里应有全部维度')
+const closeBtns = []
+walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '关闭' && n.props && n.props.className === 'pos-btn') closeBtns.push(n) })
+assert.ok(closeBtns.length >= 2, '应有字段释义弹窗的关闭按钮')
+closeBtns[closeBtns.length - 1].props.onClick()
+tree = await render()
+// 本机模板的字段维度可编辑（保存回 local-templates.json）
+const localPill2 = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('回踩拐头'))
+assert.ok(localPill2, '应有回踩拐头药丸')
+const localGear = findButtonIn(localPill2, '⚙')
+assert.ok(localGear, '本机字段应有 ⚙')
+localGear.props.onClick({ stopPropagation() {} })
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('字段释义 · 回踩拐头'), '应打开本机字段释义')
+assert.ok(all.includes('字段维度（本机模板，可直接改）'), '本机模板维度应可直接改')
+assert.ok(all.includes('保存本机模板') && all.includes('规则明细'), '应有保存本机模板与规则明细')
+{
+  const cbs2 = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '关闭' && n.props && n.props.className === 'pos-btn') cbs2.push(n) })
+  cbs2[cbs2.length - 1].props.onClick()
+  tree = await render()
+  all = texts(tree).join('\n')
+}
+assert.ok(!all.includes('⑤ 字段标准'), '不应再有 ⑤ 字段标准区块')
+assert.ok(all.includes('振幅档') && all.includes('量比档') && all.includes('27组合评价'), '字段标准应在 ③ 里显示为字段药丸')
 await clickExact('关闭')
 
 const gear = findNode((n) => n.type === 'button' && n.props && n.props.title === '联网设置')
@@ -436,57 +486,30 @@ assert.ok(all.includes('试算'), '应有试算卡')
 assert.ok(!all.includes('规则设置'), '数据库页不应再有规则设置')
 console.log('OK 27 组合评价：数据页只放数据 + 试算')
 
-// 字段标准：已从「字段」子页签挪进「处理规则」弹窗（⑤，展开后可见）
+// 字段标准：药丸形式合并进 ③ 本地字段（点名称=计算/刷新，点⚙=字段释义/编辑）
 const rulesBtn3 = findButton('处理规则')
 assert.ok(rulesBtn3, '表行应有「处理规则」按钮')
 await rulesBtn3.props.onClick()
 tree = await render()
 all = texts(tree).join('\n')
-assert.ok(all.includes('⑤ 字段标准'), '处理规则弹窗里应有字段标准区块')
-await clickExact('展开')
-all = texts(tree).join('\n')
-assert.ok(all.includes('分档标准（可执行）'), '分档标准应显示类型')
-assert.ok(all.includes('组合标准（可执行）'), '组合标准应显示类型')
-assert.ok(all.includes('量比档') && all.includes('换手档') && all.includes('振幅档'), '应有三个分档标准')
-assert.ok(all.includes('27组合评价'), '应有组合标准')
-assert.ok(!all.includes('查看/编辑规则'), '不应再有「查看/编辑规则」链接')
-
-const stdRow = findNode((n) => n.type === 'div' && typeof n.props.onClick === 'function' &&
-  texts(n).join('').includes('27组合评价') && texts(n).join('').includes('输出：'))
-assert.ok(stdRow, '应能点到字段行')
-stdRow.props.onClick()
+assert.ok(all.includes('③ 本地字段'), '应有 ③ 本地字段')
+for (const nm of ['振幅档', '换手档', '量比档', '27组合评价']) assert.ok(all.includes(nm), '③ 里应有字段标准药丸：' + nm)
+const stdPill = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('27组合评价'))
+assert.ok(stdPill, '应有 27组合评价 药丸')
+const stdGear = findButtonIn(stdPill, '⚙')
+assert.ok(stdGear, '药丸右侧应有设置按钮')
+stdGear.props.onClick({ stopPropagation() {} })
 tree = await render()
 all = texts(tree).join('\n')
-assert.ok(all.includes('输入字段'), '详情应写清「输入字段」')
-assert.ok(all.includes('输出字段'), '详情应写清「输出字段」')
-assert.ok(all.includes('规则摘要'), '详情应写清「规则摘要」')
-assert.ok(all.includes('规则来源'), '详情应显示规则来源')
-assert.ok(all.includes('版本'), '详情应显示字段版本')
-assert.ok(all.includes('被引用'), '详情应显示引用关系')
-assert.ok(all.includes('规则明细'), '查看态应显示只读规则明细')
-assert.ok(all.includes('缩量横盘，方向不明'), '只读规则里应有 27 组合含义')
-console.log('OK 字段标准：点行展开详情（输入/输出/规则都有标题，规则只读可见）')
-
-// 字段可编辑：27 组合的含义直接在字段里改
-const stdCard = findNode((n) => n.type === 'div' && String(n.props.className || '') === 'pos-card' &&
-  texts(n).join('').includes('27组合评价') && texts(n).join('').includes('组合标准（可执行）'))
-assert.ok(stdCard, '应找到 27 组合字段卡片')
-const stdEditBtn = findButtonIn(stdCard, '编辑')
-assert.ok(stdEditBtn, '行右侧应有「编辑」')
-stdEditBtn.props.onClick({ stopPropagation() {} })
-tree = await render()
-all = texts(tree).join('\n')
-assert.ok(all.includes('规则（直接改）'), '编辑态应显示可编辑规则')
-assert.ok(all.includes('AI 生成'), '规则区应有 AI 生成')
-assert.ok(all.includes('检索提示词'), '应有生成检索提示词的入口')
-assert.ok(!all.includes('联网获取（未开启）'), '联网获取按钮应移除')
+assert.ok(all.includes('字段释义 · 27组合评价'), '应打开字段释义弹窗')
+assert.ok(all.includes('一句话释义') && all.includes('公式 / 参数'), '字段标准也应走统一的字段释义布局（一句话释义/公式）')
+assert.ok(all.includes('字段维度（字段标准，可直接改）'), '字段标准维度区块应保留')
+assert.ok(all.includes('规则（直接改）'), '字段释义里可直接编辑规则')
+assert.ok(all.includes('AI 生成') && all.includes('检索提示词'), '规则区应有 AI 生成 / 检索提示词')
 assert.ok(all.includes('类型（只读）'), '类型/版本/被引用应标只读')
 assert.ok(all.includes('+ 输入') && all.includes('+ 输出'), '输入/输出字段应可增删')
-assert.ok(all.includes('编辑中'), '编辑态按钮应显示「编辑中」')
-assert.ok(!all.includes('规则明细（只读'), '编辑态不应再重复一份只读规则')
-assert.ok(all.includes('规则来源'), '编辑态应保留规则来源')
-assert.ok(all.includes('市场含义'), '27 组合表应有市场含义列')
-assert.ok(all.includes('色阶'), '应有 27 组合矩阵')
+assert.ok(all.includes('规则来源'), '应显示规则来源')
+assert.ok(all.includes('市场含义') && all.includes('色阶'), '27 组合表应有含义/色阶')
 const meaningInput = findNode((n) => n.type === 'input' && String(n.props.value || '').includes('缩量横盘'))
 assert.ok(meaningInput, '应能编辑 27 组合含义')
 meaningInput.props.onChange({ target: { value: '缩量横盘（改过）' } })
@@ -497,13 +520,18 @@ assert.ok(stdPost.length, '应发 saveStandards')
 const stdBody = JSON.parse(stdPost[stdPost.length - 1].opts.body)
 assert.strictEqual(stdBody.payload.standards[0].id, 'std-27')
 assert.strictEqual(stdBody.payload.standards[0].engine.combos[0].meaning, '缩量横盘（改过）', '27 组合含义应随字段保存')
-console.log('OK 字段可编辑：27 组合含义在字段里改，saveStandards 保存')
-
-// 规则导入：粘贴 JSON → 校验提示 → 应用 → 保存
-const stdCard2 = findNode((n) => n.type === 'div' && String(n.props.className || '') === 'pos-card' &&
-  texts(n).join('').includes('27组合评价') && texts(n).join('').includes('组合标准（可执行）'))
-const editBtn2 = findButtonIn(stdCard2, '编辑')
-editBtn2.props.onClick({ stopPropagation() {} })
+console.log('OK 字段释义可编辑：27 组合含义在弹窗里直接改，saveStandards 保存')
+{
+  const cbs = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '关闭' && n.props && n.props.className === 'pos-btn') cbs.push(n) })
+  assert.ok(cbs.length >= 2, '应有字段释义/处理规则弹窗的关闭按钮')
+  cbs[cbs.length - 1].props.onClick()
+  tree = await render()
+}
+// 再打开 27组合评价 的字段释义，测试规则导入
+const stdPill2 = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('27组合评价'))
+const stdGear2 = findButtonIn(stdPill2, '⚙')
+stdGear2.props.onClick({ stopPropagation() {} })
 tree = await render()
 await click('导入规则')
 const importArea = findNode((n) => n.type === 'textarea' && String(n.props.placeholder || '').includes('粘贴规则 JSON'))
@@ -519,6 +547,138 @@ const impBody = JSON.parse(impPost[impPost.length - 1].opts.body)
 assert.strictEqual(impBody.payload.standards[0].engine.combos[0].meaning, '导入含义')
 assert.strictEqual(impBody.payload.standards[0].source.mode, 'import', '导入后来源应标为 import')
 console.log('OK 规则导入：粘贴 JSON → 校验 → 应用 → 保存（来源标 import）')
+{
+  const cbs = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '关闭' && n.props && n.props.className === 'pos-btn') cbs.push(n) })
+  cbs[cbs.length - 1].props.onClick()
+  tree = await render()
+}
+
+
+// 新建字段：AI 对话（讨论阶段不写数据，点保存才存）
+await clickExact('+ 新建字段')
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('新建字段（AI）'), '应打开 AI 新建字段')
+assert.ok(all.includes('现在只是讨论'), '应说明讨论阶段不写数据')
+const aiInput = findNode((n) => n.type === 'textarea' && String(n.props.placeholder || '').includes('说需求'))
+assert.ok(aiInput, '应有对话输入框')
+aiInput.props.onChange({ target: { value: '量比按行业分档' } })
+tree = await render()
+await click('发送')
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('振幅测试'), '应显示 AI 草稿卡片')
+assert.ok(all.includes('手动编辑') && all.includes('试算') && all.includes('保存字段'), '草稿应有手动编辑/试算/保存')
+{
+  const calcBtns = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '试算') calcBtns.push(n) })
+  assert.ok(calcBtns.length, '应有试算按钮')
+  await calcBtns[calcBtns.length - 1].props.onClick()
+  tree = await render()
+}
+all = texts(tree).join('\n')
+assert.ok(all.includes('试算：3 行'), '应显示试算结果')
+await click('手动编辑')
+const aiJson = findNode((n) => n.type === 'textarea' && String(n.props.value || '').includes('"kind"'))
+assert.ok(aiJson, '应有草稿 JSON 编辑框')
+await click('保存字段')
+tree = await render()
+const aiSave = calls.filter((x) => String(x.url).includes('/theory/action') && x.opts && String(x.opts.body || '').includes('saveStandard'))
+assert.ok(aiSave.length, '保存字段应发 saveStandard')
+all = texts(tree).join('\n')
+assert.ok(!all.includes('新建字段（AI）'), '保存后 AI 弹窗应关闭')
+console.log('OK 新建字段：AI 对话（回复/草稿/试算/手动编辑/确认保存）')
+// 分享字段：生成完整文档（说明 + 可导入 JSON）
+const sharePill = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('27组合评价'))
+const shareGear = findButtonIn(sharePill, '⚙')
+assert.ok(shareGear, '应有设置按钮')
+shareGear.props.onClick({ stopPropagation() {} })
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('分享'), '字段释义里应有分享按钮')
+const shareBtn = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '分享')
+assert.ok(shareBtn, '应有分享按钮')
+await shareBtn.props.onClick()
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('分享字段：27组合评价'), '应打开分享字段弹窗')
+const shareArea = findNode((n) => n.type === 'textarea' && String(n.props.value || '').includes('# 字段分享：27组合评价'))
+assert.ok(shareArea, '分享文档应有人类可读说明')
+const shareDoc = String(shareArea.props.value)
+assert.ok(shareDoc.includes('dsh-positions-field-package'), '分享文档应含可导入 JSON')
+assert.ok(shareDoc.includes('怎么导入'), '分享文档应有导入说明')
+assert.ok(shareDoc.includes('量比档') && shareDoc.includes('换手档'), '组合字段分享应带上引用的分档字段')
+await clickExact('完成')
+{
+  const cbs = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '关闭' && n.props && n.props.className === 'pos-btn') cbs.push(n) })
+  cbs[cbs.length - 1].props.onClick()
+  tree = await render()
+}
+console.log('OK 分享字段：生成 说明+JSON 完整文档（含引用字段）')
+
+// 导入字段规则：粘贴内容 → 预览 → 导入
+await clickExact('导入字段规则')
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('导入字段规则'), '应打开导入字段规则弹窗')
+// 把上面「分享」生成的完整 Markdown 文档原样粘贴进去（模拟用户发给别人、别人粘贴）
+const importArea2 = findNode((n) => n.type === 'textarea' && String(n.props.placeholder || '').includes('也可以把分享文档内容粘到这里'))
+assert.ok(importArea2, '应有粘贴区')
+importArea2.props.onChange({ target: { value: shareDoc } })
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('将导入') && all.includes('27组合评价'), '粘贴分享文档后应能解析并预览字段')
+assert.ok(all.includes('量比档') && all.includes('换手档') && all.includes('振幅档'), '预览应包含引用字段')
+{
+  const impBtns = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '导入') impBtns.push(n) })
+  assert.ok(impBtns.length, '应有导入按钮')
+  await impBtns[impBtns.length - 1].props.onClick()
+  tree = await render()
+}
+const impCall = calls.filter((x) => String(x.url).includes('/theory/action') && x.opts && String(x.opts.body || '').includes('importFieldPackage'))
+assert.ok(impCall.length, '应发 importFieldPackage')
+const impBody2 = JSON.parse(String(impCall[impCall.length - 1].opts.body))
+const impStdNames = (impBody2.payload.package.standards || []).map((x) => x.name)
+assert.ok(impStdNames.includes('27组合评价') && impStdNames.includes('量比档') && impStdNames.includes('换手档') && impStdNames.includes('振幅档'), '导入包应带齐主字段和引用字段：' + impStdNames.join(','))
+all = texts(tree).join('\n')
+assert.ok(!all.includes('选一个字段分享文档'), '导入后弹窗应关闭')
+console.log('OK 导入字段规则：粘贴/选文件 → 预览 → 导入')
+
+// 文本字段标准：点设置直接进编辑（和 振幅档 一样，不需要再点编辑）
+const textPill = findNode((n) => n.type === 'span' && String((n.props && n.props.className) || '').includes('pos-calc') && texts(n).join('').includes('均线多头'))
+assert.ok(textPill, '应有文本字段药丸 均线多头')
+const textGear = findButtonIn(textPill, '⚙')
+assert.ok(textGear, '文本字段应有 ⚙')
+textGear.props.onClick({ stopPropagation() {} })
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('字段释义 · 均线多头'), '应打开文本字段释义')
+assert.ok(all.includes('编辑中'), '文本字段应直接进入编辑态（不用再点编辑）')
+const logicBox = findNode((n) => n.type === 'textarea' && String(n.props.value || '').includes('MA5>MA20'))
+assert.ok(logicBox, '文本字段的逻辑条件应可直接改')
+logicBox.props.onChange({ target: { value: 'MA5>MA30' } })
+tree = await render()
+{
+  const saveBtns = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '保存') saveBtns.push(n) })
+  assert.ok(saveBtns.length, '应有保存按钮')
+  await saveBtns[saveBtns.length - 1].props.onClick()
+  tree = await render()
+}
+const textPost = calls.filter((x) => String(x.url).includes('/theory/action') && x.opts && String(x.opts.body || '').includes('saveStandards'))
+const textBody = JSON.parse(String(textPost[textPost.length - 1].opts.body))
+assert.strictEqual(textBody.payload.standards[0].id, 'std-1')
+assert.strictEqual(textBody.payload.standards[0].logic, 'MA5>MA30', '文本字段逻辑应随保存')
+console.log('OK 文本字段：点设置直接编辑 / 逻辑条件可改 / 保存')
+{
+  const cbs = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '关闭' && n.props && n.props.className === 'pos-btn') cbs.push(n) })
+  cbs[cbs.length - 1].props.onClick()
+  tree = await render()
+}
 
 await clickExact('关闭')
 await clickTheoryTab('策略卡')
@@ -541,5 +701,144 @@ assert.ok(all.includes('信号测试-卖出'), '卖出卡应标「信号测试-�
 assert.ok(all.includes('编辑'), '表格每行应有编辑')
 assert.ok(all.includes('删除'), '表格每行应有删除')
 console.log('OK 策略卡表格：名称/标签/操作')
+
+// AI 分析页：单股 / 对比切换 + 多选股票 + 周期列 + 关键字格子 + token 提示
+{
+  const { AiPage } = mod.__test
+  assert.ok(AiPage, 'client.js 需要导出 __test.AiPage')
+  const aiState = {
+    stocks: [{
+      id: 'ai-1',
+      code: '600000',
+      name: '测试浦发',
+      quoteId: '1.600000',
+      market: '沪A',
+      createdAt: '2026-12-08T09:00:00.000Z',
+      messages: []
+    }],
+    prompts: { minute: '', daily: '', weekly: '', monthly: '' },
+    outputSections: [],
+    board: { selection: { stockIds: [], periods: [] }, cells: {} }
+  }
+  const previousFetchAi = globalThis.fetch
+  globalThis.fetch = async (url, opts) => {
+    const body = opts && opts.body ? JSON.parse(opts.body) : {}
+    if (String(url).includes('/ai/action')) {
+      if (body.type === 'saveBoardSelection') {
+        aiState.board.selection = {
+          stockIds: (body.payload && body.payload.stockIds) || [],
+          periods: (body.payload && body.payload.periods) || []
+        }
+      }
+      if (body.type === 'analyzeBoardCell') {
+        const id = body.payload.id
+        const period = body.payload.period
+        aiState.board.cells[id + '|' + period] = {
+          conclusion: '偏多', action: '持有', key: '支撑10.20',
+          failed: false, at: '2026-12-08T10:00:00.000Z',
+          snapshot: { asOf: '2026-12-08', price: 10.5, changePct: 1.2 }
+        }
+      }
+    }
+    return { ok: true, status: 200, json: async () => ({ ok: true, ai: aiState }) }
+  }
+  const renderAi = async () => {
+    hook.cursor = 0
+    const first = AiPage({})
+    await new Promise((r) => setTimeout(r, 10))
+    hook.cursor = 0
+    return AiPage({})
+  }
+  try {
+    hook.states = []
+    hook.effects = new Set()
+    let aiTree = await renderAi()
+    let aiText = texts(aiTree).join('\n')
+    assert.ok(aiText.includes('单股') && aiText.includes('对比'), 'AI 页应有单股/对比切换')
+    assert.ok(aiText.includes('新增一只股票'), '单股模式应有新增按钮')
+
+    const modeBtn = (function find(node, label) {
+      let hit = null
+      walk(node, (n) => {
+        if (hit || n.type !== 'button') return
+        if (String((n.props && n.props.className) || '').includes('pos-ai-mode') && texts(n).join('').trim() === label) hit = n
+      })
+      return hit
+    })(aiTree, '对比')
+    assert.ok(modeBtn, '找不到对比模式按钮')
+    modeBtn.props.onClick()
+    aiTree = await renderAi()
+    aiText = texts(aiTree).join('\n')
+    assert.ok(aiText.includes('对比面板'), '应进入对比面板')
+    assert.ok(aiText.includes('约 1~2 千 tokens'), '应提示 token 消耗')
+
+    const stockCard = findNodeIn(aiTree, (n) => String((n.props && n.props.className) || '').includes('pos-ai-item'))
+    assert.ok(stockCard, '对比模式左侧应有股票卡片')
+    await stockCard.props.onClick()
+    aiTree = await renderAi()
+
+    const periodBtn = (function find(node) {
+      let hit = null
+      walk(node, (n) => {
+        if (hit || n.type !== 'button') return
+        if (String((n.props && n.props.className) || '').includes('pos-mini') && texts(n).join('').trim() === '日线') hit = n
+      })
+      return hit
+    })(aiTree, '日线')
+    assert.ok(periodBtn, '对比面板应有日线周期按钮')
+    await periodBtn.props.onClick()
+    aiTree = await renderAi()
+    aiText = texts(aiTree).join('\n')
+    assert.ok(aiText.includes('1 只 × 1 个周期 = 1 格'), '应显示选择的格数：' + aiText.slice(0, 400))
+    assert.ok(aiText.includes('股票名称'), '矩阵应有股票名称列')
+    assert.ok(aiText.includes('开始生成'), '应有开始生成按钮')
+
+    aiState.board.cells['ai-1|daily'] = {
+      conclusion: '偏多', action: '持有', key: '支撑10.20',
+      failed: false, at: '2026-12-08T10:00:00.000Z',
+      snapshot: { asOf: '2026-12-08', price: 10.5, changePct: 1.2 }
+    }
+    aiTree = await renderAi()
+    aiText = texts(aiTree).join('\n')
+    assert.ok(aiText.includes('偏多') && aiText.includes('持有') && aiText.includes('支撑10.20'), '格子应显示关键字')
+    assert.ok(aiText.includes('已缓存 1 格'), '应显示缓存数量')
+    console.log('OK AI 对比面板：单股/对比切换 + 勾选股票/周期 + 关键字格子 + token 提示')
+  } finally {
+    globalThis.fetch = previousFetchAi
+    hook.states = []
+    hook.effects = new Set()
+    hook.cursor = 0
+  }
+}
+
+function findNodeIn(node, pred) {
+  let hit = null
+  walk(node, (n) => { if (!hit && pred(n)) hit = n })
+  return hit
+}
+
+// AI 顶部行情图：蜡烛（日/周/月）+ 分时线
+{
+  const { AiChart } = mod.__test
+  assert.ok(AiChart, 'client.js 需要导出 __test.AiChart')
+  const bars = []
+  for (let i = 0; i < 40; i++) {
+    const base = 10 + i * 0.1
+    bars.push({ t: '2026-01-' + String((i % 28) + 1).padStart(2, '0'), o: base, h: base + 0.2, l: base - 0.2, c: base + (i % 2 ? 0.1 : -0.1), v: 1000 + i })
+  }
+  const kTree = AiChart({ chart: { period: 'daily', label: '日线', asOf: '2026-01-28', bars } })
+  const kText = texts(kTree).join('')
+  assert.ok(kText.includes('MA5') && kText.includes('MA20') && kText.includes('共 40 根'), 'K线应画 MA 和根数说明')
+  const kNode = findNodeIn(kTree, (n) => n.type === 'svg')
+  assert.ok(kNode, 'K线应渲染 svg')
+  const minuteChart = AiChart({
+    chart: {
+      period: 'minute', label: '分时', asOf: '2026-12-17 15:00', preClose: 10,
+      points: [{ t: '2026-12-17 09:30', p: 10, avg: 10, v: 100 }, { t: '2026-12-17 09:31', p: 10.1, avg: 10.05, v: 120 }, { t: '2026-12-17 09:32', p: 10.2, avg: 10.1, v: 80 }]
+    }
+  })
+  assert.ok(texts(minuteChart).join('').includes('蓝线 价格') && texts(minuteChart).join('').includes('黄线 均价'), '分时图应有价格/均价线说明')
+  console.log('OK AI K线图：日线蜡烛 + MA5/MA20 + 分时价格/均价线')
+}
 
 console.log('\nCLIENT SMOKE PASS')
