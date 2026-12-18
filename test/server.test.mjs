@@ -1003,6 +1003,59 @@ try {
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-below' } })
   console.log('OK 低于均线根数：连续计数 / 回到线上归零 / 跨日重置')
 
+  // RSI 右侧买点：先跌破，随后连续 N 根站上阈值，且这段时间均价线向上
+  const rsiRows = [
+    ['2026-11-11 09:30', 20, 1.0], ['2026-11-11 09:31', 35, 1.01], ['2026-11-11 09:32', 40, 1.02],
+    ['2026-11-11 09:33', 24, 1.03], ['2026-11-11 09:34', 29, 1.04], ['2026-11-11 09:35', 33, 1.05],
+    ['2026-11-12 09:30', 20, 1.0], ['2026-11-12 09:31', 35, 0.995], ['2026-11-12 09:32', 40, 1.005],
+    ['2026-11-13 09:30', 20, 1.0], ['2026-11-13 09:31', 35, 0.99], ['2026-11-13 09:32', 40, 1.01]
+  ].map(([time, rsi, vwap]) => ({
+    date: time.slice(0, 10),
+    values: { r_time: time, r_rsi: rsi, r_vwap: vwap }
+  }))
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-rsirecover', name: 'RSI收回表',
+        fields: [
+          { key: 'r_time', label: '时间', type: 'text' },
+          { key: 'r_rsi', label: 'RSI6', type: 'number' },
+          { key: 'r_vwap', label: '均价线', type: 'number' },
+          { key: 'calc-r', label: 'RSI右侧买点', type: 'number' }
+        ],
+        rows: rsiRows
+      }
+    }
+  })
+  const rsiApply = await post('/theory/action', {
+    type: 'applyColumn',
+    payload: {
+      datasetId: 'ds-rsirecover', op: 'rsirecover', rsi: 'RSI6', trend: '均价线',
+      lowBound: 25, highBound: 30, confirm: 2, trendMode: 'each', out: 'RSI右侧买点'
+    }
+  })
+  assert.strictEqual(rsiApply.status, 200, 'rsirecover applyColumn 应成功：' + JSON.stringify(rsiApply.body && rsiApply.body.error))
+  const rsiData = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-rsirecover' } })).body.theory.dataset
+  const rsiKey = rsiData.fields.find((f) => f.label === 'RSI右侧买点').key
+  const rsiVals = rsiData.rows.map((r) => Number(r.values[rsiKey]))
+  assert.deepStrictEqual(rsiVals, [0, 0, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0], '逐根抬高模式：只在第三根命中，跨日重置：' + JSON.stringify(rsiVals))
+  const rsiNet = await post('/theory/action', {
+    type: 'updateCalcParams',
+    payload: { datasetId: 'ds-rsirecover', out: 'RSI右侧买点', params: { trendMode: 'net' } }
+  })
+  assert.strictEqual(rsiNet.status, 200, 'updateCalcParams 应成功：' + JSON.stringify(rsiNet.body && rsiNet.body.error))
+  const rsiNetData = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-rsirecover' } })).body.theory.dataset
+  const rsiNetVals = rsiNetData.rows.map((r) => Number(r.values[rsiKey]))
+  assert.deepStrictEqual(rsiNetVals, [0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1], '只看首尾模式：中间回落但末根高于首根也算向上：' + JSON.stringify(rsiNetVals))
+  const rsiStep = (rsiNetData.appliedColumns || []).find((s) => s.out === 'RSI右侧买点')
+  assert.ok(rsiStep && rsiStep.trendMode === 'net', '加工参数应随 appliedColumns 往返保留：' + JSON.stringify(rsiNetData.appliedColumns))
+  await post('/theory/action', { type: 'recomputeColumns', payload: { datasetId: 'ds-rsirecover' } })
+  const rsiAgain = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-rsirecover' } })).body.theory.dataset
+  assert.deepStrictEqual(rsiAgain.rows.map((r) => Number(r.values[rsiKey])), [0, 0, 1, 0, 0, 0, 0, 0, 1, 0, 0, 1], '重算后应仍用「只看首尾」口径')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-rsirecover' } })
+  console.log('OK RSI右侧买点：跌破→连续站上阈值→均价线向上（逐根/首尾两种口径）')
+
   // 策略卡多组标签：先选字段再选值
   const cardTags = await post('/theory/action', {
     type: 'saveCard',
@@ -1324,6 +1377,68 @@ try {
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-dyn' } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-dyn', keepLogs: true } })
   console.log('OK 动态字段：现价 / 成本价 可用于入场和出场条件')
+
+  // 持仓计算类：入场价 / 持有根数 / 持仓最高最低 / 最高浮盈 / 最大浮亏 / 回撤
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-dyn2', name: '持仓计算类表',
+        fields: [
+          { key: 'd2_time', label: '时间', type: 'text' },
+          { key: 'd2_close', label: '收盘', type: 'number' }
+        ],
+        rows: [1, 1.02, 1.05, 1.08, 1.1].map((v, i) => ({
+          date: '2026-11-11',
+          values: { d2_time: '09:3' + i, d2_close: v }
+        }))
+      }
+    }
+  })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: 'card-dyn2', name: '持仓计算类卡', action: 'wait',
+        conditions: [{ field: '现价', op: '>=', value: 1 }],
+        exitConditions: [
+          { field: '持仓最高价', op: '>=', value: '', refField: '入场价', refFactor: 1.05 },
+          { field: '最高浮盈', op: '>=', value: 5 },
+          { field: '持有根数', op: '>=', value: 2 },
+          { field: '持仓最低价', op: '<=', value: '', refField: '入场价', refFactor: 1 },
+          { field: '最大浮亏', op: '<=', value: 0 },
+          { field: '回撤', op: '>=', value: 0 }
+        ]
+      }
+    }
+  })
+  const dyn2Run = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-dyn2', datasetId: 'ds-dyn2', priceField: 'd2_close', holdDays: 10 }
+  })
+  assert.strictEqual(dyn2Run.status, 200, '持仓计算类字段应能回测：' + JSON.stringify(dyn2Run.body && dyn2Run.body.error))
+  const dyn2Detail = (await post('/theory/action', { type: 'getBacktest', payload: { id: dyn2Run.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.strictEqual(dyn2Detail.trades.length, 1, '应产出 1 笔交易')
+  assert.strictEqual(Number(dyn2Detail.trades[0].openPrice), 1.02, '入场价 = 下一根开盘/收盘价')
+  assert.strictEqual(Number(dyn2Detail.trades[0].closePrice), 1.1, '持有根数>=2 且最高浮盈>=5 后下一根离场')
+  const dyn2Summary = dyn2Run.body.theory.backtests[0].summary
+  assert.strictEqual(typeof dyn2Summary.expectancy, 'number', '回测 summary 应带期望值')
+  assert.strictEqual(dyn2Summary.maxDrawdown, 0, '单笔盈利回测最大回撤应为 0')
+  const metrics = __test.metricsFromReturns([0.1, -0.05, -0.02, 0.03])
+  assert.ok(Math.abs(metrics.expectancy - 0.015) < 1e-9, '期望值 = 平均每笔净收益')
+  assert.ok(Math.abs(metrics.profitFactor - 0.13 / 0.07) < 1e-9, '盈利因子 = 总盈利 / 总亏损')
+  assert.ok(Math.abs(metrics.payoff - 0.065 / 0.035) < 1e-9, '盈亏比 = 平均盈利 / 平均亏损')
+  assert.ok(Math.abs(metrics.maxDrawdown - (1 - 1.0241 / 1.1)) < 1e-9, '最大回撤按逐笔复利净值计算')
+  const dyn2RunId = dyn2Run.body.theory.backtests[0].id
+  const renameRes = await post('/theory/action', {
+    type: 'updateBacktest', payload: { id: dyn2RunId, stockValue: ' 三花智控 ' }
+  })
+  assert.strictEqual(renameRes.status, 200, '改股票名称应成功：' + JSON.stringify(renameRes.body && renameRes.body.error))
+  assert.strictEqual(renameRes.body.theory.backtests.find((r) => r.id === dyn2RunId).stockValue, '三花智控', '股票名称应保存并去掉首尾空格')
+  await post('/theory/action', { type: 'deleteBacktest', payload: { id: dyn2RunId } })
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-dyn2' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-dyn2', keepLogs: true } })
+  console.log('OK 持仓计算类 + 回测指标 + 股票改名：期望值 / 盈利因子 / 盈亏比 / 最大回撤 / 历史行股票名称可改')
 
   // 当日清仓（不留隔夜）：回测在入场当天最后一根强制离场
   await post('/theory/action', {

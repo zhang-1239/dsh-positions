@@ -3231,6 +3231,18 @@ window.__ModuleLoader__.load({
       else arr.push(value)
       return arr
     }
+    // 适用时间类别：勾「全天」= 早盘/上午/午后/尾盘全部勾上；四个都勾上时自动带上「全天」
+    const toggleTimeSlot = (list, value) => {
+      const arr = Array.isArray(list) ? list.slice() : []
+      const all = TIME_SLOT_OPTIONS[TIME_SLOT_OPTIONS.length - 1]
+      if (value === all) return arr.includes(all) ? [] : TIME_SLOT_OPTIONS.slice()
+      const at = arr.indexOf(value)
+      if (at >= 0) arr.splice(at, 1)
+      else arr.push(value)
+      const parts = TIME_SLOT_OPTIONS.filter((v) => v !== all)
+      const complete = parts.every((v) => arr.includes(v))
+      return complete ? TIME_SLOT_OPTIONS.slice() : arr.filter((v) => v !== all)
+    }
     const checkRow = (label, options, values, onToggle) => h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' } },
       h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap', minWidth: 92 } }, label),
       options.map((v) => h('label', { key: v, style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' } },
@@ -3535,6 +3547,7 @@ window.__ModuleLoader__.load({
       const [cardOpen, setCardOpen] = useState('')
       const [histOpen, setHistOpen] = useState(false)
       const [histRun, setHistRun] = useState(null)
+      const [btStockEdit, setBtStockEdit] = useState(null)
       const [runFull, setRunFull] = useState(null)
       const [tradeWin, setTradeWin] = useState(null)
       // 处理规则弹窗：删掉的加工列（可恢复）、字段释义弹窗、删依赖列的二次确认
@@ -3543,7 +3556,7 @@ window.__ModuleLoader__.load({
       const [metaStdId, setMetaStdId] = useState('')
       const [metaDraft, setMetaDraft] = useState({ desc: '', formula: '' })
       const [localTplDraft, setLocalTplDraft] = useState(null)
-      const [calcParams, setCalcParams] = useState({ op: '', above: '3', band: '0.002', pierce: '0' })
+      const [calcParams, setCalcParams] = useState({ op: '', above: '3', band: '0.002', pierce: '0', lowBound: '25', highBound: '30', confirm: '2', trendMode: 'each' })
       const [colConfirm, setColConfirm] = useState('')
       const [confirmKey, setConfirmKey] = useState('')
       const [btDrafts, setBtDrafts] = useState([])
@@ -3609,6 +3622,7 @@ window.__ModuleLoader__.load({
         const ds = dedupeDatasets(datasets).find((d) => d.id === btDs)
         if (!ds || !Array.isArray(ds.fields)) return
         const hit = ds.fields.find((f) => /收盘|close/i.test(f.label))
+          || ds.fields.find((f) => /现价|价格|price/i.test(f.label))
         if (hit) setBtPrice(hit.key)
       }, [btDs, btPrice])
       useEffect(() => {
@@ -4555,33 +4569,40 @@ window.__ModuleLoader__.load({
       const btDsDef = dedupeDatasets(datasets).find((d) => d.id === btDs)
       const btInputs = btStdDef ? (btStdDef.inputs || []).filter((i) => i.type !== 'standard') : []
       const btRuns = (data && data.backtests) ? data.backtests : []
-      // 策略卡条件字段：从字段字典里选（通用字段 / 持仓动态 / 内置加工列 / 各表专有字段带来源表）
+      // 策略卡条件字段：同花顺原字段（固定顺序）→ 快速补列 → 用户本地字段 → 持仓计算类（回测临时字段）
+      const THS_FIELDS = ['时间', '开盘', '最高', '最低', '收盘', '涨幅', '振幅', '总手', '金额', '换手%', '成交次数']
       const fieldGroups = (() => {
         const list = dedupeDatasets(datasets).filter((d) => d.id !== 'ds-positions')
-        const counts = new Map()
-        for (const d of list) for (const f of d.fields || []) counts.set(f.label, (counts.get(f.label) || 0) + 1)
-        const common = Array.from(counts.keys()).filter((label) => counts.get(label) >= 2).sort()
-        const builtin = CALC_COLS.map((c) => c.label)
         const groups = []
-        if (common.length) groups.push({ label: '通用字段', options: common.map((v) => ({ value: v, text: v })) })
-        groups.push({ label: '持仓动态', options: ['现价', '成本价', '持仓涨幅', '持仓跌幅'].map((v) => ({ value: v, text: v })) })
-        groups.push({ label: '内置加工列（先在表里快速补列）', options: builtin.map((v) => ({ value: v, text: v })) })
-        for (const d of list) {
-          const opts = []
-          for (const f of d.fields || []) {
-            const label = f.label
-            if (!label || common.includes(label) || builtin.includes(label)) continue
-            if (opts.some((o) => o.value === label)) continue
-            opts.push({ value: label, text: label + ' · ' + d.name })
-          }
-          if (opts.length) groups.push({ label: '表：' + d.name, options: opts })
+        groups.push({ label: '同花顺原字段', options: THS_FIELDS.map((v) => ({ value: v, text: v })) })
+        const quick = CALC_COLS.map((c) => c.label).concat(['分钟号'])
+        groups.push({ label: '快速补列', options: quick.map((v) => ({ value: v, text: v })) })
+        const local = []
+        const addLocal = (v) => {
+          if (!v || THS_FIELDS.includes(v) || quick.includes(v) || local.includes(v)) return
+          local.push(v)
         }
+        for (const t of (data && data.localTemplates) || []) addLocal(t && t.name)
+        for (const std of standards || []) {
+          const outs = Array.isArray(std.outputs) ? std.outputs.filter((o) => o && o.key) : []
+          if (!outs.length) { if (std.kind !== 'text') addLocal(std.name); continue }
+          if (outs.length === 1) addLocal(std.name)
+          else outs.forEach((o) => addLocal(std.name + '·' + (o.label || o.key)))
+        }
+        for (const d of list) for (const st of d.appliedColumns || []) addLocal(st && st.out)
+        if (local.length) groups.push({ label: '用户本地字段', options: local.map((v) => ({ value: v, text: v })) })
+        // 持仓计算类 = 回测时按每笔持仓临时算的字段，不是数据库「持仓」表的列
+        groups.push({
+          label: '持仓计算类',
+          options: ['现价', '成本价', '入场价', '持仓涨幅', '持仓跌幅', '持有根数', '持仓最高价', '持仓最低价', '最高浮盈', '最大浮亏', '回撤']
+            .map((v) => ({ value: v, text: v }))
+        })
         return groups
       })()
-      const fieldSelect = (value, onChange) => {
+      const fieldSelect = (value, onChange, placeholder) => {
         const known = fieldGroups.some((g) => g.options.some((o) => o.value === value))
         return h('select', { className: 'pos-select', style: { width: 170 }, value: value || '', onChange: (e) => onChange(e.target.value) },
-          h('option', { value: '' }, '选列'),
+          h('option', { value: '' }, placeholder || '选列'),
           value && !known ? h('option', { value }, value + '（库里没有）') : null,
           fieldGroups.map((g) => h('optgroup', { key: g.label, label: g.label },
             g.options.map((o) => h('option', { key: o.value, value: o.value }, o.text)))))
@@ -4593,7 +4614,7 @@ window.__ModuleLoader__.load({
           h('select', { className: 'pos-select', style: { width: 64 }, value: c.op, onChange: (e) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { op: e.target.value }) : x))) },
             ['>', '<', '>=', '<=', '==', '!='].map((o) => h('option', { key: o, value: o }, o))),
           h('input', { className: 'pos-input', style: { width: 90 }, placeholder: '值', value: c.value, onChange: (e) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { value: e.target.value }) : x))) }),
-          h('input', { className: 'pos-input', style: { width: 110 }, placeholder: '比较列', value: c.refField || '', onChange: (e) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { refField: e.target.value }) : x))) }),
+          fieldSelect(c.refField, (v) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { refField: v }) : x))), '比较列'),
           h('input', {
             className: 'pos-input', style: { width: 74 }, type: 'number', step: '0.001', placeholder: '×倍数',
             title: '比较列的倍数（可小数，如 0.997）',
@@ -4614,13 +4635,59 @@ window.__ModuleLoader__.load({
         pairCloseCardId: btPair ? btCloseCard : ''
       }, patch || {})
       // 历史测算列表的一行（只在「历史测算」弹窗里用）
-      const btHistoryRow = (run) => h('tr', { key: run.id },
+      const BT_METRIC_TIPS = {
+        样本: '回测交易笔数（信号模式为信号次数）',
+        最大持有K线根数: '用户设置的持有上限：入场后最多持有 N 根；到结束 = 不设上限',
+        期望值: '平均每笔净收益（已扣手续费 / 滑点）',
+        盈利因子: '总盈利 ÷ 总亏损（按每笔净收益）',
+        盈亏比: '平均每笔盈利 ÷ 平均每笔亏损',
+        最大回撤: '按逐笔复利净值从高点到低点的最大跌幅'
+      }
+      // 历史测算行的股票名称可改（只改这条记录，不重新回测）
+      const saveBacktestStock = async (run, value) => {
+        const next = String(value === undefined || value === null ? '' : value).trim()
+        setBtStockEdit(null)
+        if (next === String(run.stockValue || '')) return
+        const res = await act('updateBacktest', { id: run.id, stockValue: next })
+        if (res) showToast(next ? '股票名称已改为：' + next : '已改回「全部」')
+      }
+      const btHistoryRow = (run) => {
+        const sum = run.summary || {}
+        const expect = sum.expectancy !== undefined ? sum.expectancy : sum.avgReturn
+        const holdRaw = run.holdDays !== undefined ? run.holdDays : run.holdMax
+        const holdText = holdRaw === undefined || holdRaw === null || !Number.isFinite(Number(holdRaw))
+          ? '—'
+          : (Number(holdRaw) === 0 ? '到结束' : Math.round(Number(holdRaw)) + ' 根')
+        return h('tr', { key: run.id },
         h('td', null, fmtLocal(run.at)),
         h('td', null, run.cardName || '—'),
-        h('td', null, run.stockValue || '全部'),
+        h('td', null, btStockEdit && btStockEdit.id === run.id
+          ? h('input', {
+              className: 'pos-input', style: { width: 110 }, autoFocus: true,
+              value: btStockEdit.value, placeholder: '全部',
+              onChange: (e) => setBtStockEdit({ id: run.id, value: e.target.value }),
+              onBlur: () => { saveBacktestStock(run, btStockEdit.value) },
+              onKeyDown: (e) => {
+                if (e.key === 'Enter') {
+                  if (e.target && e.target.blur) e.target.blur()
+                  else saveBacktestStock(run, btStockEdit.value)
+                }
+                if (e.key === 'Escape') setBtStockEdit(null)
+              }
+            })
+          : h('span', {
+              style: { cursor: 'pointer', borderBottom: '1px dashed #98a2b3' },
+              title: '点击修改股票名称',
+              onClick: () => setBtStockEdit({ id: run.id, value: run.stockValue || '' })
+            }, run.stockValue || '全部')),
         h('td', null, run.datasetName || '—'),
-        h('td', null, String((run.summary && (run.summary.trades || run.summary.signals)) || 0)),
-        h('td', null, run.summary && run.summary.winRate != null ? (run.summary.winRate * 100).toFixed(1) + '%' : '—'),
+        h('td', null, holdText),
+        h('td', null, String((sum.trades || sum.signals) || 0)),
+        h('td', null, sum.winRate != null ? (sum.winRate * 100).toFixed(1) + '%' : '—'),
+        h('td', null, expect != null && Number.isFinite(Number(expect)) ? (Number(expect) * 100).toFixed(2) + '%' : '—'),
+        h('td', null, sum.profitFactor == null ? (sum.profitFactor === null ? '∞' : '—') : Number(sum.profitFactor).toFixed(2)),
+        h('td', null, sum.payoff == null ? '—' : Number(sum.payoff).toFixed(2)),
+        h('td', null, sum.maxDrawdown != null ? (Number(sum.maxDrawdown) * 100).toFixed(2) + '%' : '—'),
         h('td', { style: { whiteSpace: 'nowrap' } },
           h('button', { className: 'pos-link', onClick: async () => {
                     setHistRun(run.id)
@@ -4654,6 +4721,12 @@ window.__ModuleLoader__.load({
             }
           }, '套用参数'),
           h('button', {
+            className: 'pos-link',
+            style: { marginLeft: 8 },
+            title: '导出这一次回测的明细（CSV）',
+            onClick: () => exportRunCsv(run)
+          }, '导出'),
+          h('button', {
             className: 'pos-link danger',
             style: { marginLeft: 8 },
             onClick: async () => {
@@ -4664,6 +4737,7 @@ window.__ModuleLoader__.load({
               else showToast('删除失败：' + ((res && res.error) || '未知错误'))
             }
           }, confirmKey === 'bt-' + run.id ? '确认删除' : '删除')))
+      }
       // 老回测只有日期：打开详情时让服务端按 日期+成交价 反查并补上分钟时间
       const fixRunTimes = async (run) => {
         const list = (Array.isArray(run.trades) && run.trades.length) ? run.trades : (run.sample || [])
@@ -4687,7 +4761,7 @@ window.__ModuleLoader__.load({
           const full = (runFull && runFull.id === run.id) ? runFull : run
           let trades = (Array.isArray(full.trades) && full.trades.length) ? full.trades : []
           let sample = Array.isArray(full.sample) ? full.sample : []
-          if (!trades.length && run.mode === 'pair') {
+          if (!trades.length && !sample.length) {
             // 列表里不带逐笔，现取一次
             const res = await act('getBacktest', { id: run.id })
             const fetched = res && res.theory && res.theory.lastRunDetail
@@ -4701,9 +4775,30 @@ window.__ModuleLoader__.load({
             return /[",\r\n]/.test(t) ? '"' + t.replace(/"/g, '""') + '"' : t
           }
           const reasonOf = (t) => t.reasonDetail || ({ stop: '兜底', exit: '出场条件', dayEnd: '当日清仓', maxHold: '到期' }[t.reason] || '')
-          let header, rows
+          let header, rows, comboRows = []
           if (run.mode === 'pair') {
             const list = trades.length ? trades : sample
+            if (list.some((r) => r && (r.entryGroup || r.entryDetail))) {
+              const map = new Map()
+              for (const r of list) {
+                const ek = r.entryGroup ? '入场情景 ' + r.entryGroup : (r.entryDetail || '入场')
+                let xk = '—'
+                if (r.reason === 'exit') xk = r.exitGroup ? '出场情景 ' + r.exitGroup : '出场'
+                else if (r.reason === 'stop') xk = '兜底'
+                else if (r.reason === 'dayEnd') xk = '当日清仓'
+                else if (r.reason === 'maxHold') xk = '到期'
+                else xk = r.reason || '—'
+                const key = ek + ' → ' + xk
+                const cur = map.get(key) || { key, n: 0, wins: 0, sum: 0 }
+                const ret = Number(r.ret) || 0
+                cur.n += 1
+                cur.sum += ret
+                if (ret > 0) cur.wins += 1
+                map.set(key, cur)
+              }
+              comboRows = Array.from(map.values()).sort((a, b) => b.n - a.n)
+                .map((c) => [c.key, String(c.n), ((c.wins / c.n) * 100).toFixed(1) + '%', ((c.sum / c.n) * 100).toFixed(2) + '%'])
+            }
             header = ['序号', '开仓时间', '开仓价', '平仓时间', '平仓价', '持有(根)', '入场情景', '收益%', '毛收益%', '离场原因']
             rows = list.map((t, i) => [
               i + 1,
@@ -4721,8 +4816,33 @@ window.__ModuleLoader__.load({
             header = ['序号', '时间', '信号价', 'N 根后', '收益%']
             rows = sample.map((t, i) => [i + 1, fmtWhen(t.at || t.date), Number(t.price).toFixed(3), Number(t.next).toFixed(3), (Number(t.ret) * 100).toFixed(2)])
           }
-          if (!rows.length) { showToast('这次没有可导出的明细'); return }
-          const csv = [header].concat(rows).map((r) => r.map(esc).join(',')).join('\r\n')
+          if (!rows.length && !(run.summary && (run.summary.trades || run.summary.signals))) { showToast('这次没有可导出的内容'); return }
+          const sum = run.summary || {}
+          const pct = (v, d) => (v === undefined || v === null || !Number.isFinite(Number(v)) ? '—' : (Number(v) * 100).toFixed(d === undefined ? 2 : d) + '%')
+          const numf = (v, d) => (v === undefined || v === null || !Number.isFinite(Number(v)) ? '—' : Number(v).toFixed(d === undefined ? 2 : d))
+          const expect = sum.expectancy !== undefined ? sum.expectancy : sum.avgReturn
+          const summaryHeader = ['时间', '策略卡', '数据表', '股票', '样本', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤', '最好', '最差', '行数', '单边手续费%', '单边滑点', '持有上限']
+          const summaryRow = [
+            fmtLocal(run.at), run.cardName || '', run.datasetName || '', run.stockValue || '全部',
+            String(sum.trades || sum.signals || 0),
+            pct(sum.winRate, 1), pct(expect),
+            sum.profitFactor == null ? (sum.profitFactor === null ? '∞' : '—') : numf(sum.profitFactor),
+            numf(sum.payoff), pct(sum.maxDrawdown),
+            pct(sum.best), pct(sum.worst), sum.rows === undefined ? '' : String(sum.rows),
+            run.feeSide === undefined ? '' : (Number(run.feeSide) * 100).toFixed(4),
+            run.slip === undefined ? '' : String(run.slip),
+            run.holdDays === 0 ? '到结束' : (run.holdDays === undefined ? '' : String(run.holdDays))
+          ]
+          const csvLines = [['回测汇总'], summaryHeader, summaryRow, []]
+          if (comboRows.length) {
+            csvLines.push(['情景组合统计（入场情景 → 离场）'])
+            csvLines.push(['入场情景 → 离场', '笔数', '胜率', '平均收益'])
+            comboRows.forEach((r) => csvLines.push(r))
+            csvLines.push([])
+          }
+          csvLines.push(header)
+          rows.forEach((r) => csvLines.push(r))
+          const csv = csvLines.map((r) => r.map(esc).join(',')).join('\r\n')
           const blob = new Blob(['\ufeff' + csv], { type: 'text/csv;charset=utf-8' })
           const url = URL.createObjectURL(blob)
           const a = document.createElement('a')
@@ -4732,7 +4852,7 @@ window.__ModuleLoader__.load({
           a.click()
           document.body.removeChild(a)
           setTimeout(() => URL.revokeObjectURL(url), 1000)
-          showToast('已导出 ' + rows.length + ' 笔明细（CSV）')
+          showToast(rows.length ? '已导出汇总 + ' + rows.length + ' 笔明细（CSV）' : '已导出回测汇总（CSV）')
         } catch (err) {
           showToast('导出失败：' + (err.message || err))
         }
@@ -5416,7 +5536,7 @@ window.__ModuleLoader__.load({
         const applied = ds.appliedColumns || []
         const hasCol = (label) => fields.some((f) => f.label === label)
         const stepOf = (label) => applied.find((s) => s.out === label) || null
-        const refsOf = (step) => [step.source, step.amount, step.volume, step.vwap, step.low, step.open, step.target].filter(Boolean)
+        const refsOf = (step) => [step.source, step.amount, step.volume, step.vwap, step.low, step.open, step.target, step.rsi, step.trend].filter(Boolean)
         const quickOf = (label) => CALC_COLS.find((c) => c.label === label) || null
         const pendingLabel = execBusy && String(execBusy).indexOf('column-') === 0 ? String(execBusy).slice(7) : ''
         const reloadDataset = async () => {
@@ -5556,12 +5676,16 @@ window.__ModuleLoader__.load({
         // ③ 里的「本机规则列」：来自本机 local-templates.json 的字段（展示方式和 ② 的字段一样）+ 其他自定义规则生成的列
         const localTemplateList = (data && data.localTemplates) || []
         const localTemplateNames = new Set(localTemplateList.map((t) => t.name))
-        const localFieldPills = localTemplateList.map((t) => colPill({
-          label: t.name,
-          hint: t.description || '本机规则',
-          params: Array.isArray(t.steps) && t.steps.length === 1 ? t.steps[0] : null,
-          group: 'common'
-        }))
+        const localFieldPills = localTemplateList.map((t) => {
+          const oneStep = Array.isArray(t.steps) && t.steps.length === 1 ? t.steps[0] : null
+          const appliedStep = oneStep ? applied.find((s) => s.out === t.name && s.op === oneStep.op) : null
+          return colPill({
+            label: t.name,
+            hint: t.description || '本机规则',
+            params: appliedStep || oneStep,
+            group: 'common'
+          })
+        })
         const localExtraPills = extraCols.filter((st) => !localTemplateNames.has(st.out)).map(extraPill)
         // ③ 里的字段标准：和本机字段一样的药丸（左名称=计算/刷新输出列，右⚙=字段释义/编辑）
         const standardPills = (standards || []).map((std) => {
@@ -5872,7 +5996,7 @@ window.__ModuleLoader__.load({
         setMetaDraft({ desc: '', formula: '' })
         setStdEdit({ id: std.id, draft: JSON.parse(JSON.stringify(std)) })
         setLocalTplDraft(null)
-        setCalcParams({ op: '', above: '3', band: '0.002', pierce: '0' })
+        setCalcParams({ op: '', above: '3', band: '0.002', pierce: '0', lowBound: '25', highBound: '30', confirm: '2', trendMode: 'each' })
       }
       const openMeta = (label) => {
         const field = ((rulesFor && rulesFor.fields) || []).find((f) => f.label === label) || null
@@ -5904,18 +6028,32 @@ window.__ModuleLoader__.load({
           op: (step && step.op) || '',
           above: step && step.above ? String(step.above) : (step && step.prior ? String(step.prior) : '3'),
           band: step && step.band ? String(step.band) : '0.002',
-          pierce: step && step.pierce ? String(step.pierce) : '0'
+          pierce: step && step.pierce ? String(step.pierce) : '0',
+          lowBound: step && step.lowBound !== undefined ? String(step.lowBound) : '25',
+          highBound: step && step.highBound !== undefined ? String(step.highBound) : '30',
+          confirm: step && step.confirm !== undefined ? String(step.confirm) : '2',
+          trendMode: step && step.trendMode === 'net' ? 'net' : 'each'
         })
       }
       const saveCalcParams = async () => {
         if (!metaFor || !rulesFor) return
+        const appliedNow = ((rulesFor.appliedColumns) || []).find((st) => String(st.out) === metaFor)
+        if (!appliedNow) { showToast('先点字段名生成这一列，再改参数'); return }
+        const params = calcParams.op === 'rsirecover'
+          ? {
+              lowBound: Number(calcParams.lowBound) || 25,
+              highBound: Number(calcParams.highBound) || 30,
+              confirm: Number(calcParams.confirm) || 2,
+              trendMode: calcParams.trendMode === 'net' ? 'net' : 'each'
+            }
+          : {
+              above: Number(calcParams.above) || 3,
+              band: Number(calcParams.band) || 0.002,
+              pierce: Number(calcParams.pierce) || 0
+            }
         const res = await act('updateCalcParams', {
           datasetId: rulesFor.id, out: metaFor,
-          params: {
-            above: Number(calcParams.above) || 3,
-            band: Number(calcParams.band) || 0.002,
-            pierce: Number(calcParams.pierce) || 0
-          }
+          params
         })
         if (!res) return
         const next = (res.theory.datasets || []).find((d) => d.id === rulesFor.id)
@@ -5975,9 +6113,9 @@ window.__ModuleLoader__.load({
         const stepParams = (step && step.op) ? step : (quick ? quick.params : null)
         const refs = []
         const addRef = (v) => { if (typeof v === 'string' && v && !refs.includes(v)) refs.push(v) }
-        if (stepParams) ['source', 'amount', 'volume', 'vwap', 'low', 'open', 'target'].forEach((k) => addRef(stepParams[k]))
+        if (stepParams) ['source', 'amount', 'volume', 'vwap', 'low', 'open', 'target', 'rsi', 'trend'].forEach((k) => addRef(stepParams[k]))
         if (localT && Array.isArray(localT.steps)) {
-          for (const st2 of localT.steps) ['source', 'amount', 'volume', 'vwap', 'low', 'open', 'target'].forEach((k) => addRef(st2[k]))
+          for (const st2 of localT.steps) ['source', 'amount', 'volume', 'vwap', 'low', 'open', 'target', 'rsi', 'trend'].forEach((k) => addRef(st2[k]))
         }
         const dimInputs = std ? (std.inputs || []).map((i) => i.label || i.key) : refs
         const dimOutputs = std ? ((std.outputs || []).length ? (std.outputs || []).map((o) => o.label || o.key) : [std.output].filter(Boolean)) : [metaFor]
@@ -6069,6 +6207,33 @@ window.__ModuleLoader__.load({
                       onChange: (e) => setCalcParams(Object.assign({}, calcParams, { pierce: String((Number(e.target.value) || 0) / 100) })) }),
                     h('span', { className: 'pos-muted' }, '%')),
                   h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '走低根数=前面几根收盘在均价线上方且依次走低；贴近度=最低价离均价线的容差；破线下穿=允许最低跌破均价线多少（>0 时启用第二种信号：破线收回+收阳）')),
+                h('div', { style: { marginTop: 6 } },
+                  h('button', { className: 'pos-mini primary', onClick: saveCalcParams }, '应用并重算')))
+            : null,
+          calcParams.op === 'rsirecover'
+            ? h('div', { style: { border: '1px solid #eef1f6', borderRadius: 8, padding: 8, marginTop: 8 } },
+                h('div', { style: { fontSize: 12, fontWeight: 600, marginBottom: 6 } }, '加工参数（改完点「应用并重算」）'),
+                h('div', { style: { display: 'flex', gap: 12, alignItems: 'center', flexWrap: 'wrap', fontSize: 12 } },
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, (step && step.rsi) || 'RSI6'),
+                    h('input', { className: 'pos-input num', style: { width: 60 }, type: 'number', step: '0.1', value: calcParams.lowBound,
+                      onChange: (e) => setCalcParams(Object.assign({}, calcParams, { lowBound: e.target.value })) }),
+                    h('span', { className: 'pos-muted' }, '跌破')),
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, '随后'),
+                    h('input', { className: 'pos-input num', style: { width: 60 }, type: 'number', step: '0.1', value: calcParams.highBound,
+                      onChange: (e) => setCalcParams(Object.assign({}, calcParams, { highBound: e.target.value })) }),
+                    h('span', { className: 'pos-muted' }, '以上')),
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, '连续'),
+                    h('input', { className: 'pos-input num', style: { width: 50 }, type: 'number', min: 1, max: 10, value: calcParams.confirm,
+                      onChange: (e) => setCalcParams(Object.assign({}, calcParams, { confirm: e.target.value })) }),
+                    h('span', { className: 'pos-muted' }, '根')),
+                  h('label', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                    h('span', { className: 'pos-muted' }, (step && step.trend) || '均价线'),
+                    h('select', { className: 'pos-select', value: calcParams.trendMode, onChange: (e) => setCalcParams(Object.assign({}, calcParams, { trendMode: e.target.value })) },
+                      h('option', { value: 'each' }, '一根比一根高'),
+                      h('option', { value: 'net' }, '只看首尾（末根 > 首根）')))),
                 h('div', { style: { marginTop: 6 } },
                   h('button', { className: 'pos-mini primary', onClick: saveCalcParams }, '应用并重算')))
             : null,
@@ -6253,13 +6418,14 @@ window.__ModuleLoader__.load({
             : '历史测算' + (btCard ? ' · ' + cardName(btCard) : ''),
           closeLabel: histRun ? '返回列表' : '关闭',
           onClose: () => { if (histRun) { setHistRun(null); setTradeWin(null) } else { setHistOpen(false) } },
-          maxWidth: 900
+          maxWidth: 1280
         },
           histRun
             ? (() => {
                 const run = btRuns.find((r) => r.id === histRun)
                 if (!run) return h('div', { className: 'pos-empty', style: { padding: 16 } }, '这条记录不在了')
                 const sum = run.summary || {}
+                const expect = sum.expectancy !== undefined ? sum.expectancy : sum.avgReturn
                 return h('div', null,
                   h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 8 } },
                     h('strong', null, run.cardName || '—'),
@@ -6273,11 +6439,10 @@ window.__ModuleLoader__.load({
                     h('span', { className: 'pos-muted' }, run.direction === 'sell' ? '卖信号' : '买信号'),
                     h('span', { className: 'pos-muted', style: { marginLeft: 'auto' } }, fmtLocal(run.at))),
                   h('div', { style: { display: 'flex', gap: 16, flexWrap: 'wrap', marginBottom: 10 } },
-                    h('span', null, run.mode === 'pair'
-                      ? '交易 ' + (sum.trades || 0) + ' 笔' + (sum.entrySignals === undefined ? '' : '（入场信号共命中 ' + sum.entrySignals + ' 次，持仓中的信号会跳过）')
-                      : '信号 ' + (sum.signals || 0) + ' 次'),
-                    h('span', null, '胜率 ' + (((sum.winRate || 0) * 100).toFixed(1)) + '%'),
-                    h('span', null, '平均收益 ' + (((sum.avgReturn || 0) * 100).toFixed(2)) + '%'),
+                    h('span', null, '期望值 ' + (expect != null && Number.isFinite(Number(expect)) ? (Number(expect) * 100).toFixed(2) + '%' : '—')),
+                    h('span', null, '盈利因子 ' + (sum.profitFactor == null ? (sum.profitFactor === null ? '∞' : '—') : Number(sum.profitFactor).toFixed(2))),
+                    h('span', null, '盈亏比 ' + (sum.payoff == null ? '—' : Number(sum.payoff).toFixed(2))),
+                    h('span', null, '最大回撤 ' + (sum.maxDrawdown != null ? (Number(sum.maxDrawdown) * 100).toFixed(2) + '%' : '—')),
                     h('span', { className: 'pos-muted' }, '最好 ' + (((sum.best || 0) * 100).toFixed(2)) + '% · 最差 ' + (((sum.worst || 0) * 100).toFixed(2)) + '%'),
                     h('span', { className: 'pos-muted' }, '行数 ' + (sum.rows || 0))),
                   h('div', { className: 'pos-linked-head', style: { display: 'flex', alignItems: 'center', gap: 10 } },
@@ -6326,7 +6491,10 @@ window.__ModuleLoader__.load({
                       ? h('div', null,
                           comboBlock,
                           h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
-                          h('table', { className: 'pos-table pos-table-preview' },
+                          h('table', { className: 'pos-table pos-table-preview', style: { tableLayout: 'fixed', width: '100%' } },
+                            h('colgroup', null,
+                              ['122px', '60px', '122px', '60px', '44px', '60px', null, '210px', '48px']
+                                .map((w, i) => h('col', { key: i, style: w ? { width: w } : undefined }))),
                             h('thead', null, h('tr', null, ['开仓', '开仓价', '平仓', '平仓价', '持有', '收益', '入场情景', '离场原因', 'K线'].map((t, k) => h('th', { key: k }, t)))),
                             h('tbody', null, rowsList.map((row, ri) => h('tr', { key: ri },
                               h('td', null, fmtWhen(row.openAt || row.openDate)),
@@ -6335,8 +6503,8 @@ window.__ModuleLoader__.load({
                               h('td', null, Number(row.closePrice).toFixed(2)),
                               h('td', null, String(row.bars)),
                               h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'),
-                              h('td', { style: { fontSize: 12 } }, row.entryDetail || (row.entryGroup ? '入场情景 ' + row.entryGroup : '—')),
-                              h('td', { style: { fontSize: 12 } }, row.reasonDetail || ({ stop: '兜底', exit: '出场条件', dayEnd: '当日清仓', maxHold: '到期' }[row.reason]) || '—'),
+                              h('td', { style: { fontSize: 12, whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.45 } }, row.entryDetail || (row.entryGroup ? '入场情景 ' + row.entryGroup : '—')),
+                              h('td', { style: { fontSize: 12, whiteSpace: 'normal', wordBreak: 'break-word', lineHeight: 1.45 } }, row.reasonDetail || ({ stop: '兜底', exit: '出场条件', dayEnd: '当日清仓', maxHold: '到期' }[row.reason]) || '—'),
                               h('td', null, h('button', { className: 'pos-link', onClick: () => loadTradeWin(run, ri) }, '看K线'))))))))
                       : h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
                           h('table', { className: 'pos-table pos-table-preview' },
@@ -6348,16 +6516,15 @@ window.__ModuleLoader__.load({
                               h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'),
                               h('td', null, h('button', { className: 'pos-link', onClick: () => loadTradeWin(run, ri) }, '看K线')))))))
                   })(),
-                  tradeWin ? TradeChart({ win: tradeWin, onClose: () => setTradeWin(null) }) : null,
-                  h('div', { style: { marginTop: 10, display: 'flex', justifyContent: 'flex-end' } },
-                    h('button', { className: 'pos-btn', onClick: () => { setHistRun(null); setTradeWin(null) } }, '返回列表')))
+                  tradeWin ? TradeChart({ win: tradeWin, onClose: () => setTradeWin(null) }) : null)
               })()
             : (() => {
                 const cardRuns = btCard ? btRuns.filter((r) => r.cardId === btCard) : btRuns
                 return cardRuns.length
                   ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 420 } },
                       h('table', { className: 'pos-table pos-table-preview' },
-                        h('thead', null, h('tr', null, ['时间', '策略卡', '股票', '数据表', '信号', '胜率', '操作'].map((t, k) => h('th', { key: k }, t)))),
+                        h('thead', null, h('tr', null, ['时间', '策略卡', '股票', '数据表', '最大持有K线根数', '样本', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤', '操作']
+                          .map((t, k) => h('th', { key: k, title: BT_METRIC_TIPS[t] || undefined }, t)))),
                         h('tbody', null, cardRuns.map(btHistoryRow))))
                   : h('div', { className: 'pos-empty', style: { padding: 16 } },
                       btCard ? '这张策略卡还没有历史测算' : '还没有历史测算')
@@ -6684,7 +6851,24 @@ window.__ModuleLoader__.load({
                       className: 'pos-input', style: { width: 150 }, placeholder: '股票名（单只表可手填）',
                       value: btStock,
                       onChange: (e) => setBtStock(e.target.value)
-                    })),
+                    }),
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '价格列'),
+                    (() => {
+                      const fs = btDsDef ? (btDsDef.fields || []) : []
+                      const thsSet = new Set(THS_FIELDS)
+                      const thsFields = fs.filter((f) => thsSet.has(f.label))
+                      // 字段范围：有同花顺原字段就只列这 11 个，否则退回表的全部字段（兼容日 K 等其他表）
+                      const options = thsFields.length ? thsFields : fs
+                      const cur = fs.find((f) => f.key === btPrice) || null
+                      return h('select', {
+                        className: 'pos-select', value: btPrice,
+                        title: '按这一列的价格计算现价 / 持仓涨幅 / 回测成交（只列同花顺原字段）',
+                        onChange: (e) => setBtPrice(e.target.value)
+                      },
+                        h('option', { value: '' }, '选字段'),
+                        options.map((f) => h('option', { key: f.key, value: f.key }, f.label)),
+                        cur && !options.some((f) => f.key === cur.key) ? h('option', { key: cur.key, value: cur.key }, cur.label + '（自动）') : null)
+                    })()),
                   h('div', { style: { display: 'none', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } },
                     h('label', { style: { display: 'flex', gap: 4, alignItems: 'center', fontSize: 12 } },
                       h('input', { type: 'checkbox', checked: btPair, onChange: (e) => setBtPair(e.target.checked) }),
@@ -6705,6 +6889,23 @@ window.__ModuleLoader__.load({
                       : null),
                   h('div', { style: { marginTop: 10 } },
                     h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 } },
+                      h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '持有周期'),
+                      h('select', {
+                        className: 'pos-select', value: btHold, title: '分时数据 1 根 = 1 分钟，日线 1 根 = 1 天；到范围结束 = 不设持有上限',
+                        onChange: (e) => setBtHold(Number(e.target.value))
+                      },
+                      [5, 15, 30, 60, 120, 240].map((n) => h('option', { key: n, value: n }, n + ' 根 K 线')).concat([
+                        h('option', { key: 0, value: 0 }, '到范围结束')
+                      ])),
+                      h('select', {
+                        className: 'pos-select', value: btEntry, title: '买入/卖出都按下一根 K 线的开盘价成交（信号当根收盘=按信号那根的收盘价）',
+                        onChange: (e) => setBtEntry(e.target.value)
+                      },
+                      h('option', { value: 'next' }, '下一根开盘买入'),
+                      h('option', { value: 'same' }, '信号当根收盘买入'),
+                      h('option', { value: 'nextClose' }, '下一根收盘买入（旧口径）'))),
+                    h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 } },
+                      h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '数据范围'),
                       h('select', { className: 'pos-select', value: btRange, onChange: (e) => setBtRange(e.target.value) },
                         h('option', { value: 'all' }, '全部数据'),
                         h('option', { value: 'date' }, '按时间'),
@@ -6720,30 +6921,7 @@ window.__ModuleLoader__.load({
                             h('input', { type: 'number', className: 'pos-input', style: { width: 90 }, placeholder: '起始行', value: btRowFrom, onChange: (e) => setBtRowFrom(e.target.value) }),
                             h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '至'),
                             h('input', { type: 'number', className: 'pos-input', style: { width: 90 }, placeholder: '结束行', value: btRowTo, onChange: (e) => setBtRowTo(e.target.value) }))
-                        : null,
-                      h('select', {
-                        className: 'pos-select', value: btPrice, title: '按这一列的价格计算未来收益',
-                        onChange: (e) => setBtPrice(e.target.value)
-                      },
-                      h('option', { value: '' }, '价格列'),
-                      (btDsDef ? btDsDef.fields : []).map((f) => h('option', { key: f.key, value: f.key }, f.label))),
-                      h('select', { className: 'pos-select', value: btDir, onChange: (e) => setBtDir(e.target.value) },
-                        h('option', { value: 'sell' }, '卖信号'),
-                        h('option', { value: 'buy' }, '买信号')),
-                      h('select', {
-                        className: 'pos-select', value: btHold, title: '分时数据 1 根 = 1 分钟，日线 1 根 = 1 天；卖信号按跌了算对',
-                        onChange: (e) => setBtHold(Number(e.target.value))
-                      },
-                      [5, 15, 30, 60, 120, 240].map((n) => h('option', { key: n, value: n }, n + ' 根 K 线')).concat([
-                        h('option', { key: 0, value: 0 }, '到范围结束')
-                      ])),
-                      h('select', {
-                        className: 'pos-select', value: btEntry, title: '买入/卖出都按下一根 K 线的开盘价成交（信号当根收盘=按信号那根的收盘价）',
-                        onChange: (e) => setBtEntry(e.target.value)
-                      },
-                      h('option', { value: 'next' }, '下一根开盘买入'),
-                      h('option', { value: 'same' }, '信号当根收盘买入'),
-                      h('option', { value: 'nextClose' }, '下一根收盘买入（旧口径）'))),
+                        : null),
                     h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 } },
                       h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '单边手续费'),
                       h('input', {
@@ -6875,20 +7053,6 @@ window.__ModuleLoader__.load({
 
           view === 'cards'
             ? h('div', null,
-                h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 10 } },
-                  h('div', { className: 'pos-linked-head' }, '策略卡统计（胜率来自已关联的交易日志）'),
-                  h('div', { className: 'pos-table-wrap' },
-                    h('table', { className: 'pos-table pos-table-preview' },
-                      h('thead', null, h('tr', null, ['策略卡', '验证次数', '胜率'].map((t, k) => h('th', { key: k }, t)))),
-                      h('tbody', null, cards.length
-                        ? cards.map((c) => {
-                            const st = cardStats(c, logs)
-                            return h('tr', { key: c.id },
-                              h('td', null, c.name),
-                              h('td', null, String(st.refs)),
-                              h('td', { style: { fontWeight: 600 } }, st.winrate === null ? '—' : st.winrate + '%'))
-                          })
-                        : h('tr', null, h('td', { colSpan: 3, className: 'pos-muted' }, '还没有策略卡')))))),
                 h('div', { className: 'pos-action-filter' },
                   h('button', {
                     className: 'pos-mini' + (cardFilter === '' ? ' on' : ''),
@@ -6915,7 +7079,9 @@ window.__ModuleLoader__.load({
                     },
                     h('option', { value: '' }, '不限'),
                     TIME_PERIOD_OPTIONS.map((v) => h('option', { key: v, value: v }, v)))),
-                  checkRow('适用时间类别', TIME_SLOT_OPTIONS, cardDraft.timeSlots || [], (v) => setCardDraft(Object.assign({}, cardDraft, { timeSlots: toggleInList(cardDraft.timeSlots || [], v) }))),
+                  checkRow('适用时间类别', TIME_SLOT_OPTIONS, cardDraft.timeSlots || [], (v) => setCardDraft(Object.assign({}, cardDraft, { timeSlots: toggleTimeSlot(cardDraft.timeSlots || [], v) }))),
+                  h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
+                    '字段下拉里的「持仓计算类」是回测时按每笔持仓临时算的（现价 / 成本价 / 入场价 / 持有根数 / 最高浮盈 / 回撤…），不是数据库「持仓」表或持仓页的列。'),
                   h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '过滤信号（全部满足才允许开仓；可空）'),
                   slotEditor(cardDraft.filters || [], (list) => setCardDraft(Object.assign({}, cardDraft, { filters: list }))),
                   h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '入场情景（任一情景满足就入场；每个情景内部 且/或）'),

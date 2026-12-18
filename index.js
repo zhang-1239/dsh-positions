@@ -41,6 +41,7 @@ export const __test = {
   tradeTimeOf,
   evalStockExpr,
   stockCalcVars,
+  metricsFromReturns,
   setAiFetch: (fn) => { aiFetchOverride = typeof fn === 'function' ? fn : null }
 }
 
@@ -2302,8 +2303,9 @@ function normalizeDerived(raw, index, fields) {
 
 function normalizeAppliedColumns(raw) {
   if (!Array.isArray(raw)) return []
-  const textKeys = ['op', 'source', 'amount', 'volume', 'unit', 'mode', 'target', 'vwap', 'low', 'open', 'out']
-  const numKeys = ['days', 'period', 'band', 'prior']
+  const textKeys = ['op', 'source', 'amount', 'volume', 'unit', 'mode', 'target', 'vwap', 'low', 'open', 'out', 'rsi', 'trend', 'trendMode']
+  const numKeys = ['days', 'period', 'band', 'prior', 'pierce', 'above', 'lowBound', 'highBound', 'confirm']
+  const boolKeys = ['descending', 'yang']
   return raw.filter(isObject).map((s) => {
     const step = {}
     for (const key of textKeys) {
@@ -2313,6 +2315,9 @@ function normalizeAppliedColumns(raw) {
     for (const key of numKeys) {
       const n = Number(s[key])
       if (s[key] !== undefined && s[key] !== '' && Number.isFinite(n)) step[key] = n
+    }
+    for (const key of boolKeys) {
+      if (s[key] !== undefined) step[key] = s[key] !== false
     }
     if (step.op === 'standard') {
       step.standardId = str(s.standardId).trim().slice(0, 60)
@@ -2394,11 +2399,45 @@ function normalizeDataset(raw) {
   }
 }
 
+// 由逐笔收益算汇总指标：期望值 / 盈利因子 / 盈亏比 / 最大回撤（复利口径）
+function metricsFromReturns(rawRets) {
+  const rets = (Array.isArray(rawRets) ? rawRets : []).map((r) => Number(r)).filter((r) => Number.isFinite(r))
+  if (!rets.length) return {}
+  const wins = rets.filter((r) => r > 0)
+  const losses = rets.filter((r) => r < 0)
+  const grossWin = wins.reduce((a, b) => a + b, 0)
+  const grossLoss = Math.abs(losses.reduce((a, b) => a + b, 0))
+  const avgWin = wins.length ? grossWin / wins.length : 0
+  const avgLoss = losses.length ? grossLoss / losses.length : 0
+  let equity = 1
+  let peak = 1
+  let maxDrawdown = 0
+  for (const r of rets) {
+    equity *= 1 + r
+    if (equity > peak) peak = equity
+    const dd = 1 - equity / peak
+    if (dd > maxDrawdown) maxDrawdown = dd
+  }
+  return {
+    expectancy: rets.reduce((a, b) => a + b, 0) / rets.length,
+    profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
+    payoff: avgLoss > 0 ? avgWin / avgLoss : null,
+    maxDrawdown
+  }
+}
+// 老回测的 summary 没有这些指标时，用存下来的逐笔明细现算一份（不改变存储）
+function enrichRunSummary(run) {
+  const sum = isObject(run && run.summary) ? run.summary : {}
+  if (sum.expectancy !== undefined && sum.profitFactor !== undefined && sum.maxDrawdown !== undefined) return sum
+  const list = (Array.isArray(run && run.trades) && run.trades.length) ? run.trades : (Array.isArray(run && run.sample) ? run.sample : [])
+  return Object.assign({}, sum, metricsFromReturns(list.map((t) => t && t.ret)))
+}
 // 列表响应里去掉逐笔明细（详情/看K线再按需取），theory 体积能小一个数量级
 function publicTheory(theory) {
   if (!theory) return theory
   return Object.assign({}, theory, {
     backtests: (theory.backtests || []).map((r) => Object.assign({}, r, {
+      summary: enrichRunSummary(r),
       trades: [],
       sample: [],
       tradeCount: Array.isArray(r.trades) ? r.trades.length : 0
@@ -4171,7 +4210,7 @@ export function apply(ctx, config) {
     try { dbRead.close() } catch { /* ignore */ }
   })
 
-  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback', 'belowvwap', 'standard']
+  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback', 'belowvwap', 'rsirecover', 'standard']
 
   function findFieldByLabel(dataset, label) {
     const key = str(label).trim()
@@ -4483,6 +4522,56 @@ export function apply(ctx, config) {
           row.values[outField] = streak
         }
         added.push(str(step.out))
+      } else if (op === 'rsirecover') {
+        if (!str(step.out)) throw bad('加工列缺少输出列名')
+        const outField = ensureCalcField(dataset, str(step.out), '')
+        const rsiField = findFieldByLabel(dataset, step.rsi || 'RSI6')
+        const trendField = findFieldByLabel(dataset, step.trend || '均价线')
+        if (!rsiField || !trendField) throw bad('rsirecover 需要 RSI 列和均线列（默认 RSI6 / 均价线）')
+        const lows = num(step.lowBound, 25)
+        const highs = num(step.highBound, 30)
+        const confirm = Math.max(1, Math.min(10, Math.round(num(step.confirm, 2))))
+        const trendMode = str(step.trendMode) === 'net' ? 'net' : 'each'
+        if (!(lows < highs)) throw bad('跌破阈值必须小于回升阈值')
+        const rsiKey = rsiField.key
+        const trendKey = trendField.key
+        const rsiOf = (row) => Number(row.values[rsiKey])
+        const trendOf = (row) => Number(row.values[trendKey])
+        for (let i = 0; i < rows.length; i += 1) {
+          const row = rows[i]
+          let ok = i >= confirm
+          if (ok) {
+            const day = dateOf(row)
+            for (let k = i - confirm; k <= i; k += 1) {
+              if (dateOf(rows[k]) !== day) { ok = false; break }
+            }
+          }
+          if (ok) {
+            const lowIdx = i - confirm
+            const lowRsi = rsiOf(rows[lowIdx])
+            ok = Number.isFinite(lowRsi) && lowRsi < lows
+            for (let k = lowIdx + 1; ok && k <= i; k += 1) {
+              const rv = rsiOf(rows[k])
+              if (!Number.isFinite(rv) || !(rv > highs)) ok = false
+            }
+          }
+          if (ok) {
+            const lowIdx = i - confirm
+            if (trendMode === 'net') {
+              const t0 = trendOf(rows[lowIdx])
+              const t1 = trendOf(rows[i])
+              ok = Number.isFinite(t0) && Number.isFinite(t1) && t1 > t0
+            } else {
+              for (let k = lowIdx + 1; ok && k <= i; k += 1) {
+                const t0 = trendOf(rows[k - 1])
+                const t1 = trendOf(rows[k])
+                if (!Number.isFinite(t0) || !Number.isFinite(t1) || !(t1 > t0)) ok = false
+              }
+            }
+          }
+          row.values[outField] = ok ? 1 : 0
+        }
+        added.push(str(step.out))
       } else if (op === 'volavg') {
         const outField = ensureCalcField(dataset, str(step.out) || '量均', '')
         const sourceKey = findFieldByLabel(dataset, step.source)
@@ -4620,6 +4709,18 @@ export function apply(ctx, config) {
       return {
         desc: '最低不破' + (str(s.vwap) || '均价线') + '、贴近 ' + (band * 100).toFixed(2) + '% 且收阳，前 ' + prior + ' 根都在黄线上方',
         formula: '最低 ≥ 均价线 且 最低 ≤ 均价线×(1+' + band + ') 且 收盘>开盘，且前 ' + prior + ' 根收盘>均价线 → 1，否则 0'
+      }
+    }
+    if (op === 'rsirecover') {
+      const lows = num(s.lowBound, 25)
+      const highs = num(s.highBound, 30)
+      const confirm = Math.max(1, Math.min(10, Math.round(num(s.confirm, 2))))
+      const rsiLabel = str(s.rsi) || 'RSI6'
+      const trendLabel = str(s.trend) || '均价线'
+      const net = str(s.trendMode) === 'net'
+      return {
+        desc: rsiLabel + ' 先跌破 ' + lows + '，随后连续 ' + confirm + ' 根都大于 ' + highs + '，且这 ' + (confirm + 1) + ' 根的 ' + trendLabel + (net ? '末根高于首根' : '一根比一根高'),
+        formula: rsiLabel + '[0] < ' + lows + ' 且之后 ' + confirm + ' 根都 > ' + highs + '，且 ' + trendLabel + (net ? '[末] > [首]' : ' 逐根抬高') + ' → 1，否则 0'
       }
     }
     if (op === 'minuteindex') {
@@ -5036,6 +5137,7 @@ export function apply(ctx, config) {
       worst: Math.min.apply(null, rets),
       avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length)
     }
+    Object.assign(summary, metricsFromReturns(rets))
     const run = {
       id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
       at: new Date().toISOString(),
@@ -5079,6 +5181,9 @@ export function apply(ctx, config) {
     const fields = Array.isArray(ds.fields) ? ds.fields : []
     const fieldKeys = new Set(fields.map((f) => f.key))
     const labelToKey = new Map(fields.map((f) => [f.label, f.key]))
+    // 持仓计算类：回测时按每笔持仓临时计算，不是数据表列，也和持仓页/数据库「持仓」表无关
+    const DYN_FIELDS = ['现价', '成本价', '持仓成本', '入场价', '持仓涨幅', '持仓跌幅', '持有根数', '持仓最高价', '持仓最低价', '最高浮盈', '最大浮亏', '回撤']
+    const isCondField = (name) => fieldKeys.has(name) || DYN_FIELDS.includes(name)
     const resolve = (list) => normalizeConditionList(list).map((c) => {
       let value = c.value
       let refField = c.refField
@@ -5097,8 +5202,7 @@ export function apply(ctx, config) {
         refField: refField ? (labelToKey.get(refField) || refField) : '',
         value
       })
-    }).filter((c) => (fieldKeys.has(c.field) || c.field === '持仓涨幅' || c.field === '持仓跌幅' || c.field === '现价' || c.field === '成本价' || c.field === '持仓成本')
-      && (!c.refField || fieldKeys.has(c.refField) || c.refField === '持仓涨幅' || c.refField === '持仓跌幅' || c.refField === '现价' || c.refField === '成本价' || c.refField === '持仓成本'))
+    }).filter((c) => isCondField(c.field) && (!c.refField || isCondField(c.refField)))
     const rawEntryGroups = Array.isArray(card.entryGroups) && card.entryGroups.length
       ? card.entryGroups
       : (Array.isArray(card.conditions) && card.conditions.length ? [{ logic: 'and', conditions: card.conditions }] : [])
@@ -5171,13 +5275,32 @@ export function apply(ctx, config) {
       const v = Number(row.values[openField.key])
       return Number.isFinite(v) && v > 0 ? v : priceOf(row)
     }
+    // 持仓最高/最低价：有「最高/最低」列就用它，否则退回价格列
+    const highField = fields.find((f) => /^最高/.test(f.label))
+    const lowField = fields.find((f) => /^最低/.test(f.label))
+    const highOf = (row) => {
+      const v = highField ? Number(row.values[highField.key]) : NaN
+      return Number.isFinite(v) && v > 0 ? v : priceOf(row)
+    }
+    const lowOf = (row) => {
+      const v = lowField ? Number(row.values[lowField.key]) : NaN
+      return Number.isFinite(v) && v > 0 ? v : priceOf(row)
+    }
     const matchCond = (row, c, ctx) => {
       let left
       const dynValue = (name) => {
-        if (name === '持仓涨幅') return ctx && ctx.entry ? (priceOf(row) / ctx.entry - 1) * 100 : NaN
-        if (name === '持仓跌幅') return ctx && ctx.entry ? (1 - priceOf(row) / ctx.entry) * 100 : NaN
-        if (name === '现价') return priceOf(row)
+        const px = priceOf(row)
+        if (name === '现价') return px
         if (name === '成本价' || name === '持仓成本') return ctx && ctx.entry ? ctx.entry : NaN
+        if (name === '入场价') return ctx && ctx.entryPrice ? ctx.entryPrice : NaN
+        if (name === '持有根数') return ctx && ctx.heldBars !== undefined ? ctx.heldBars : NaN
+        if (name === '持仓最高价') return ctx && ctx.high !== undefined ? ctx.high : NaN
+        if (name === '持仓最低价') return ctx && ctx.low !== undefined ? ctx.low : NaN
+        if (name === '持仓涨幅') return ctx && ctx.entry ? (px / ctx.entry - 1) * 100 : NaN
+        if (name === '持仓跌幅') return ctx && ctx.entry ? (1 - px / ctx.entry) * 100 : NaN
+        if (name === '最高浮盈') return ctx && ctx.entry && ctx.high !== undefined ? (ctx.high / ctx.entry - 1) * 100 : NaN
+        if (name === '最大浮亏') return ctx && ctx.entry && ctx.low !== undefined ? (1 - ctx.low / ctx.entry) * 100 : NaN
+        if (name === '回撤') return ctx && ctx.high ? (1 - px / ctx.high) * 100 : NaN
         return undefined
       }
       const dv = dynValue(c.field)
@@ -5256,9 +5379,14 @@ export function apply(ctx, config) {
         let reason = 'maxHold'
         let reasonDetail = ''
         let exitGroup = 0
+        let runHigh = entryPrice
+        let runLow = entryPrice
         for (let j = entryIdx + 1; j <= limit; j += 1) {
+          runHigh = Math.max(runHigh, highOf(scoped[j]))
+          runLow = Math.min(runLow, lowOf(scoped[j]))
+          const ctx = { entry: entryCost, entryPrice, heldBars: j - entryIdx, high: runHigh, low: runLow }
           if (stopC.length) {
-            const stopHit = stopC.find((c) => matchCond(scoped[j], c, { entry: entryCost }))
+            const stopHit = stopC.find((c) => matchCond(scoped[j], c, ctx))
             if (stopHit) {
               exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
               exitIdx = Math.min(j + 1, lastIdx, limit)
@@ -5271,8 +5399,8 @@ export function apply(ctx, config) {
           exitGroups.forEach((g, gi) => {
             if (!g.conditions.length) return
             const matched = g.logic === 'or'
-              ? g.conditions.filter((c) => matchCond(scoped[j], c, { entry: entryCost }))
-              : (g.conditions.every((c) => matchCond(scoped[j], c, { entry: entryCost })) ? g.conditions : [])
+              ? g.conditions.filter((c) => matchCond(scoped[j], c, ctx))
+              : (g.conditions.every((c) => matchCond(scoped[j], c, ctx)) ? g.conditions : [])
             if (matched.length) matchedGroups.push({ gi, logic: g.logic, conditions: matched })
           })
           if (matchedGroups.length) {
@@ -5306,6 +5434,13 @@ export function apply(ctx, config) {
       for (const row of scoped) { if (entryHit(row) && passFilter(row)) entrySignals += 1 }
       const rets = trades.map((t) => t.ret)
       const wins = rets.filter((r) => r > 0).length
+      const summary = {
+        rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length,
+        avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets),
+        avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length),
+        stopExits: trades.filter((t) => t.reason === 'stop').length
+      }
+      Object.assign(summary, metricsFromReturns(rets))
       const run = {
         id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
         at: new Date().toISOString(), mode: 'pair', cardId: card.id, cardName: card.name,
@@ -5313,7 +5448,7 @@ export function apply(ctx, config) {
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
         holdDays, noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
-        summary: { rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length, avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets), avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length), stopExits: trades.filter((t) => t.reason === 'stop').length },
+        summary,
         sample: trades.slice(0, 50), trades: trades.slice(0, 2000)
       }
       state.backtests = [run].concat(state.backtests || []).slice(0, 20)
@@ -5343,6 +5478,11 @@ export function apply(ctx, config) {
     }
     if (!signals) throw bad('没有触发信号')
     const wins = rets.filter((r) => r > 0).length
+    const summary = {
+      rows: scoped.length, computed: signals, signals, wins, winRate: wins / signals,
+      avgReturn: rets.reduce((a, b) => a + b, 0) / signals, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets)
+    }
+    Object.assign(summary, metricsFromReturns(rets))
     const run = {
       id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
       at: new Date().toISOString(), mode: 'card', cardId: card.id, cardName: card.name,
@@ -5350,7 +5490,7 @@ export function apply(ctx, config) {
       stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
       rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
       holdDays, direction, priceField, conditions: signalList,
-      summary: { rows: scoped.length, computed: signals, signals, wins, winRate: wins / signals, avgReturn: rets.reduce((a, b) => a + b, 0) / signals, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets) },
+      summary,
       sample: samples
     }
     state.backtests = [run].concat(state.backtests || []).slice(0, 20)
@@ -5790,6 +5930,15 @@ export function apply(ctx, config) {
       state.backtests = (state.backtests || []).filter((r) => r.id !== id)
       return state
     },
+    updateBacktest(state, payload) {
+      const id = str(payload?.id).trim()
+      const run = (state.backtests || []).find((r) => r.id === id)
+      if (!run) throw bad('找不到这条回测记录')
+      if (payload && Object.prototype.hasOwnProperty.call(payload, 'stockValue')) {
+        run.stockValue = str(payload.stockValue).trim().slice(0, 60)
+      }
+      return state
+    },
     scanDir(state, payload) {
       const dir = str(payload?.dir).trim() || dataFolder
       if (!existsSync(dir)) {
@@ -6102,6 +6251,12 @@ export function apply(ctx, config) {
         band: num(payload?.band, 0.002),
         pierce: Math.max(0, Math.min(0.1, num(payload?.pierce, 0))),
         prior: num(payload?.prior, 3),
+        rsi: str(payload?.rsi),
+        trend: str(payload?.trend),
+        lowBound: num(payload?.lowBound, 25),
+        highBound: num(payload?.highBound, 30),
+        confirm: Math.max(1, Math.min(10, Math.round(num(payload?.confirm, 2)))),
+        trendMode: str(payload?.trendMode) === 'net' ? 'net' : 'each',
         out: str(payload?.out)
       }
       const added = applyRuleToDataset(ds, { logic: JSON.stringify({ steps: [step] }) })
@@ -6450,6 +6605,10 @@ export function apply(ctx, config) {
       if (params.pierce !== undefined) step.pierce = Math.max(0, Math.min(0.1, num(params.pierce, 0)))
       if (params.descending !== undefined) step.descending = params.descending !== false
       if (params.yang !== undefined) step.yang = params.yang !== false
+      if (params.lowBound !== undefined) step.lowBound = num(params.lowBound, 25)
+      if (params.highBound !== undefined) step.highBound = num(params.highBound, 30)
+      if (params.confirm !== undefined) step.confirm = Math.max(1, Math.min(10, Math.round(num(params.confirm, 2))))
+      if (params.trendMode !== undefined) step.trendMode = str(params.trendMode) === 'net' ? 'net' : 'each'
       const { done, errors } = recomputeAppliedColumns(ds)
       dbSaveDataset(ds)
       state.datasets = dbLoadDatasets({ withRows: false })

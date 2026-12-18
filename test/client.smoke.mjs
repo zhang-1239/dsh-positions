@@ -94,6 +94,21 @@ const theory = {
     }
   ],
   cards: [{ id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察', conditions: [{ field: 'f1', op: '>', value: 1 }] }],
+  backtests: [{
+    id: 'bt-1', at: '2026-12-16T14:36:00.000Z', mode: 'pair', cardId: 'card-1', cardName: '缩量反抽', holdDays: 15,
+    datasetName: '板块强度', stockValue: '', stockField: '',
+    summary: {
+      trades: 3, signals: 3, winRate: 0.6667, avgReturn: 0.02, expectancy: 0.02,
+      profitFactor: 1.8, payoff: 1.5, maxDrawdown: 0.08, best: 0.05, worst: -0.03, rows: 100
+    },
+    trades: [{
+      openAt: '2026-12-16 14:30', openPrice: 10, closeAt: '2026-12-16 14:40', closePrice: 10.2,
+      bars: 10, ret: 0.02, grossRet: 0.0201, reason: 'exit', exitGroup: 1, entryGroup: 1,
+      entryDetail: '入场情景 1（且）：最低 <= 均价线 × 1.005 且 最低 >= 均价线 × 0.995 且 收盘 > 均价线 × 1 且 收盘 >= 开盘 × 1 且 总手 > 量均20 × 1.2',
+      reasonDetail: '出场：情景1（且）：收盘 >= 开盘 × 1.05'
+    }],
+    sample: []
+  }],
   localTemplates: [{ id: 'local-0', name: '回踩拐头', description: '依赖均价线：最低不破黄线', desc: '', formula: '', steps: [{ op: 'pullback', vwap: '均价线', low: '最低', source: '收盘', open: '开盘', band: 0.002, pierce: 0, prior: 3, out: '回踩拐头' }] }],
   datasets: [{
     id: 'ds-1',
@@ -177,6 +192,10 @@ globalThis.fetch = async (url, opts = {}) => {
         },
         warning: ''
       }
+    }
+    if (body.type === 'updateBacktest' && Array.isArray(theory.backtests)) {
+      const run = theory.backtests.find((x) => x.id === body.payload.id)
+      if (run) run.stockValue = body.payload.stockValue
     }
     if (body.type === 'previewStandard') {
       theory.lastFieldPreview = { ok: true, rows: 3, computed: 2, counts: { 低: 1, 高: 1 }, samples: [{ date: '2026-01-05', result: { band: '低' } }] }
@@ -399,6 +418,7 @@ assert.ok(all.includes('按计划 100%'), '应显示按计划比例')
 assert.ok(all.includes('最近 2026-12-01'), '应显示最近验证日期')
 assert.ok(!all.includes('(已删除)'), '策略卡视图不应出现孤儿日志')
 assert.ok(all.includes('卖出'), '策略卡应显示「卖出」状态标签')
+assert.ok(!all.includes('策略卡统计'), '顶部重复的策略卡统计表应已删除（下方主表已有验证/胜率）')
 console.log('FILTER DEBUG', all.split('\n').filter((l) => /全部|实盘策略|买入|卖出|空策略|等待/.test(l)).slice(0, 12).join(' || '))
   assert.ok(all.includes('全部 1') && all.includes('实盘策略 0') && all.includes('买入 0') && all.includes('卖出 1') && all.includes('空策略 0'), '应有按类型的筛选与数量')
 const cardTab = findTheoryTab('策略卡')
@@ -412,11 +432,107 @@ all = texts(tree).join('\n')
 assert.ok(all.includes('这个状态下还没有策略卡'), '筛选空态应提示')
 await click('买入 0')
 
+// 策略卡编辑：条件字段分类 + 比较列也是字段下拉 + 勾全天联动
+await clickExact('编辑')
+{
+  const optGroups = []
+  walk(tree, (n) => { if (n.type === 'optgroup') optGroups.push(n) })
+  const groupLabels = optGroups.map((g) => g.props.label)
+  assert.ok(groupLabels.includes('同花顺原字段') && groupLabels.includes('快速补列') && groupLabels.includes('用户本地字段'),
+    '条件字段应分为 同花顺原字段 / 快速补列 / 用户本地字段：' + groupLabels.join('、'))
+  assert.ok(!groupLabels.some((l) => String(l).indexOf('表：') === 0), '不应再按表名分组')
+  const ths = optGroups.find((g) => g.props.label === '同花顺原字段')
+  const thsLabels = (ths.children || []).map((o) => texts(o).join('').trim())
+  assert.deepStrictEqual(thsLabels, ['时间', '开盘', '最高', '最低', '收盘', '涨幅', '振幅', '总手', '金额', '换手%', '成交次数'],
+    '同花顺原字段应按固定顺序')
+  const quick = optGroups.find((g) => g.props.label === '快速补列')
+  assert.ok((quick.children || []).some((o) => texts(o).join('').trim() === '量比'), '快速补列应含量比')
+  const local = optGroups.find((g) => g.props.label === '用户本地字段')
+  assert.ok((local.children || []).some((o) => texts(o).join('').trim() === '回踩拐头'), '用户本地字段应含回踩拐头')
+  const dyn = optGroups.find((g) => g.props.label === '持仓计算类')
+  assert.ok(dyn, '应有单独的「持仓计算类」分组')
+  assert.ok(!groupLabels.includes('持仓动态'), '原「持仓动态」分组应改名')
+  const dynLabels = (dyn.children || []).map((o) => texts(o).join('').trim())
+  for (const name of ['现价', '成本价', '入场价', '持有根数', '持仓最高价', '最高浮盈', '回撤']) {
+    assert.ok(dynLabels.includes(name), '持仓计算类应含：' + name)
+  }
+  assert.ok(!dynLabels.includes('日期') && !dynLabels.includes('股票'), '持仓计算类不应混入数据库「持仓」表的列')
+  const refSelect = findNode((n) => n.type === 'select' &&
+    (n.children || []).some((c) => c && c.type === 'option' && texts(c).join('').trim() === '比较列'))
+  assert.ok(refSelect && (refSelect.children || []).some((c) => c && c.type === 'optgroup'), '比较列应是字段下拉')
+  const slotInput = (label) => {
+    const box = findNode((n) => n.type === 'label' && texts(n).join('').includes(label) &&
+      (n.children || []).some((c) => c.type === 'input'))
+    return box && (box.children || []).find((c) => c.type === 'input')
+  }
+  const allDay = slotInput('全天（9:30-15:00）')
+  assert.ok(allDay, '应有全天勾选框')
+  allDay.props.onChange()
+  tree = await render()
+  for (const label of ['早盘（9:35-10:30）', '上午（10:30-11:30）', '午后（13:00-14:30）', '尾盘（14:30-15:00）', '全天（9:30-15:00）']) {
+    const input = slotInput(label)
+    assert.ok(input && input.props.checked === true, '勾全天应自动勾上：' + label)
+  }
+  console.log('OK 策略卡字段分类：同花顺原字段固定顺序 / 快速补列 / 用户本地字段 / 比较列下拉 / 全天联动')
+}
+await clickExact('取消')
+
 // 回测：选规则 + 选数据 + 流式说明
 await click('回测')
 all = texts(tree).join('\n')
 assert.ok(all.includes('开始回测'), '回测页应有开始回测')
 assert.ok(all.includes('流式读取'), '回测页应说明不会整表加载')
+assert.ok(all.includes('数据范围'), '数据范围应有加粗标题')
+assert.ok(all.includes('持有周期'), '数据范围上面应有加粗的持有周期标题')
+assert.ok(findNode((n) => n.type === 'strong' && texts(n).join('').trim() === '价格列'), '价格列应是加粗字段名')
+assert.ok(findNode((n) => n.type === 'select' && (n.children || []).some((c) => c && c.type === 'option' && texts(c).join('').trim() === '选字段')),
+  '价格列后面应有可选字段的下拉框')
+assert.ok(!all.includes('卖信号'), '买信号/卖信号下拉框应已删除')
+await click('历史回测')
+all = texts(tree).join('\n')
+for (const col of ['最大持有K线根数', '样本', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤']) {
+  assert.ok(all.includes(col), '历史测算表头应有：' + col)
+}
+assert.ok(all.includes('2.00%') && all.includes('1.80') && all.includes('8.00%'), '历史测算行应显示期望值/盈利因子/最大回撤')
+assert.ok(findButtonExact('导出'), '历史测算行应在删除前有导出按钮')
+const histRow = findNode((n) => n.type === 'tr' && texts(n).join('').includes('缩量反抽') && texts(n).join('').includes('导出'))
+assert.ok(histRow, '导出按钮应在这一行里')
+assert.ok((histRow.children || []).some((td) => texts(td).join('').trim() === '15 根'), '历史测算行应在样本前显示用户设置的最大持有K线根数')
+const histHead = findNode((n) => n.type === 'tr' && (n.children || []).some((th) => texts(th).join('').trim() === '最大持有K线根数'))
+const histHeads = (histHead && histHead.children ? histHead.children : []).map((th) => texts(th).join('').trim())
+assert.ok(histHeads.indexOf('最大持有K线根数') === histHeads.indexOf('样本') - 1, '最大持有K线根数应在样本前面一列')
+const histModal = findNode((n) => n.type === 'div' && n.props && n.props.className === 'pos-modal')
+assert.ok(histModal && histModal.props.style && histModal.props.style.maxWidth === 1280, '历史测算弹窗应加宽到能放下全部操作')
+const stockSpan = findNode((n) => n.type === 'span' && n.props && n.props.title === '点击修改股票名称')
+assert.ok(stockSpan, '历史行股票名称应可点击修改')
+stockSpan.props.onClick()
+tree = await render()
+let stockInput = findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '全部')
+assert.ok(stockInput, '点股票名称后应变成输入框')
+stockInput.props.onChange({ target: { value: '三花智控' } })
+tree = await render()
+stockInput = findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '全部')
+await stockInput.props.onBlur()
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('三花智控'), '改完股票名称后历史行应显示新名称')
+await clickExact('查看详情')
+all = texts(tree).join('\n')
+assert.ok(!all.includes('交易 3 笔'), '测算详情红框里的交易笔数/胜率/平均收益应已删除')
+assert.ok(all.includes('期望值 2.00%') && all.includes('盈利因子 1.80') && all.includes('盈亏比 1.50') && all.includes('最大回撤 8.00%'),
+  '测算详情外层应显示期望值/盈利因子/盈亏比/最大回撤')
+assert.ok(findNode((n) => n.type === 'table' && n.props && n.props.style && n.props.style.tableLayout === 'fixed'),
+  '开仓平仓明细表应固定列宽，长入场条件换行而不是把后面列顶出去')
+assert.ok(findNode((n) => n.type === 'td' && n.props && n.props.style && n.props.style.whiteSpace === 'normal'),
+  '入场情景/离场原因单元格应允许换行')
+assert.ok(findButtonExact('导出表格（CSV）'), '测算详情应有导出表格（CSV）按钮')
+{
+  const backBtns = []
+  walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '返回列表') backBtns.push(n) })
+  assert.strictEqual(backBtns.length, 1, '测算详情只保留顶部一个「返回列表」，底部那个应删除')
+}
+await clickExact('返回列表')
+await clickExact('关闭')
 console.log('OK 回测页：规则 + 数据 + 流式读取说明')
 
 // 灵感：新分类「避雷」可显示、可提交
