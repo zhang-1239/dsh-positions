@@ -184,7 +184,12 @@ window.__ModuleLoader__.load({
 .pos-btn:disabled { opacity:.5; cursor:default; }
 .pos-card { background:#fff; border:1px solid #dde3ee; border-radius:12px; }
 .pos-form { display:flex; gap:8px; align-items:center; flex-wrap:nowrap; overflow-x:auto; padding:10px 12px; margin-bottom:12px; }
-.pos-input, .pos-select { height:30px; border-radius:8px; border:1px solid #dde3ee; background:#fff; color:#1f2937; padding:0 8px; font-size:12px; }
+  .pos-input, .pos-select { height:30px; border-radius:8px; border:1px solid #dde3ee; background:#fff; color:#1f2937; padding:0 8px; font-size:12px; }
+  .pos-scenario-box { border:2px solid #4f6ea9; border-radius:8px; padding:8px; margin-bottom:8px; background:#fff; }
+  .pos-scenario-step { border:1.5px solid #6a86ba; border-radius:8px; padding:8px; margin-bottom:6px; background:#fff; }
+  .pos-cond-row { display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap; }
+  .pos-cond-side { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:4px 6px; border:1px solid #b9c8e0; border-radius:8px; background:#f8fafc; }
+  .pos-cond-side-label { font-size:11px; color:#475467; font-weight:600; white-space:nowrap; }
 .pos-input.num { width:84px; text-align:right; }
 .pos-tabs { display:flex; gap:8px; align-items:center; }
 .pos-tab { border:none; background:none; font-size:20px; font-weight:600; color:#98a2b3; cursor:pointer; padding:0 2px 4px; }
@@ -3205,11 +3210,25 @@ window.__ModuleLoader__.load({
       { key: 'wait', label: '等待', color: '#667085' }
     ]
     const actionOf = (key) => CARD_ACTIONS.find((a) => a.key === key) || CARD_ACTIONS[2]
+    // 情景：单根（conditions）或时序（steps：锚点 offset=0 + 后续偏移）
+    const cardEntryGroups = (card) => (Array.isArray(card && card.entryGroups) && card.entryGroups.length
+      ? card.entryGroups
+      : [{ logic: 'and', conditions: (card && card.conditions) || [] }])
+    const cardExitGroups = (card) => (Array.isArray(card && card.exitGroups) && card.exitGroups.length
+      ? card.exitGroups
+      : [{ logic: (card && card.exitLogic) === 'or' ? 'or' : 'and', conditions: (card && card.exitConditions) || [] }])
+    const scenarioStepsOf = (g) => (Array.isArray(g && g.steps) && g.steps.length ? g.steps : null)
+    const scenarioCondCount = (g) => {
+      const steps = scenarioStepsOf(g)
+      if (steps) return steps.reduce((n, s) => n + ((s && s.conditions) || []).length, 0)
+      return ((g && g.conditions) || []).length
+    }
+    const scenarioHasOffsets = (g) => (Array.isArray(g && g.steps) && g.steps.some((s) => Number(s.offset) > 0))
     // 策略卡的「类型」：按有没有入场/出场条件推导（不再依赖 action 下拉）
     const cardTypeLabel = (card) => {
       if (card.action === 'sell') return '信号测试-卖出'
-      const hasIn = (card.conditions || []).length > 0 || (Array.isArray(card.entryGroups) && card.entryGroups.some((g) => (g.conditions || []).length))
-      const hasOut = (card.exitConditions || []).length > 0 || (Array.isArray(card.exitGroups) && card.exitGroups.some((g) => (g.conditions || []).length))
+      const hasIn = cardEntryGroups(card).some((g) => scenarioCondCount(g) > 0)
+      const hasOut = cardExitGroups(card).some((g) => scenarioCondCount(g) > 0)
       if (hasIn && hasOut) return '实盘策略'
       if (hasIn) return '信号测试-买入'
       if (hasOut) return '信号测试-卖出'
@@ -3222,6 +3241,22 @@ window.__ModuleLoader__.load({
       { key: 'wait', label: '空策略', color: '#667085' }
     ]
     const MAIN_TYPE_OPTIONS = ['游资', '机构', '量化', '散户', '混合']
+    // 同花顺导出数据的固定字段顺序（无论什么周期都是这 11 个）
+    const THS_FIELDS = ['时间', '开盘', '最高', '最低', '收盘', '涨幅', '振幅', '总手', '金额', '换手%', '成交次数']
+    // 策略卡里的「持仓计算类」动态字段（回测时按每笔持仓临时计算，不是数据表列）
+    const HOLDING_CALC_FIELDS = [
+      { label: '现价', type: 'number', unit: '', desc: '当前 K 线的价格（取回测表单里自动识别的价格列）', formula: '现价 = 当前根的价格列值' },
+      { label: '成本价', type: 'number', unit: '', desc: '本次入场成本：入场成交价加滑点，再乘（1 + 单边手续费）', formula: '成本价 =（入场成交价 + 单边滑点）×（1 + 单边手续费）' },
+      { label: '入场价', type: 'number', unit: '', desc: '本次实际成交价（不含滑点、手续费）', formula: '入场价 = 入场那根的成交价（按持仓周期里的买入时点）' },
+      { label: '持仓涨幅', type: 'number', unit: '%', desc: '现价相对成本价的涨幅', formula: '（现价 ÷ 成本价 − 1）× 100' },
+      { label: '持仓跌幅', type: 'number', unit: '%', desc: '现价相对成本价的跌幅', formula: '（1 − 现价 ÷ 成本价）× 100' },
+      { label: '持有根数', type: 'number', unit: '根', desc: '入场后经过了几根 K 线（入场那根为 0）', formula: '持有根数 = 当前根序号 − 入场根序号' },
+      { label: '持仓最高价', type: 'number', unit: '', desc: '入场以来出现过的最高价（优先用表里的「最高」列）', formula: '持仓最高价 = max(入场以来每根的最高价)' },
+      { label: '持仓最低价', type: 'number', unit: '', desc: '入场以来出现过的最低价（优先用表里的「最低」列）', formula: '持仓最低价 = min(入场以来每根的最低价)' },
+      { label: '最高浮盈', type: 'number', unit: '%', desc: '入场以来最高价相对成本价的涨幅', formula: '（持仓最高价 ÷ 成本价 − 1）× 100' },
+      { label: '最大浮亏', type: 'number', unit: '%', desc: '入场以来最低价相对成本价的跌幅', formula: '（1 − 持仓最低价 ÷ 成本价）× 100' },
+      { label: '回撤', type: 'number', unit: '%', desc: '从入场以来最高价回落了多少', formula: '（1 − 现价 ÷ 持仓最高价）× 100' }
+    ]
     const TIME_SLOT_OPTIONS = ['早盘（9:35-10:30）', '上午（10:30-11:30）', '午后（13:00-14:30）', '尾盘（14:30-15:00）', '全天（9:30-15:00）']
     const TIME_PERIOD_OPTIONS = ['分时', '日线', '周线', '月线']
     const toggleInList = (list, value) => {
@@ -3307,6 +3342,43 @@ window.__ModuleLoader__.load({
         plannedRate: mine.length ? Math.round((plannedCount / mine.length) * 100) : null,
         lastDate
       }
+    }
+
+    function backtestCardStats(card, runs) {
+      const mine = (runs || []).filter((r) => r && r.cardId === card.id)
+      let samples = 0
+      let wins = 0
+      let weightedPayoff = 0
+      let payoffWeight = 0
+      for (const run of mine) {
+        const sum = (run && run.summary) || {}
+        const nRaw = sum.trades !== undefined ? sum.trades : (sum.signals !== undefined ? sum.signals : sum.computed)
+        const n = Number(nRaw)
+        const count = Number.isFinite(n) && n > 0 ? n : 0
+        samples += count
+        const w = Number(sum.wins)
+        wins += Number.isFinite(w) ? w : (count && Number.isFinite(Number(sum.winRate)) ? Math.round(Number(sum.winRate) * count) : 0)
+        const p = Number(sum.payoff)
+        if (Number.isFinite(p) && count > 0) {
+          weightedPayoff += p * count
+          payoffWeight += count
+        }
+      }
+      return {
+        refs: mine.length,
+        samples,
+        wins,
+        winRate: samples ? wins / samples : null,
+        payoff: payoffWeight ? weightedPayoff / payoffWeight : null
+      }
+    }
+    const CARD_METRIC_TIPS = {
+      回测验证: '关联的回测记录数（最多保留最近 20 次）；括号内是这些回测的总样本笔数',
+      回测胜率: '所有关联回测的胜场 ÷ 总样本（交易笔数或信号次数），括号为 胜场/样本',
+      回测盈亏比: '各次回测的平均盈利 ÷ 平均亏损，按各次回测样本数加权',
+      交易验证: '关联的交易日志条数',
+      交易胜率: '交易日志里盈利笔数 ÷ 总笔数',
+      交易盈亏比: '交易日志的平均盈亏比'
     }
 
     // 回测得时间显示：分时表显示到分钟（YYYY-MM-DD HH:MM），日线只显示日期
@@ -3934,6 +4006,30 @@ window.__ModuleLoader__.load({
       const newCard = () => setCardDraft({ id: '', name: '', tag: '', action: 'wait', ifText: '', thenText: '', elseText: '' })
       const saveCard = async () => {
         if (!cardDraft || !cardDraft.name.trim()) { setNote('策略卡名称不能为空'); return }
+        for (const [kind, groups] of [['入场', cardDraft.entryGroups || []], ['出场', cardDraft.exitGroups || []]]) {
+          for (const g of (Array.isArray(groups) ? groups : [])) {
+            if (!g || !Array.isArray(g.steps) || !g.steps.length) continue
+            let anchor = false
+            for (let si = 0; si < g.steps.length; si += 1) {
+              const s = g.steps[si]
+              const offset = Number(s.offset)
+              if (!Number.isFinite(offset) || offset < 0 || offset > 1000 || Math.round(offset) !== offset) {
+                setNote(kind + '时序情景的偏移要填 0~1000 的整数')
+                return
+              }
+              if (si === 0 ? offset !== 0 : offset < 1) {
+                setNote(kind + '时序情景第1根必须是锚点（偏移 0），后面的偏移至少为 1')
+                return
+              }
+              if (!(s.conditions || []).some((c) => c && String(c.field || '').trim())) {
+                setNote(kind + '时序情景的每一根都要至少有一条条件')
+                return
+              }
+              if (offset === 0) anchor = true
+            }
+            if (!anchor) { setNote(kind + '时序情景缺第1根（锚点）'); return }
+          }
+        }
         await act('saveCard', { card: cardDraft })
         setCardDraft(null)
         setNote('策略卡已保存')
@@ -4036,7 +4132,7 @@ window.__ModuleLoader__.load({
         setDbDraft(JSON.parse(JSON.stringify(full)))
         setDbDirty(false)
         setDbFilter('')
-        setDbLimit(10)
+        setDbLimit(full.id === FIELD_DICT_ID ? 500 : 10)
       }
       const newDataset = (template) => {
         if (dbDirty && !window.confirm('当前数据集有未保存改动，新建会丢掉，继续？')) return
@@ -4547,7 +4643,10 @@ window.__ModuleLoader__.load({
 
       const linkedCard = logDraft ? cards.find((c) => c.id === logDraft.cardId) : null
       const looseLogs = logs.filter((l) => !cards.some((c) => c.id === l.cardId))
-      const untestedCards = cards.filter((c) => !logs.some((l) => l.cardId === c.id)).length
+      const untestedCards = cards.filter((c) =>
+        !logs.some((l) => l.cardId === c.id) &&
+        !(((data && data.backtests) || []).some((r) => r.cardId === c.id))
+      ).length
       const dedupeDatasets = (list) => {
         const byPath = new Map()
         const out = []
@@ -4570,7 +4669,6 @@ window.__ModuleLoader__.load({
       const btInputs = btStdDef ? (btStdDef.inputs || []).filter((i) => i.type !== 'standard') : []
       const btRuns = (data && data.backtests) ? data.backtests : []
       // 策略卡条件字段：同花顺原字段（固定顺序）→ 快速补列 → 用户本地字段 → 持仓计算类（回测临时字段）
-      const THS_FIELDS = ['时间', '开盘', '最高', '最低', '收盘', '涨幅', '振幅', '总手', '金额', '换手%', '成交次数']
       const fieldGroups = (() => {
         const list = dedupeDatasets(datasets).filter((d) => d.id !== 'ds-positions')
         const groups = []
@@ -4594,8 +4692,7 @@ window.__ModuleLoader__.load({
         // 持仓计算类 = 回测时按每笔持仓临时算的字段，不是数据库「持仓」表的列
         groups.push({
           label: '持仓计算类',
-          options: ['现价', '成本价', '入场价', '持仓涨幅', '持仓跌幅', '持有根数', '持仓最高价', '持仓最低价', '最高浮盈', '最大浮亏', '回撤']
-            .map((v) => ({ value: v, text: v }))
+          options: HOLDING_CALC_FIELDS.map((f) => ({ value: f.label, text: f.label }))
         })
         return groups
       })()
@@ -4608,22 +4705,150 @@ window.__ModuleLoader__.load({
             g.options.map((o) => h('option', { key: o.value, value: o.value }, o.text)))))
       }
 
+      const lagField = (label, title, value, onChange) => h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4 } },
+        h('span', { style: { fontSize: 11, color: '#475467', whiteSpace: 'nowrap' } }, label),
+        h('input', {
+          className: 'pos-input', style: { width: 46 }, type: 'number', min: 0, max: 1000, placeholder: '0',
+          title, value, onChange
+        }),
+        h('span', { style: { fontSize: 11, color: '#667085', whiteSpace: 'nowrap' } }, '根'))
       const slotEditor = (list, apply) => h('div', null,
-        (list || []).map((c, ci) => h('div', { key: ci, style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' } },
-          fieldSelect(c.field, (v) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { field: v }) : x)))),
-          h('select', { className: 'pos-select', style: { width: 64 }, value: c.op, onChange: (e) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { op: e.target.value }) : x))) },
-            ['>', '<', '>=', '<=', '==', '!='].map((o) => h('option', { key: o, value: o }, o))),
-          h('input', { className: 'pos-input', style: { width: 90 }, placeholder: '值', value: c.value, onChange: (e) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { value: e.target.value }) : x))) }),
-          fieldSelect(c.refField, (v) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { refField: v }) : x))), '比较列'),
-          h('input', {
-            className: 'pos-input', style: { width: 74 }, type: 'number', step: '0.001', placeholder: '×倍数',
-            title: '比较列的倍数（可小数，如 0.997）',
-            value: c.refFactor === undefined || c.refFactor === null ? '' : c.refFactor,
-            onChange: (e) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, { refFactor: e.target.value }) : x)))
-          }),
-          h('button', { className: 'pos-mini', style: { marginBottom: 0 }, onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '' }])) }, '+ 条件'),
-          h('button', { className: 'pos-link danger', onClick: () => apply((list || []).filter((_, i) => i !== ci)) }, '删除'))),
+        (list || []).map((c, ci) => {
+          const update = (patch) => apply((list || []).map((x, i) => (i === ci ? Object.assign({}, x, patch) : x)))
+          const refMode = Boolean(c.refField)
+          return h('div', { key: ci, className: 'pos-cond-row' },
+            h('div', { className: 'pos-cond-side' },
+              h('span', { className: 'pos-cond-side-label' }, '左边'),
+              fieldSelect(c.field, (v) => update({ field: v })),
+              lagField('字段取前', '字段取前 N 根的值（0/空=本根，1=前1根）；持仓计算类字段不支持取前 N 根',
+                Number(c.fieldOffset) > 0 ? c.fieldOffset : '', (e) => update({ fieldOffset: e.target.value }))),
+            h('select', { className: 'pos-select', style: { width: 64 }, value: c.op, onChange: (e) => update({ op: e.target.value }) },
+              ['>', '<', '>=', '<=', '==', '!='].map((o) => h('option', { key: o, value: o }, o))),
+            h('div', { className: 'pos-cond-side' },
+              h('span', { className: 'pos-cond-side-label' }, '右边'),
+              refMode
+                ? h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+                    fieldSelect(c.refField, (v) => update({ refField: v }), '比较列'),
+                    lagField('比较列取前', '比较列取前 N 根的值（0/空=本根，1=前1根）；持仓计算类字段不支持取前 N 根',
+                      Number(c.refOffset) > 0 ? c.refOffset : '', (e) => update({ refOffset: e.target.value })),
+                    h('span', { style: { fontSize: 11, color: '#475467', whiteSpace: 'nowrap' } }, '×倍数'),
+                    h('input', {
+                      className: 'pos-input', style: { width: 62 }, type: 'number', step: '0.001', placeholder: '1',
+                      title: '比较列的倍数（可小数，如 0.997）',
+                      value: c.refFactor === undefined || c.refFactor === null ? '' : c.refFactor,
+                      onChange: (e) => update({ refFactor: e.target.value })
+                    }),
+                    h('button', {
+                      className: 'pos-link', style: { fontSize: 11 }, title: '去掉比较列，改用固定值',
+                      onClick: () => update({ refField: '' })
+                    }, '改用固定值'))
+                : h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
+                    h('span', { style: { fontSize: 11, color: '#667085', whiteSpace: 'nowrap' } }, '固定值'),
+                    h('input', { className: 'pos-input', style: { width: 90 }, placeholder: '值', value: c.value, onChange: (e) => update({ value: e.target.value }) }),
+                    h('span', { style: { fontSize: 11, color: '#667085', whiteSpace: 'nowrap' } }, '或'),
+                    fieldSelect(c.refField, (v) => update({ refField: v }), '比较列'))),
+            h('button', { className: 'pos-mini', style: { marginBottom: 0 }, onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '' }])) }, '+ 条件'),
+            h('button', { className: 'pos-link danger', onClick: () => apply((list || []).filter((_, i) => i !== ci)) }, '删除'))
+        }),
         (list || []).length ? null : h('button', { className: 'pos-mini', onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '' }])) }, '+ 条件'))
+
+      // 一个情景的编辑器：单根（当前根）或时序（锚点 + 偏移根）
+      const scenarioEditor = (g, gi, title, groups, setGroups) => {
+        const group = g || { logic: 'and', conditions: [] }
+        const steps = Array.isArray(group.steps) && group.steps.length ? group.steps : null
+        const mode = steps ? 'seq' : 'single'
+        const setGroup = (patch) => setGroups(groups.map((x, i) => (i === gi ? Object.assign({}, x, patch) : x)))
+        const writeSteps = (nextSteps) => {
+          const anchor = nextSteps.find((s) => Number(s.offset) === 0) || nextSteps[0] || null
+          setGroup({
+            steps: nextSteps,
+            logic: anchor && anchor.logic === 'or' ? 'or' : 'and',
+            conditions: (anchor && anchor.conditions) || []
+          })
+        }
+        const switchMode = (nextMode) => {
+          if (nextMode === 'seq') {
+            if (steps) return
+            writeSteps([
+              { offset: 0, logic: group.logic === 'or' ? 'or' : 'and', conditions: (group.conditions && group.conditions.length) ? group.conditions : [{ field: '', op: '>', value: '' }] },
+              { offset: 1, logic: 'and', conditions: [{ field: '', op: '>', value: '' }] }
+            ])
+          } else {
+            if (!steps) return
+            const anchor = steps.find((s) => Number(s.offset) === 0) || steps[0] || null
+            setGroups(groups.map((x, i) => {
+              if (i !== gi) return x
+              const next = Object.assign({}, x, {
+                logic: anchor && anchor.logic === 'or' ? 'or' : 'and',
+                conditions: (anchor && anchor.conditions) || []
+              })
+              delete next.steps
+              return next
+            }))
+          }
+        }
+        const patchStep = (si, patch) => writeSteps(steps.map((s, i) => (i === si ? Object.assign({}, s, patch) : s)))
+        const addStep = () => {
+          const list = steps || []
+          const maxOffset = list.reduce((m, s) => Math.max(m, Number(s.offset) || 0), 0)
+          writeSteps(list.concat([{ offset: maxOffset + 1, logic: 'and', conditions: [{ field: '', op: '>', value: '' }] }]))
+        }
+        const removeStep = (si) => writeSteps(steps.filter((_, i) => i !== si))
+        const deleteGroup = () => setGroups(groups.filter((_, i) => i !== gi))
+        const stepBlock = (step, si) => {
+          const isAnchor = si === 0
+          return h('div', { key: 'step-' + si, className: 'pos-scenario-step' },
+            h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' } },
+              isAnchor
+                ? h('strong', { style: { fontSize: 12 } }, '第1根（锚点，偏移 0）')
+                : h('strong', { style: { fontSize: 12 } }, '锚点后第'),
+              isAnchor ? null : h('input', {
+                className: 'pos-input', style: { width: 64 }, type: 'number', min: 1, max: 1000,
+                title: '这一步是锚点后第几根；1=下一根',
+                value: step.offset === undefined ? '' : step.offset,
+                onChange: (e) => patchStep(si, { offset: e.target.value })
+              }),
+              isAnchor ? null : h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '根'),
+              h('select', {
+                className: 'pos-select', style: { width: 120 }, title: '这一根内多条条件的关系',
+                value: step.logic === 'or' ? 'or' : 'and',
+                onChange: (e) => patchStep(si, { logic: e.target.value })
+              },
+              h('option', { value: 'and' }, '全部满足（且）'),
+              h('option', { value: 'or' }, '任一满足（或）')),
+              isAnchor ? null : h('button', { className: 'pos-link danger', onClick: () => removeStep(si) }, '删除这一根')),
+            slotEditor(step.conditions || [], (list) => patchStep(si, { conditions: list }))
+          )
+        }
+        return h('div', { key: gi, className: 'pos-scenario-box' },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4, flexWrap: 'wrap' } },
+            h('strong', { style: { fontSize: 12 } }, title),
+            h('select', {
+              className: 'pos-select', style: { width: 170 }, title: '单根=只看当前这一根；时序=第1根锚点后按偏移核对',
+              value: mode,
+              onChange: (e) => switchMode(e.target.value)
+            },
+            h('option', { value: 'single' }, '单根（只看当前根）'),
+            h('option', { value: 'seq' }, '时序（锚点+偏移）')),
+            h('button', { className: 'pos-link danger', onClick: deleteGroup }, '删除情景')),
+          steps
+            ? h('div', null,
+                h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
+                  '第1根是锚点；后面每根填「锚点后第 N 根」（1=下一根）。偏移按回测所选数据表的 K 线根数计；所有根都核对完才触发，触发根是偏移最大的那根。'
+                  + (title.indexOf('出场') === 0 ? ' 出场时序的锚点不能早于入场根，不会用入场前的条件。' : '')),
+                steps.map(stepBlock),
+                h('button', { className: 'pos-mini', style: { marginBottom: 0 }, onClick: addStep }, '+ 加一根'))
+            : h('div', null,
+                h('select', {
+                  className: 'pos-select', style: { width: 120, marginBottom: 6 }, title: '这个情景内多条条件的关系',
+                  value: group.logic === 'or' ? 'or' : 'and',
+                  onChange: (e) => setGroup({ logic: e.target.value })
+                },
+                h('option', { value: 'and' }, '全部满足（且）'),
+                h('option', { value: 'or' }, '任一满足（或）')),
+                slotEditor(group.conditions || [], (list) => setGroup({ conditions: list })))
+        )
+      }
 
       const captureDraft = (patch) => Object.assign({
         id: (btDrafts[btIndex] && btDrafts[btIndex].id) || '',
@@ -5024,6 +5249,220 @@ window.__ModuleLoader__.load({
         return out
       }
 
+      // 数据库里的「字段字典」自动表（虚拟表，不落库、只读）：
+      // 汇总 同花顺原字段 / 快速补列 / 持仓计算类 / 本地字段（本机模板 / 字段标准 / 自定义规则）
+      const FIELD_DICT_ID = 'ds-field-dict'
+      const fieldDictDataset = (() => {
+        const realList = dedupeDatasets(datasets).filter((d) => d.id !== 'ds-positions' && d.id !== FIELD_DICT_ID)
+        const fieldByLabel = new Map()
+        const tablesByLabel = new Map()
+        for (const ds of realList) {
+          for (const f of ds.fields || []) {
+            if (!f || !f.label) continue
+            if (!fieldByLabel.has(f.label)) fieldByLabel.set(f.label, f)
+            const list = tablesByLabel.get(f.label) || []
+            if (!list.includes(ds.name)) list.push(ds.name)
+            tablesByLabel.set(f.label, list)
+          }
+        }
+        const typeName = (t) => (t === 'number' ? '数值' : (t === 'enum' ? '枚举' : (t === 'text' ? '文本' : (t || '—'))))
+        const typeOfLabel = (label, fallback) => {
+          const f = fieldByLabel.get(label)
+          return typeName((f && f.type) || fallback || 'text')
+        }
+        const unitOfLabel = (label, fallback) => {
+          const f = fieldByLabel.get(label)
+          return (f && f.unit) || fallback || ''
+        }
+        const metaOfLabel = (label) => {
+          const f = fieldByLabel.get(label)
+          return (f && f.meta) || {}
+        }
+        const tablesOfLabel = (label) => {
+          const list = tablesByLabel.get(label) || []
+          return list.length ? list.join('、') : '—'
+        }
+        const rows = []
+        const seen = new Set()
+        const add = (label, source, patch) => {
+          if (!label || seen.has(label)) return
+          seen.add(label)
+          const p = patch || {}
+          const values = {
+            fd_source: source,
+            fd_name: label,
+            fd_type: p.type ? (typeof p.type === 'string' && ['number', 'text', 'enum'].includes(p.type) ? typeName(p.type) : p.type) : typeOfLabel(label, p.fallbackType),
+            fd_kind: p.kind || '',
+            fd_tag: p.tag || '—',
+            fd_unit: p.unit !== undefined ? (p.unit || '—') : (unitOfLabel(label) || '—'),
+            fd_version: p.version || '—',
+            fd_rule_source: p.ruleSource || '—',
+            fd_desc: p.desc || '—',
+            fd_formula: p.formula || '—',
+            fd_inputs: p.inputs || '—',
+            fd_summary: p.summary || '—',
+            fd_detail: p.detail || '—',
+            fd_updated: p.updated || '—',
+            fd_tables: p.tables !== undefined ? p.tables : tablesOfLabel(label)
+          }
+          rows.push({ id: 'fd-' + rows.length, date: '', values, tags: [] })
+        }
+        const REF_KEYS = ['source', 'amount', 'volume', 'vwap', 'low', 'open', 'target', 'rsi', 'trend']
+        const refsOf = (params) => REF_KEYS.map((k) => params && params[k]).filter(Boolean)
+
+        // 1) 同花顺原字段
+        const THS_DESC = {
+          时间: 'K 线时间（分时常见 YYYY-MM-DD HH:MM；同花顺导出也可能是日期+星期）',
+          开盘: '该周期开盘价', 最高: '该周期最高价', 最低: '该周期最低价', 收盘: '该周期收盘价',
+          涨幅: '该周期涨跌幅（%）', 振幅: '该周期振幅（%）',
+          总手: '该周期成交量（手）', 金额: '该周期成交额（同花顺常为万元，程序会按收盘价校准）',
+          '换手%': '该周期换手率（%）', 成交次数: '该周期成交笔数'
+        }
+        for (const label of THS_FIELDS) {
+          const meta = metaOfLabel(label)
+          add(label, '同花顺原字段', {
+            kind: '数据列',
+            fallbackType: label === '时间' ? 'text' : 'number',
+            ruleSource: '同花顺导出',
+            desc: meta.desc || THS_DESC[label] || '',
+            formula: meta.formula || '同花顺原始导出字段，不做加工',
+            summary: '同花顺原始导出字段',
+            updated: (meta.history && meta.history.length) ? fmtLocal(meta.history[meta.history.length - 1].at) : '—'
+          })
+        }
+
+        // 2) 快速补列（内置加工字段）
+        const quickList = CALC_COLS.map((c) => ({
+          label: c.label, params: c.params,
+          desc: (CALC_META[c.label] || {}).desc || c.hint || '',
+          formula: (CALC_META[c.label] || {}).formula || ''
+        })).concat([{
+          label: '分钟号', params: { op: 'minuteindex', out: '分钟号' },
+          desc: (CALC_META['分钟号'] || {}).desc || '', formula: (CALC_META['分钟号'] || {}).formula || ''
+        }])
+        for (const c of quickList) {
+          const meta = metaOfLabel(c.label)
+          const refs = refsOf(c.params)
+          add(c.label, '快速补列', {
+            kind: '加工列', fallbackType: 'number',
+            ruleSource: '内置快速补列',
+            desc: meta.desc || c.desc,
+            formula: meta.formula || c.formula,
+            inputs: refs.length ? refs.join('、') : '—',
+            summary: c.desc,
+            detail: c.params ? JSON.stringify(c.params) : '—',
+            updated: (meta.history && meta.history.length) ? fmtLocal(meta.history[meta.history.length - 1].at) : '—'
+          })
+        }
+
+        // 3) 持仓计算类（策略卡里的动态字段）
+        for (const f of HOLDING_CALC_FIELDS) {
+          add(f.label, '持仓计算类', {
+            kind: '动态字段', type: f.type, unit: f.unit,
+            ruleSource: '回测引擎按每笔持仓临时计算',
+            desc: f.desc, formula: f.formula,
+            summary: f.desc, detail: '不写入任何数据表，回测时按每笔持仓临时计算',
+            tables: '—'
+          })
+        }
+
+        // 4) 本地字段：本机模板
+        for (const t of ((data && data.localTemplates) || [])) {
+          const label = t && t.name
+          if (!label) continue
+          const meta = metaOfLabel(label)
+          const refs = []
+          for (const st of (Array.isArray(t.steps) ? t.steps : [])) {
+            for (const r of refsOf(st)) if (!refs.includes(r)) refs.push(r)
+          }
+          const src = t.source || {}
+          add(label, '本地字段·本机模板', {
+            kind: '本机模板', fallbackType: 'number', tag: t.tag || '—',
+            version: 'v' + (t.version || 1) + (t.effectiveFrom ? ' · 生效 ' + t.effectiveFrom : ''),
+            ruleSource: src.mode ? (sourceLabel(src.mode) + (src.note ? '（' + src.note + '）' : '')) : '本机模板（local-templates.json）',
+            desc: meta.desc || t.desc || t.description || t.content || '',
+            formula: meta.formula || t.formula || '',
+            inputs: refs.length ? refs.join('、') : '—',
+            summary: t.description || t.content || '—',
+            detail: Array.isArray(t.steps) ? JSON.stringify(t.steps, null, 2) : '—',
+            updated: src.updatedAt ? fmtLocal(src.updatedAt) : ((meta.history && meta.history.length) ? fmtLocal(meta.history[meta.history.length - 1].at) : '—')
+          })
+        }
+
+        // 4) 本地字段：字段标准（按输出字段拆行）
+        for (const std of (standards || [])) {
+          const outputs = Array.isArray(std.outputs) ? std.outputs.filter((o) => o && o.key) : []
+          const src = std.source || {}
+          const inputs = (std.inputs || []).map((i) => i.label || i.key).filter(Boolean).join('、') || '—'
+          const version = 'v' + (std.version || 1) + (std.effectiveFrom ? ' · 生效 ' + std.effectiveFrom : '')
+          const ruleSource = sourceLabel(src.mode) + (src.note ? '（' + src.note + '）' : '')
+          const kindText = stdKindLabel(std.kind)
+          const desc = std.content || std.note || std.logic || ''
+          const formula = std.kind === 'text' ? (std.logic || '') : stdRuleText(std)
+          const summary = std.kind === 'text' ? (std.logic || std.content || '—') : stdRuleText(std)
+          const detail = std.kind === 'text' ? (std.logic || '—') : JSON.stringify(std.engine || {}, null, 2)
+          const emit = (label, out) => add(label, '本地字段·字段标准（' + kindText + '）', {
+            kind: '字段标准', type: (out && out.type) || (std.kind === 'text' ? 'text' : ''),
+            fallbackType: (out && out.type) || (std.kind === 'text' ? 'text' : 'text'),
+            tag: std.tag || '—', version, ruleSource, desc, formula, inputs, summary, detail,
+            updated: src.updatedAt ? fmtLocal(src.updatedAt) : '—'
+          })
+          if (!outputs.length) emit(std.name, null)
+          else if (outputs.length === 1) emit(std.name, outputs[0])
+          else outputs.forEach((o) => emit(std.name + '·' + (o.label || o.key), o))
+        }
+
+        // 4) 本地字段：自定义规则生成的列
+        for (const ds of realList) {
+          for (const st of (ds.appliedColumns || [])) {
+            const label = st && String(st.out || '').trim()
+            if (!label) continue
+            const meta = metaOfLabel(label)
+            const refs = refsOf(st)
+            add(label, '本地字段·自定义规则', {
+              kind: '自定义规则', fallbackType: 'number',
+              ruleSource: '自定义规则',
+              desc: meta.desc || '',
+              formula: meta.formula || '',
+              inputs: refs.length ? refs.join('、') : '—',
+              summary: st.op || '—',
+              detail: JSON.stringify(st, null, 2),
+              updated: (meta.history && meta.history.length) ? fmtLocal(meta.history[meta.history.length - 1].at) : '—'
+            })
+          }
+        }
+
+        const fields = [
+          { key: 'fd_source', label: '来源', type: 'text', unit: '', options: [] },
+          { key: 'fd_name', label: '字段名', type: 'text', unit: '', options: [] },
+          { key: 'fd_type', label: '类型', type: 'text', unit: '', options: [] },
+          { key: 'fd_kind', label: '种类', type: 'text', unit: '', options: [] },
+          { key: 'fd_tag', label: '标签', type: 'text', unit: '', options: [] },
+          { key: 'fd_unit', label: '单位', type: 'text', unit: '', options: [] },
+          { key: 'fd_version', label: '版本', type: 'text', unit: '', options: [] },
+          { key: 'fd_rule_source', label: '规则来源', type: 'text', unit: '', options: [] },
+          { key: 'fd_desc', label: '释义', type: 'text', unit: '', options: [] },
+          { key: 'fd_formula', label: '公式 / 口径', type: 'text', unit: '', options: [] },
+          { key: 'fd_inputs', label: '输入字段', type: 'text', unit: '', options: [] },
+          { key: 'fd_summary', label: '规则摘要', type: 'text', unit: '', options: [] },
+          { key: 'fd_detail', label: '规则明细', type: 'text', unit: '', options: [] },
+          { key: 'fd_updated', label: '最近更新', type: 'text', unit: '', options: [] },
+          { key: 'fd_tables', label: '出现表', type: 'text', unit: '', options: [] }
+        ]
+        return {
+          id: FIELD_DICT_ID, kind: 'table', name: '字段字典',
+          note: '由系统自动汇总：同花顺原字段 / 快速补列 / 持仓计算类 / 本地字段（本机模板 / 字段标准 / 自定义规则）；只读，重新点开即可刷新',
+          fields, derived: [], rows, rowCount: rows.length
+        }
+      })()
+      // 数据库页的置顶顺序：持仓第一、字段字典第二，其余按原顺序
+      const dbTableList = (() => {
+        const list = dedupeDatasets(datasets).filter((d) => d.id !== FIELD_DICT_ID)
+        const pos = list.find((d) => d.id === 'ds-positions')
+        const rest = list.filter((d) => d.id !== 'ds-positions')
+        return (pos ? [pos] : []).concat([fieldDictDataset], rest)
+      })()
+
       const stdDetail = (std, opts) => {
         const hideContent = Boolean(opts && opts.hideContent)
         const hideTextLogic = Boolean(opts && opts.hideTextLogic)
@@ -5352,6 +5791,35 @@ window.__ModuleLoader__.load({
             h('button', { className: 'pos-mini', disabled: dbVisible.length >= dbRows.length, onClick: () => setDbLimit(500) }, '显示前 500 行')))
       }
 
+      // 「字段字典」只读视图：自动汇总的字段清单（虚拟表，不落库）
+      const renderFieldDictDraft = () => {
+        const headRow = h('tr', null, h('th', { style: { width: 40 } }, '#'),
+          dbDraft.fields.map((f) => h('th', { key: f.key }, f.label)))
+        const bodyRows = dbVisible.map(({ r, i }) => h('tr', { key: r.id },
+          h('td', { className: 'pos-muted' }, String(i + 1)),
+          dbDraft.fields.map((f) => h('td', { key: f.key },
+            r.values[f.key] === undefined || r.values[f.key] === '' ? '—' : String(r.values[f.key])))))
+        const table = h('div', { className: 'pos-table-wrap', style: { maxHeight: 460 } },
+          h('table', { className: 'pos-table pos-table-preview' },
+            h('thead', null, headRow),
+            h('tbody', null, bodyRows)))
+        return h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
+          h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8, lineHeight: 1.8 } },
+            dbDraft.note || '由系统自动汇总的字段字典（只读）。'),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+            h('input', {
+              className: 'pos-input', style: { width: 200 }, placeholder: '筛选：来源 / 字段名 / 释义…',
+              value: dbFilter, onChange: (e) => setDbFilter(e.target.value)
+            }),
+            h('span', { className: 'pos-muted', style: { fontSize: 12 } },
+              dbQuery ? dbRows.length + ' / ' + dbDraft.rows.length + ' 行' : '共 ' + dbDraft.rows.length + ' 行')),
+          table,
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginTop: 8 } },
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '显示 ' + dbVisible.length + ' / 共 ' + dbRows.length + ' 行'),
+            h('button', { className: 'pos-mini', disabled: dbVisible.length >= dbRows.length, onClick: () => setDbLimit(dbLimit + 50) }, '加载更多 +50'),
+            h('button', { className: 'pos-mini', disabled: dbVisible.length >= dbRows.length, onClick: () => setDbLimit(500) }, '显示前 500 行')))
+      }
+
       // 持仓自定义字段的「规则 / 释义」弹窗（可让 AI 写一版）
       const renderPosFieldModal = () => {
         if (!posFieldFor) return null
@@ -5431,7 +5899,7 @@ window.__ModuleLoader__.load({
             }, posFieldBusy === 'save' ? '保存中…' : '保存规则')))
       }
 
-      const renderDraft = () => (dbDraft.id === 'ds-positions' ? renderPositionsDraft() : h('div', null,
+      const renderDraft = () => (dbDraft.id === 'ds-positions' ? renderPositionsDraft() : dbDraft.id === FIELD_DICT_ID ? renderFieldDictDraft() : h('div', null,
               dbDraft.kind === 'eval27' ? renderEvalTrial() : null,
               h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
                 h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginBottom: 8 } },
@@ -6587,7 +7055,7 @@ window.__ModuleLoader__.load({
                   : view === 'cards' ? '共 ' + cards.length + ' 张' + (untestedCards ? ' · ' + untestedCards + ' 张未验证' : '')
                     : view === 'backtest' ? '共 ' + ((data && data.backtests) ? data.backtests.length : 0) + ' 次回测'
                     : view === 'logs' ? '共 ' + logs.length + ' 条' + (looseLogs.length ? ' · ' + looseLogs.length + ' 条卡已删除' : '')
-                      : '共 ' + dedupeDatasets(datasets).length + ' 个数据集'),
+                      : '共 ' + dbTableList.length + ' 个数据集'),
             view === 'logs' ? h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, onClick: newLog }, '+ 新建日志') : null
           ),
 
@@ -6689,8 +7157,8 @@ window.__ModuleLoader__.load({
                     },
                     h('option', { value: '' }, '选策略卡'),
                     cards.map((c) => {
-                      const hasEntry = (c.conditions || []).length
-                      const hasExit = (c.exitConditions || []).length
+                      const hasEntry = cardEntryGroups(c).some((g) => scenarioCondCount(g) > 0)
+                      const hasExit = cardExitGroups(c).some((g) => scenarioCondCount(g) > 0)
                       const hasStop = (c.stopConditions || []).length
                       const tag = c.action === 'sell'
                         ? '信号测试-卖出'
@@ -7082,66 +7550,36 @@ window.__ModuleLoader__.load({
                   checkRow('适用时间类别', TIME_SLOT_OPTIONS, cardDraft.timeSlots || [], (v) => setCardDraft(Object.assign({}, cardDraft, { timeSlots: toggleTimeSlot(cardDraft.timeSlots || [], v) }))),
                   h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
                     '字段下拉里的「持仓计算类」是回测时按每笔持仓临时算的（现价 / 成本价 / 入场价 / 持有根数 / 最高浮盈 / 回撤…），不是数据库「持仓」表或持仓页的列。'),
+                  h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
+                    '条件行里的「字段取前 / 比较列取前」：以这条条件所在的那一根为基准，0/空=本根，1=前1根；它只读那个字段/比较列的历史值，不是这一根的序号（序号写在上面的「锚点后第 N 根」）。例：字段[均价线] > 比较列[均价线]、比较列取前=1 → 本根均价线 > 前1根均价线。持仓计算类字段不支持取前N根，跨日/跨午休按上一根有效K线算。'),
+                  h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
+                    '一条条件 = 左边（字段 + 字段取前）比较符 右边（固定值 或 比较列 + 比较列取前 + ×倍数）。右边是二选一：用固定值，或选比较列；不是两边同时用。'),
                   h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '过滤信号（全部满足才允许开仓；可空）'),
                   slotEditor(cardDraft.filters || [], (list) => setCardDraft(Object.assign({}, cardDraft, { filters: list }))),
-                  h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '入场情景（任一情景满足就入场；每个情景内部 且/或）'),
+                  h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '入场情景（任一情景满足就入场；每个情景可选单根或时序）'),
                   (() => {
-                    const groupsOf = (d) => (Array.isArray(d.entryGroups) && d.entryGroups.length
-                      ? d.entryGroups
-                      : [{ logic: 'and', conditions: d.conditions || [] }])
                     const setGroups = (groups) => setCardDraft(Object.assign({}, cardDraft, {
                       entryGroups: groups,
                       conditions: (groups[0] && groups[0].conditions) || []
                     }))
-                    const groups = groupsOf(cardDraft)
+                    const groups = cardEntryGroups(cardDraft)
                     return h('div', null,
-                      groups.map((g, gi) => h('div', { key: 'eg-' + gi, style: { border: '1px solid #eef1f6', borderRadius: 8, padding: 8, marginBottom: 8 } },
-                        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 } },
-                          h('strong', { style: { fontSize: 12 } }, '入场情景 ' + (gi + 1)),
-                          h('select', {
-                            className: 'pos-select', style: { width: 120 }, title: '这个情景内多条条件的关系',
-                            value: g.logic === 'or' ? 'or' : 'and',
-                            onChange: (e) => setGroups(groups.map((x, i) => (i === gi ? Object.assign({}, x, { logic: e.target.value }) : x)))
-                          },
-                          h('option', { value: 'and' }, '全部满足（且）'),
-                          h('option', { value: 'or' }, '任一满足（或）')),
-                          h('button', {
-                            className: 'pos-link danger',
-                            onClick: () => setGroups(groups.filter((_, i) => i !== gi))
-                          }, '删除情景')),
-                        slotEditor(g.conditions || [], (list) => setGroups(groups.map((x, i) => (i === gi ? Object.assign({}, x, { conditions: list }) : x)))))),
+                      groups.map((g, gi) => scenarioEditor(g, gi, '入场情景 ' + (gi + 1), groups, setGroups)),
                       h('button', {
                         className: 'pos-mini', style: { marginBottom: 8 },
                         onClick: () => setGroups(groups.concat([{ logic: 'and', conditions: [] }]))
                       }, '+ 增加入场情景'))
                   })(),
-                  h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '出场情景（任一情景满足就离场；每个情景内部 且/或）'),
+                  h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '出场情景（任一情景满足就离场；每个情景可选单根或时序）'),
                   (() => {
-                    const groupsOf = (d) => (Array.isArray(d.exitGroups) && d.exitGroups.length
-                      ? d.exitGroups
-                      : [{ logic: d.exitLogic === 'or' ? 'or' : 'and', conditions: d.exitConditions || [] }])
                     const setGroups = (groups) => setCardDraft(Object.assign({}, cardDraft, {
                       exitGroups: groups,
                       exitConditions: (groups[0] && groups[0].conditions) || [],
                       exitLogic: (groups[0] && groups[0].logic) || 'and'
                     }))
-                    const groups = groupsOf(cardDraft)
+                    const groups = cardExitGroups(cardDraft)
                     return h('div', null,
-                      groups.map((g, gi) => h('div', { key: gi, style: { border: '1px solid #eef1f6', borderRadius: 8, padding: 8, marginBottom: 8 } },
-                        h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 4 } },
-                          h('strong', { style: { fontSize: 12 } }, '情景 ' + (gi + 1)),
-                          h('select', {
-                            className: 'pos-select', style: { width: 120 }, title: '这个情景内多条条件的关系',
-                            value: g.logic === 'or' ? 'or' : 'and',
-                            onChange: (e) => setGroups(groups.map((x, i) => (i === gi ? Object.assign({}, x, { logic: e.target.value }) : x)))
-                          },
-                          h('option', { value: 'and' }, '全部满足（且）'),
-                          h('option', { value: 'or' }, '任一满足（或）')),
-                          h('button', {
-                            className: 'pos-link danger',
-                            onClick: () => setGroups(groups.filter((_, i) => i !== gi))
-                          }, '删除情景')),
-                        slotEditor(g.conditions || [], (list) => setGroups(groups.map((x, i) => (i === gi ? Object.assign({}, x, { conditions: list }) : x)))))),
+                      groups.map((g, gi) => scenarioEditor(g, gi, '出场情景 ' + (gi + 1), groups, setGroups)),
                       h('button', {
                         className: 'pos-mini', style: { marginBottom: 8 },
                         onClick: () => setGroups(groups.concat([{ logic: 'and', conditions: [] }]))
@@ -7163,21 +7601,28 @@ window.__ModuleLoader__.load({
                     : h('div', { className: 'pos-card', style: { padding: 8 } },
                         h('div', { className: 'pos-table-wrap' },
                           h('table', { className: 'pos-table pos-table-preview' },
-                            h('thead', null, h('tr', null, ['名称', '类型', '入场', '出场', '兜底', '过滤', '验证', '胜率', '盈亏比', '操作'].map((t, k) => h('th', { key: k }, t)))),
+                            h('thead', null, h('tr', null, ['名称', '类型', '入场', '出场', '兜底', '过滤', '回测验证', '回测胜率', '回测盈亏比', '交易验证', '交易胜率', '交易盈亏比', '操作']
+                              .map((t, k) => h('th', { key: k, title: CARD_METRIC_TIPS[t] || undefined }, t)))),
                             h('tbody', null, shownCards.map((card) => {
                               const stats = cardStats(card, logs)
+                              const btStats = backtestCardStats(card, btRuns)
                               const label = cardTypeLabel(card)
-                              const exitCount = Array.isArray(card.exitGroups) && card.exitGroups.length
-                                ? card.exitGroups.reduce((n, g) => n + ((g.conditions || []).length), 0)
-                                : (card.exitConditions || []).length
+                              const entryCount = cardEntryGroups(card).reduce((n, g) => n + scenarioCondCount(g), 0)
+                              const exitCount = cardExitGroups(card).reduce((n, g) => n + scenarioCondCount(g), 0)
                               const open = cardOpen === card.id
                               const condText = (c) => {
+                                const lagText = (n) => (Number(n) > 0 ? '前' + Number(n) + '根' : '')
                                 const right = c.refField
-                                  ? c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
+                                  ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
                                   : (String(c.value === undefined || c.value === null ? '' : c.value) || '—')
-                                return (c.field || '—') + ' ' + (c.op || '') + ' ' + right
+                                return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right
                               }
                               const condLines = (list) => (list && list.length ? list.map(condText).join('；') : '无')
+                              const stepText = (s) => (Number(s.offset) === 0 ? '锚点（+0根，' : '锚点后+' + s.offset + '根（') + (s.logic === 'or' ? '或' : '且') + '）：' + (s.conditions || []).map(condText).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
+                              const scenarioText = (g) => {
+                                const steps = scenarioStepsOf(g)
+                                return steps ? steps.map(stepText).join('；') : (g.conditions || []).map(condText).join(g.logic === 'or' ? ' 或 ' : ' 且 ')
+                              }
                               const mainRow = h('tr', {
                                 key: card.id,
                                 style: { cursor: 'pointer' },
@@ -7190,15 +7635,20 @@ window.__ModuleLoader__.load({
                                 h('td', { style: { fontWeight: 600 } }, card.name,
                                   h('span', { className: 'pos-muted', style: { fontSize: 11, marginLeft: 4 } }, open ? '▾' : '▸')),
                                 h('td', null, h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10 } }, label)),
-                                h('td', null, String((card.conditions || []).length)),
+                                h('td', null, String(entryCount)),
                                 h('td', null, String(exitCount)),
                                 h('td', null, String((card.stopConditions || []).length)),
                                 h('td', null, String((card.filters || []).length)),
-                                h('td', null, '验证 ' + stats.refs + ' 次' + (stats.lastDate ? ' · 最近 ' + stats.lastDate : '')),
+                                h('td', null, btStats.refs + ' 次' + (btStats.samples ? '（' + btStats.samples + ' 笔）' : '')),
+                                h('td', null, btStats.winRate === null
+                                  ? '—'
+                                  : (btStats.winRate * 100).toFixed(1) + '%（' + btStats.wins + '/' + btStats.samples + '）'),
+                                h('td', null, btStats.payoff === null ? '—' : btStats.payoff.toFixed(2)),
+                                h('td', null, stats.refs + ' 次' + (stats.lastDate ? ' · 最近 ' + stats.lastDate : '')),
                                 h('td', null, stats.winrate === null
                                   ? '—'
-                                  : '胜率 ' + stats.winrate + '%（' + stats.wins + '/' + stats.refs + '）' + (stats.plannedRate === null ? '' : ' · 按计划 ' + stats.plannedRate + '%')),
-                                 h('td', null, '平均盈亏比 ' + stats.avgRatio),
+                                  : stats.winrate + '%（' + stats.wins + '/' + stats.refs + '）' + (stats.plannedRate === null ? '' : ' · 按计划 ' + stats.plannedRate + '%')),
+                                h('td', null, stats.avgRatio),
                                 h('td', null,
                                   h('button', { className: 'pos-link', onClick: () => setCardDraft(JSON.parse(JSON.stringify(card))) }, '编辑'),
                                   h('button', { className: 'pos-link danger', style: { marginLeft: 8 }, onClick: async () => {
@@ -7213,33 +7663,15 @@ window.__ModuleLoader__.load({
                                 ['适用时间周期', card.timeType || '不限'],
                                 ['适用时间类别', (card.timeSlots || []).join('、') || '不限'],
                                 ['当日清仓', card.noOvernight ? '是（不留隔夜）' : '否'],
-                                ...((Array.isArray(card.entryGroups) && card.entryGroups.length
-                                  ? card.entryGroups
-                                  : [{ logic: 'and', conditions: card.conditions || [] }])
-                                  .filter((g) => (g.conditions || []).length)
-                                  .map((g, gi) => ['入场情景 ' + (gi + 1) + '（' + (g.logic === 'or' ? '或' : '且') + '）',
-                                    (g.conditions || []).map((c) => {
-                                      const right = c.refField
-                                        ? c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
-                                        : (String(c.value === undefined || c.value === null ? '' : c.value) || '—')
-                                      return (c.field || '—') + ' ' + (c.op || '') + ' ' + right
-                                    }).join(g.logic === 'or' ? ' 或 ' : ' 且 ')])),
-                                ...((Array.isArray(card.exitGroups) && card.exitGroups.length
-                                  ? card.exitGroups
-                                  : [{ logic: card.exitLogic === 'or' ? 'or' : 'and', conditions: card.exitConditions || [] }])
-                                  .filter((g) => (g.conditions || []).length)
-                                  .map((g, gi) => ['出场情景 ' + (gi + 1) + '（' + (g.logic === 'or' ? '或' : '且') + '）',
-                                    (g.conditions || []).map((c) => {
-                                      const right = c.refField
-                                        ? c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
-                                        : (String(c.value === undefined || c.value === null ? '' : c.value) || '—')
-                                      return (c.field || '—') + ' ' + (c.op || '') + ' ' + right
-                                    }).join(g.logic === 'or' ? ' 或 ' : ' 且 ')])),
+                                ...cardEntryGroups(card).filter((g) => scenarioCondCount(g) > 0)
+                                  .map((g, gi) => ['入场情景 ' + (gi + 1) + '（' + (scenarioStepsOf(g) ? '时序' : (g.logic === 'or' ? '或' : '且')) + '）', scenarioText(g)]),
+                                ...cardExitGroups(card).filter((g) => scenarioCondCount(g) > 0)
+                                  .map((g, gi) => ['出场情景 ' + (gi + 1) + '（' + (scenarioStepsOf(g) ? '时序' : (g.logic === 'or' ? '或' : '且')) + '）', scenarioText(g)]),
                                 ['兜底条件（' + ((card.stopConditions || []).length) + '）', condLines(card.stopConditions)],
                                 ['过滤条件（' + ((card.filters || []).length) + '）', condLines(card.filters)]
                               ]
                               const detailRow = h('tr', { key: card.id + '-detail' },
-                                h('td', { colSpan: 10, style: { background: '#f8fafc', padding: '6px 10px' } },
+                                h('td', { colSpan: 13, style: { background: '#f8fafc', padding: '6px 10px' } },
                                   h('div', { style: { fontSize: 12, lineHeight: 1.9 } },
                                     h('div', { className: 'pos-muted', style: { marginBottom: 2 } }, '当前设置（只读）'),
                                     kv.map(([k, v], i) => h('div', { key: i, style: { display: 'flex', gap: 10 } },
@@ -7436,11 +7868,11 @@ window.__ModuleLoader__.load({
                       try { await act('refreshDatasets'); showToast('刷新完成') } finally { setDataBusy('') }
                     }
                   }, dataBusy === 'refresh' ? '刷新中…' : '刷新数据库表'),
-                  h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '共 ' + dedupeDatasets(datasets).length + ' 张表'),
+                  h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '共 ' + dbTableList.length + ' 张表'),
                   h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '先建一个可执行字段（分档/组合），才能建输出表')),
-                dedupeDatasets(datasets).length === 0
+                dbTableList.length === 0
                   ? h('div', { className: 'pos-empty', style: { padding: 20 } }, '库里还没有表：从字段生成一张，或扫描文件夹导入 CSV')
-                  : dedupeDatasets(datasets).map((ds) => h('div', { key: 'wrap-' + ds.id },
+                  : dbTableList.map((ds) => h('div', { key: 'wrap-' + ds.id },
                     h('div', {
                       key: ds.id,
                       className: 'pos-card',
@@ -7463,7 +7895,8 @@ window.__ModuleLoader__.load({
                     h('strong', {
                       style: { fontSize: 13, flex: '0 0 200px', maxWidth: 200, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', flexShrink: 0 }
                     }, ds.name),
-                    ds.id === 'ds-positions' ? h('span', { className: 'pos-chip', style: { height: 18, fontSize: 10, flexShrink: 0 } }, '自动生成') : null,
+                    (ds.id === 'ds-positions' || ds.id === FIELD_DICT_ID)
+                      ? h('span', { className: 'pos-chip', style: { height: 18, fontSize: 10, flexShrink: 0 } }, '自动生成') : null,
                     h('span', { className: 'pos-muted', style: { fontSize: 11, flex: '1 1 auto', minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' } },
                       '字段 ' + (ds.fields || []).length + '：' + (ds.fields || []).map((f) => f.label).join('、').slice(0, 70)),
                     h('span', { className: 'pos-muted', style: { fontSize: 11, marginLeft: 'auto', whiteSpace: 'nowrap', flexShrink: 0 } },
@@ -7485,8 +7918,9 @@ window.__ModuleLoader__.load({
                         }
                       }
                     }, syncBusy === ds.id ? '同步中…' : '同步文件') : null,
-                    ds.id === 'ds-positions'
-                      ? h('span', { className: 'pos-muted', style: { fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' } }, '与持仓成本台同步，只读')
+                    (ds.id === 'ds-positions' || ds.id === FIELD_DICT_ID)
+                      ? h('span', { className: 'pos-muted', style: { fontSize: 11, flexShrink: 0, whiteSpace: 'nowrap' } },
+                          ds.id === 'ds-positions' ? '与持仓成本台同步，只读' : '自动汇总，只读')
                       : [
                           h('button', {
                             className: 'pos-mini',
@@ -7511,7 +7945,7 @@ window.__ModuleLoader__.load({
                           }, '处理规则')
                         ]),
                     dbDraft && dbDraft.id === ds.id ? renderDraft() : null)),
-                dbDraft && !dedupeDatasets(datasets).some((d) => d.id === dbDraft.id) ? renderDraft() : null,
+                dbDraft && !dbTableList.some((d) => d.id === dbDraft.id) ? renderDraft() : null,
               )
             : null
         )

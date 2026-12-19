@@ -2044,9 +2044,44 @@ function normalizeConditionList(list, limit) {
         op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
         value: c.value === undefined || c.value === null ? '' : String(c.value).slice(0, 40),
         refField: str(c.refField).trim().slice(0, 40),
-        refFactor: Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1
+        refFactor: Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1,
+        fieldOffset: Math.max(0, Math.min(1000, Math.round(num(c.fieldOffset, 0)))),
+        refOffset: Math.max(0, Math.min(1000, Math.round(num(c.refOffset, 0))))
       })).filter((c) => c.field).slice(0, limit || 20)
     : []
+}
+
+// 策略卡情景：单根（conditions/logic）或时序（steps：锚点 offset=0 + 后续偏移）
+const CARD_SEQ_MAX_OFFSET = 1000
+const CARD_SEQ_MAX_STEPS = 20
+
+function normalizeCardGroup(raw, fallbackLogic) {
+  if (!isObject(raw)) return null
+  const legacyLogic = str(raw.logic) === 'or' ? 'or' : (fallbackLogic === 'or' ? 'or' : 'and')
+  const legacyConditions = normalizeConditionList(raw.conditions)
+  let steps = []
+  if (Array.isArray(raw.steps)) {
+    steps = raw.steps.filter(isObject).map((s) => ({
+      offset: Math.max(0, Math.min(CARD_SEQ_MAX_OFFSET, Math.round(num(s.offset, 0)))),
+      logic: str(s.logic) === 'or' ? 'or' : 'and',
+      conditions: normalizeConditionList(s.conditions)
+    })).filter((s) => s.conditions.length)
+  }
+  if (steps.length) {
+    steps.sort((a, b) => a.offset - b.offset)
+    if (!steps.some((s) => s.offset === 0)) {
+      if (legacyConditions.length) steps.unshift({ offset: 0, logic: legacyLogic, conditions: legacyConditions })
+      else steps = []
+    }
+    steps = steps.slice(0, CARD_SEQ_MAX_STEPS)
+  }
+  const useSteps = steps.length > 0
+  const anchor = useSteps ? steps.find((s) => s.offset === 0) : null
+  const conditions = useSteps ? anchor.conditions : legacyConditions
+  if (!conditions.length) return null
+  const out = { logic: useSteps ? anchor.logic : legacyLogic, conditions }
+  if (useSteps) out.steps = steps
+  return out
 }
 
 function cardLabel(card) {
@@ -2067,10 +2102,7 @@ function normalizeCard(raw) {
   if (!name) return null
   // 入场情景：多个「情景」，每个情景内部 且/或，任一情景满足就入场
   const rawEntryGroups = Array.isArray(raw.entryGroups)
-    ? raw.entryGroups.filter(isObject).map((g) => ({
-        logic: str(g.logic) === 'or' ? 'or' : 'and',
-        conditions: normalizeConditionList(g.conditions)
-      })).filter((g) => g.conditions.length).slice(0, 8)
+    ? raw.entryGroups.map((g) => normalizeCardGroup(g)).filter(Boolean).slice(0, 8)
     : []
   const legacyEntry = normalizeConditionList(raw.conditions)
   const entryGroups = rawEntryGroups.length
@@ -2079,10 +2111,7 @@ function normalizeCard(raw) {
   const firstEntry = entryGroups[0] || { logic: 'and', conditions: [] }
   // 出场情景：多个「情景」，每个情景内部 且/或，任一情景满足就离场
   const rawExitGroups = Array.isArray(raw.exitGroups)
-    ? raw.exitGroups.filter(isObject).map((g) => ({
-        logic: str(g.logic) === 'or' ? 'or' : 'and',
-        conditions: normalizeConditionList(g.conditions)
-      })).filter((g) => g.conditions.length).slice(0, 8)
+    ? raw.exitGroups.map((g) => normalizeCardGroup(g, raw.exitLogic)).filter(Boolean).slice(0, 8)
     : []
   const legacyExit = normalizeConditionList(raw.exitConditions)
   const exitGroups = rawExitGroups.length
@@ -4965,6 +4994,12 @@ export function apply(ctx, config) {
     const openRawGroups = Array.isArray(openCard.entryGroups) && openCard.entryGroups.length
       ? openCard.entryGroups
       : (Array.isArray(openCard.conditions) && openCard.conditions.length ? [{ logic: 'and', conditions: openCard.conditions }] : [])
+    if (openRawGroups.some((g) => Array.isArray(g.steps) && g.steps.some((s) => Number(s.offset) > 0))) {
+      throw bad('配对模式暂不支持时序情景；请用单卡回测')
+    }
+    if (Array.isArray(closeCard.entryGroups) && closeCard.entryGroups.some((g) => Array.isArray(g.steps) && g.steps.some((s) => Number(s.offset) > 0))) {
+      throw bad('配对模式的平仓卡暂不支持时序情景；请用单卡回测')
+    }
     const openGroups = openRawGroups.map((g) => ({
       logic: g.logic === 'or' ? 'or' : 'and',
       rawCount: (g.conditions || []).length,
@@ -4976,6 +5011,10 @@ export function apply(ctx, config) {
     if (!closeConds.length) throw bad('平仓卡没有结构化条件')
     if (openGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('开仓卡有条件列不在表里')
     if (closeConds.length !== (closeCard.conditions || []).length) throw bad('平仓卡有条件列不在表里')
+    if (openGroups.some((g) => g.conditions.some((c) => Number(c.fieldOffset) > 0 || Number(c.refOffset) > 0))
+      || closeConds.some((c) => Number(c.fieldOffset) > 0 || Number(c.refOffset) > 0)) {
+      throw bad('配对模式暂不支持条件里的「前N根」引用；请用单卡回测')
+    }
 
     const priceField = str(payload?.priceField)
     if (!priceField || !fieldKeys.has(priceField)) throw bad('价格列不对')
@@ -5197,48 +5236,70 @@ export function apply(ctx, config) {
         const asField = labelToKey.get(value) || (fieldKeys.has(value) ? value : '')
         if (asField) { refField = asField; value = '' }
       }
-      return Object.assign({}, c, {
+      const resolved = Object.assign({}, c, {
         field: labelToKey.get(c.field) || c.field,
         refField: refField ? (labelToKey.get(refField) || refField) : '',
         value
       })
+      if (resolved.fieldOffset > 0 && DYN_FIELDS.includes(resolved.field)) throw bad('持仓计算类字段不支持取前N根：' + resolved.field)
+      if (resolved.refField && resolved.refOffset > 0 && DYN_FIELDS.includes(resolved.refField)) throw bad('持仓计算类字段不支持取前N根：' + resolved.refField)
+      return resolved
     }).filter((c) => isCondField(c.field) && (!c.refField || isCondField(c.refField)))
+    // 情景支持单根（conditions）或时序（steps：锚点 offset=0 + 后续偏移）
+    const buildScenario = (g, fallbackLogic) => {
+      const legacyStep = {
+        offset: 0,
+        logic: str(g.logic) === 'or' ? 'or' : (fallbackLogic === 'or' ? 'or' : 'and'),
+        conditions: g.conditions || []
+      }
+      const buildStep = (s) => {
+        const rawConds = Array.isArray(s.conditions) ? s.conditions.filter(isObject) : []
+        return {
+          offset: Math.max(0, Math.min(CARD_SEQ_MAX_OFFSET, Math.round(num(s.offset, 0)))),
+          logic: str(s.logic) === 'or' ? 'or' : 'and',
+          rawCount: rawConds.length,
+          conditions: resolve(rawConds)
+        }
+      }
+      const useSteps = Array.isArray(g.steps) && g.steps.length > 0
+      let steps = (useSteps ? g.steps : [legacyStep]).filter(isObject).map(buildStep).filter((s) => s.rawCount > 0)
+      if (useSteps && !steps.length) {
+        steps = [buildStep(legacyStep)].filter((s) => s.rawCount > 0)
+      }
+      steps.sort((a, b) => a.offset - b.offset)
+      if (useSteps && steps.length && !steps.some((s) => s.offset === 0)) steps = []
+      return {
+        steps,
+        logic: steps.length ? steps[0].logic : legacyStep.logic,
+        conditions: steps.length ? steps[0].conditions : [],
+        invalid: steps.some((s) => s.conditions.length !== s.rawCount)
+      }
+    }
     const rawEntryGroups = Array.isArray(card.entryGroups) && card.entryGroups.length
       ? card.entryGroups
       : (Array.isArray(card.conditions) && card.conditions.length ? [{ logic: 'and', conditions: card.conditions }] : [])
-    const entryGroups = rawEntryGroups.map((g) => ({
-      logic: g.logic === 'or' ? 'or' : 'and',
-      rawCount: (g.conditions || []).length,
-      conditions: resolve(g.conditions || [])
-    }))
+    const entryGroups = rawEntryGroups.map((g) => buildScenario(g, 'and'))
     const entry = entryGroups.length ? entryGroups[0].conditions : []
-    const anyEntry = entryGroups.some((g) => g.conditions.length)
+    const anyEntry = entryGroups.some((g) => g.steps.length)
     const rawExitGroups = Array.isArray(card.exitGroups) && card.exitGroups.length
       ? card.exitGroups
       : (Array.isArray(card.exitConditions) && card.exitConditions.length
         ? [{ logic: card.exitLogic === 'or' ? 'or' : 'and', conditions: card.exitConditions }]
         : [])
-    const exitGroups = rawExitGroups.map((g) => ({
-      logic: g.logic === 'or' ? 'or' : 'and',
-      rawCount: (g.conditions || []).length,
-      conditions: resolve(g.conditions || [])
-    }))
+    const exitGroups = rawExitGroups.map((g) => buildScenario(g, card.exitLogic))
     const exitC = exitGroups.length ? exitGroups[0].conditions : []
-    const anyExit = exitGroups.some((g) => g.conditions.length)
+    const anyExit = exitGroups.some((g) => g.steps.length)
     const filters = resolve(card.filters)
     const stopC = resolve(card.stopConditions)
     const isSellCard = card.action === 'sell'
     if (!anyEntry && !anyExit) throw bad('这张卡还没有入场/出场信号，只有过滤不能回测')
-    if (entryGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('入场条件有列不在表里')
-    if (exitGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('出场条件有列不在表里')
+    if (entryGroups.some((g) => g.invalid)) throw bad('入场条件有列不在表里')
+    if (exitGroups.some((g) => g.invalid)) throw bad('出场条件有列不在表里')
     if (filters.length !== (card.filters || []).length) throw bad('过滤条件有列不在表里')
 
     const priceField = str(payload?.priceField)
     if (!priceField || !fieldKeys.has(priceField)) throw bad('价格列不对')
     const holdDays = Math.max(0, Math.round(num(payload?.holdDays, card.holdDays || 30)))
-    const entryHit = (row) => entryGroups.some((g) => g.conditions.length && (g.logic === 'or'
-      ? g.conditions.some((c) => matchCond(row, c))
-      : g.conditions.every((c) => matchCond(row, c))))
     const timeField = fields.find((f) => /时间/.test(f.label)) || fields.find((f) => /日期/.test(f.label)) || null
     const minuteField = fields.find((f) => /分钟号/.test(f.label)) || null
     const whenOf = (row) => tradeTimeOf(row, timeField, minuteField)
@@ -5286,8 +5347,9 @@ export function apply(ctx, config) {
       const v = lowField ? Number(row.values[lowField.key]) : NaN
       return Number.isFinite(v) && v > 0 ? v : priceOf(row)
     }
-    const matchCond = (row, c, ctx) => {
+    const matchCond = (row, c, ctx, rowIndex) => {
       let left
+      let leftRaw
       const dynValue = (name) => {
         const px = priceOf(row)
         if (name === '现价') return px
@@ -5303,18 +5365,47 @@ export function apply(ctx, config) {
         if (name === '回撤') return ctx && ctx.high ? (1 - px / ctx.high) * 100 : NaN
         return undefined
       }
-      const dv = dynValue(c.field)
-      if (dv !== undefined) left = dv
-      else left = Number(row.values[c.field])
+      const fieldLag = Math.max(0, Math.round(Number(c.fieldOffset) || 0))
+      const refLag = Math.max(0, Math.round(Number(c.refOffset) || 0))
+      const lagRowOf = (lag) => {
+        if (rowIndex === undefined || rowIndex - lag < 0) return null
+        return scoped[rowIndex - lag] || null
+      }
+      if (fieldLag > 0) {
+        if (DYN_FIELDS.includes(c.field)) return false
+        const lagRow = lagRowOf(fieldLag)
+        if (!lagRow) return false
+        leftRaw = lagRow.values[c.field]
+        left = Number(leftRaw)
+      } else {
+        const dv = dynValue(c.field)
+        if (dv !== undefined) left = dv
+        else left = Number(row.values[c.field])
+        leftRaw = row.values[c.field]
+      }
       let right
+      let rightRaw
       if (c.refField) {
         const factor = Number(c.refFactor)
-        const rv = dynValue(c.refField)
-        right = (rv !== undefined ? rv : Number(row.values[c.refField])) * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
-      } else right = Number(c.value)
+        const factorUse = Number.isFinite(factor) && factor !== 0 ? factor : 1
+        if (refLag > 0) {
+          if (DYN_FIELDS.includes(c.refField)) return false
+          const lagRow = lagRowOf(refLag)
+          if (!lagRow) return false
+          rightRaw = lagRow.values[c.refField]
+          right = Number(rightRaw) * factorUse
+        } else {
+          const rv = dynValue(c.refField)
+          right = (rv !== undefined ? rv : Number(row.values[c.refField])) * factorUse
+          rightRaw = row.values[c.refField]
+        }
+      } else {
+        right = Number(c.value)
+        rightRaw = c.value
+      }
       if (!Number.isFinite(left) || !Number.isFinite(right)) {
-        const a = String(row.values[c.field] === undefined ? '' : row.values[c.field])
-        const b = c.refField ? String(row.values[c.refField] === undefined ? '' : row.values[c.refField]) : String(c.value)
+        const a = String(leftRaw === undefined ? '' : leftRaw)
+        const b = String(rightRaw === undefined ? '' : rightRaw)
         if (c.op === '==') return a === b
         if (c.op === '!=') return a !== b
         return false
@@ -5326,35 +5417,68 @@ export function apply(ctx, config) {
       if (c.op === '==') return left === right
       return left !== right
     }
-    const matchAll = (row, list, ctx) => list.every((c) => matchCond(row, c, ctx))
-    const passFilter = (row) => filters.every((c) => matchCond(row, c))
+    const passFilterAt = (idx) => filters.every((c) => matchCond(scoped[idx], c, undefined, idx))
+    const condsMatch = (row, conds, logic, ctx, rowIndex) => {
+      if (!conds.length) return false
+      return logic === 'or'
+        ? conds.some((c) => matchCond(row, c, ctx, rowIndex))
+        : conds.every((c) => matchCond(row, c, ctx, rowIndex))
+    }
+    // 时序情景在 idx 这根核对完时是否成立：锚点在 idx - 最大偏移，各 step 在锚点 + offset 那一根核对
+    const groupHitAt = (g, idx, ctxGetter, minAnchorIdx) => {
+      if (!g.steps.length) return false
+      const maxOffset = g.steps[g.steps.length - 1].offset
+      if (idx < maxOffset) return false
+      const anchorIdx = idx - maxOffset
+      if (minAnchorIdx !== undefined && anchorIdx < minAnchorIdx) return false
+      for (const step of g.steps) {
+        const rowIdx = anchorIdx + step.offset
+        const row = scoped[rowIdx]
+        if (!row) return false
+        const ctx = typeof ctxGetter === 'function' ? ctxGetter(rowIdx) : ctxGetter
+        if (!condsMatch(row, step.conditions, step.logic, ctx, rowIdx)) return false
+      }
+      return true
+    }
+    const entryHitAt = (idx) => entryGroups.some((g) => groupHitAt(g, idx))
 
     const noOvernight = card.noOvernight === true || payload?.noOvernight === true
     let trades = []
-    if (!isSellCard && entry.length && anyExit) {
+    if (!isSellCard && anyEntry && anyExit) {
       if (stopC.length !== (card.stopConditions || []).length) throw bad('兜底/止损条件有列不在表里')
       const keyToLabel = new Map(fields.map((f) => [f.key, f.label]))
       const condLabel = (c) => {
-        const left = keyToLabel.get(c.field) || c.field
+        const lagPrefix = (n) => (Number(n) > 0 ? '前' + Number(n) + '根' : '')
+        const left = lagPrefix(c.fieldOffset) + (keyToLabel.get(c.field) || c.field)
         const right = c.refField
-          ? (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
+          ? lagPrefix(c.refOffset) + (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
           : String(c.value)
         return left + ' ' + c.op + ' ' + right
       }
-      const entryGroupOf = (row) => {
+      const logicText = (logic) => (logic === 'or' ? '或' : '且')
+      const stepText = (step) => {
+        const prefix = step.offset === 0 ? '锚点（+0根，' : '锚点后+' + step.offset + '根（'
+        return prefix + logicText(step.logic) + '）：' + step.conditions.map(condLabel).join(step.logic === 'or' ? ' 或 ' : ' 且 ')
+      }
+      const groupText = (g, gi, kind) => {
+        const prefix = kind === 'entry' ? '入场情景 ' + (gi + 1) : '情景' + (gi + 1)
+        if (g.steps.length === 1) {
+          const s = g.steps[0]
+          return prefix + '（' + logicText(s.logic) + '）：' + s.conditions.map(condLabel).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
+        }
+        return prefix + '（时序）：' + g.steps.map(stepText).join('；')
+      }
+      const entryGroupOfAt = (idx) => {
         for (let gi = 0; gi < entryGroups.length; gi += 1) {
-          const g = entryGroups[gi]
-          if (!g.conditions.length) continue
-          const ok = g.logic === 'or' ? g.conditions.some((c) => matchCond(row, c)) : g.conditions.every((c) => matchCond(row, c))
-          if (ok) return gi
+          if (groupHitAt(entryGroups[gi], idx)) return gi
         }
         return -1
       }
-      const entryGroupText = (gi) => '入场情景 ' + (gi + 1) + '（' + (entryGroups[gi].logic === 'or' ? '或' : '且') + '）：' + entryGroups[gi].conditions.map(condLabel).join(entryGroups[gi].logic === 'or' ? ' 或 ' : ' 且 ')
+      const entryGroupText = (gi) => groupText(entryGroups[gi], gi, 'entry')
       let i = 0
       while (i < scoped.length - 2 && trades.length < 2000) {
-        const egi = entryGroupOf(scoped[i])
-        if (egi < 0 || !passFilter(scoped[i])) { i += 1; continue }
+        const egi = entryGroupOfAt(i)
+        if (egi < 0 || !passFilterAt(i)) { i += 1; continue }
         const entryDetail = entryGroupText(egi)
         const sameBar = payload && payload.entryMode === 'same'
         const entryIdx = sameBar ? i : i + 1
@@ -5381,12 +5505,24 @@ export function apply(ctx, config) {
         let exitGroup = 0
         let runHigh = entryPrice
         let runLow = entryPrice
+        const highSeq = [entryPrice]
+        const lowSeq = [entryPrice]
+        const ctxAt = (r) => {
+          const k = r - entryIdx
+          return {
+            entry: entryCost, entryPrice, heldBars: k,
+            high: k <= 0 ? entryPrice : highSeq[k],
+            low: k <= 0 ? entryPrice : lowSeq[k]
+          }
+        }
         for (let j = entryIdx + 1; j <= limit; j += 1) {
           runHigh = Math.max(runHigh, highOf(scoped[j]))
           runLow = Math.min(runLow, lowOf(scoped[j]))
+          highSeq[j - entryIdx] = runHigh
+          lowSeq[j - entryIdx] = runLow
           const ctx = { entry: entryCost, entryPrice, heldBars: j - entryIdx, high: runHigh, low: runLow }
           if (stopC.length) {
-            const stopHit = stopC.find((c) => matchCond(scoped[j], c, ctx))
+            const stopHit = stopC.find((c) => matchCond(scoped[j], c, ctx, j))
             if (stopHit) {
               exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
               exitIdx = Math.min(j + 1, lastIdx, limit)
@@ -5397,18 +5533,14 @@ export function apply(ctx, config) {
           }
           const matchedGroups = []
           exitGroups.forEach((g, gi) => {
-            if (!g.conditions.length) return
-            const matched = g.logic === 'or'
-              ? g.conditions.filter((c) => matchCond(scoped[j], c, ctx))
-              : (g.conditions.every((c) => matchCond(scoped[j], c, ctx)) ? g.conditions : [])
-            if (matched.length) matchedGroups.push({ gi, logic: g.logic, conditions: matched })
+            if (groupHitAt(g, j, ctxAt, entryIdx)) matchedGroups.push({ gi })
           })
           if (matchedGroups.length) {
             exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
             exitIdx = Math.min(j + 1, lastIdx, limit)
             reason = 'exit'
             exitGroup = matchedGroups[0].gi + 1
-            reasonDetail = '出场：' + matchedGroups.map((m) => '情景' + (m.gi + 1) + '（' + (m.logic === 'or' ? '或' : '且') + '）：' + m.conditions.map(condLabel).join(m.logic === 'or' ? ' 或 ' : ' 且 ')).join('；')
+            reasonDetail = '出场：' + matchedGroups.map((m) => groupText(exitGroups[m.gi], m.gi, 'exit')).join('；')
             break
           }
         }
@@ -5431,7 +5563,7 @@ export function apply(ctx, config) {
       if (!trades.length) throw bad('没有出现完整的配对交易')
       // 入场条件一共命中多少次（不受「持仓中不重复开仓」限制），方便对比 交易笔数
       let entrySignals = 0
-      for (const row of scoped) { if (entryHit(row) && passFilter(row)) entrySignals += 1 }
+      for (let k = 0; k < scoped.length; k += 1) { if (entryHitAt(k) && passFilterAt(k)) entrySignals += 1 }
       const rets = trades.map((t) => t.ret)
       const wins = rets.filter((r) => r > 0).length
       const summary = {
@@ -5447,7 +5579,7 @@ export function apply(ctx, config) {
         datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-        holdDays, noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => ({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] })), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
+        holdDays, noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
         summary,
         sample: trades.slice(0, 50), trades: trades.slice(0, 2000)
       }
@@ -5456,14 +5588,16 @@ export function apply(ctx, config) {
       return state
     }
 
-    const signalList = entry.length ? entry : exitC
-    const direction = isSellCard ? 'sell' : (entry.length ? 'buy' : 'sell')
+    const signalGroups = anyEntry ? entryGroups : exitGroups
+    const signalList = signalGroups.flatMap((g) => g.steps.flatMap((s) => s.conditions))
+    const direction = isSellCard ? 'sell' : (anyEntry ? 'buy' : 'sell')
+    const signalHitAt = (idx) => signalGroups.some((g) => groupHitAt(g, idx))
     let signals = 0
     const samples = []
     const rets = []
     for (let i = 0; i < scoped.length - 1; i += 1) {
-      const singleHit = anyEntry ? entryHit(scoped[i]) : matchAll(scoped[i], exitC)
-      if (!singleHit || (anyEntry && !passFilter(scoped[i]))) continue
+      const singleHit = signalHitAt(i)
+      if (!singleHit || (anyEntry && !passFilterAt(i))) continue
       const baseIdx = i
       const j = holdDays === 0 ? scoped.length - 1 : Math.min(scoped.length - 1, i + holdDays)
       if (j <= baseIdx) continue
@@ -5627,6 +5761,26 @@ export function apply(ctx, config) {
       return state
     },
     saveCard(state, payload) {
+      const rawCard = isObject(payload?.card) ? payload.card : {}
+      for (const [kind, groups] of [['入场', rawCard.entryGroups], ['出场', rawCard.exitGroups]]) {
+        if (!Array.isArray(groups)) continue
+        for (const g of groups.filter(isObject)) {
+          if (!Array.isArray(g.steps) || !g.steps.length) continue
+          let hasAnchor = false
+          for (let si = 0; si < g.steps.length; si += 1) {
+            const s = g.steps[si]
+            if (!isObject(s)) throw bad(kind + '时序情景格式不对')
+            const offset = Number(s.offset)
+            if (!Number.isFinite(offset) || offset < 0 || offset > CARD_SEQ_MAX_OFFSET || Math.round(offset) !== offset) {
+              throw bad(kind + '时序情景的偏移要填 0~' + CARD_SEQ_MAX_OFFSET + ' 的整数')
+            }
+            if (si === 0 ? offset !== 0 : offset < 1) throw bad(kind + '时序情景第1根必须是锚点（偏移 0），后面的偏移至少为 1')
+            if (!normalizeConditionList(s.conditions).length) throw bad(kind + '时序情景的每一根都要至少有一条完整条件')
+            if (offset === 0) hasAnchor = true
+          }
+          if (!hasAnchor) throw bad(kind + '时序情景缺第1根（锚点，偏移 0）')
+        }
+      }
       const card = normalizeCard(payload?.card)
       if (!card) throw bad('策略卡名称不能为空')
       const index = state.cards.findIndex((c) => c.id === card.id)

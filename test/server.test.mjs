@@ -1828,6 +1828,208 @@ try {
   await post('/theory/action', { type: 'deleteCard', payload: { id: entryCard.id } })
   console.log('OK 入场情景：情景内 且/或 + 任一情景满足即入场')
 
+  // 时序情景：锚点（偏移0）之后第 N 根核对，最大偏移那根触发
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-seq-entry', name: '时序入场表',
+        fields: [
+          { key: 'se_time', label: '时间', type: 'text' },
+          { key: 'se_open', label: '开盘', type: 'number' },
+          { key: 'se_close', label: '收盘', type: 'number' },
+          { key: 'se_rsi', label: 'RSI6', type: 'number' }
+        ],
+        rows: [
+          ['09:30', 10.0, 10.1, 20], ['09:31', 11.0, 11.1, 35], ['09:32', 12.0, 12.1, 40],
+          ['09:33', 13.0, 13.1, 15], ['09:34', 14.0, 14.1, 50], ['09:35', 15.0, 15.1, 33],
+          ['09:36', 16.0, 16.1, 34], ['09:37', 17.0, 17.1, 35]
+        ].map(([time, open, close, rsi]) => ({
+          date: '2026-11-11',
+          values: { se_time: '2026-11-11 ' + time, se_open: open, se_close: close, se_rsi: rsi }
+        }))
+      }
+    }
+  })
+  const seqCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '时序入场测试卡', action: 'wait',
+        entryGroups: [{
+          logic: 'and',
+          conditions: [{ field: 'RSI6', op: '<', value: 25 }],
+          steps: [
+            { offset: 0, logic: 'and', conditions: [{ field: 'RSI6', op: '<', value: 25 }] },
+            { offset: 2, logic: 'and', conditions: [{ field: 'RSI6', op: '>', value: 30 }] }
+          ]
+        }],
+        exitConditions: [{ field: '收盘', op: '>', value: 999 }]
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '时序入场测试卡')
+  assert.strictEqual(seqCard.entryGroups[0].steps.length, 2, '应存下时序步骤')
+  assert.deepStrictEqual(seqCard.entryGroups[0].steps.map((s) => s.offset), [0, 2], '锚点0 + 后续偏移2')
+  assert.strictEqual(seqCard.entryGroups[0].conditions.length, 1, 'conditions 应镜像锚点条件')
+  const seqRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: seqCard.id, datasetId: 'ds-seq-entry', priceField: 'se_close', holdDays: 0 }
+  })
+  assert.strictEqual(seqRun.status, 200, '时序卡应能回测：' + JSON.stringify(seqRun.body && seqRun.body.error))
+  const seqRunRec = seqRun.body.theory.backtests[0]
+  assert.strictEqual(seqRunRec.entryGroups[0].steps.length, 2, '回测记录应保留时序步骤')
+  const seqDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: seqRunRec.id } })).body.theory.lastRunDetail
+  assert.strictEqual(seqDetail.trades.length, 1, '只应产生一笔交易')
+  assert.strictEqual(seqDetail.trades[0].openAt, '2026-11-11 09:33', '偏移 +2 应在第3根确认，信号下一根开盘入场')
+  assert.strictEqual(seqDetail.trades[0].openPrice, 13, '入场价应是下一根（09:33）开盘价')
+  assert.ok(/时序/.test(seqDetail.trades[0].entryDetail || '') && /锚点后\+2根/.test(seqDetail.trades[0].entryDetail || ''),
+    'entryDetail 应写明时序与偏移：' + seqDetail.trades[0].entryDetail)
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-seq-entry' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: seqCard.id } })
+
+  // 时序出场：锚点不能早于入场；两个偏移都满足后才离场
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-seq-exit', name: '时序出场表',
+        fields: [
+          { key: 'sx_time', label: '时间', type: 'text' },
+          { key: 'sx_open', label: '开盘', type: 'number' },
+          { key: 'sx_close', label: '收盘', type: 'number' }
+        ],
+        rows: [5, 2, 7, 3, 8, 4, 9].map((v, i) => ({
+          date: '2026-11-12',
+          values: { sx_time: '2026-11-12 09:3' + i, sx_open: v, sx_close: v }
+        }))
+      }
+    }
+  })
+  const seqExitCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '时序出场测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', value: 0 }],
+        exitGroups: [{
+          logic: 'and',
+          conditions: [{ field: '收盘', op: '>=', value: 5 }],
+          steps: [
+            { offset: 0, logic: 'and', conditions: [{ field: '收盘', op: '>=', value: 5 }] },
+            { offset: 2, logic: 'and', conditions: [{ field: '收盘', op: '>=', value: 7 }] }
+          ]
+        }]
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '时序出场测试卡')
+  assert.strictEqual(seqExitCard.exitGroups[0].steps.length, 2, '应存下时序出场步骤')
+  const seqExitRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: seqExitCard.id, datasetId: 'ds-seq-exit', priceField: 'sx_close', holdDays: 0 }
+  })
+  assert.strictEqual(seqExitRun.status, 200, '时序出场卡应能回测：' + JSON.stringify(seqExitRun.body && seqExitRun.body.error))
+  const seqExitRec = seqExitRun.body.theory.backtests[0]
+  const seqExitDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: seqExitRec.id } })).body.theory.lastRunDetail
+  assert.strictEqual(seqExitDetail.trades.length, 1, '时序出场应只有一笔交易')
+  assert.strictEqual(seqExitDetail.trades[0].openAt, '2026-11-12 09:31', '第一根满足入场，下一根开盘入场')
+  assert.strictEqual(seqExitDetail.trades[0].exitGroup, 1, '时序出场应记出场情景 1')
+  assert.strictEqual(seqExitDetail.trades[0].closeAt, '2026-11-12 09:35', '锚点+2 应在 09:34 触发，下一根 09:35 离场')
+  assert.strictEqual(seqExitDetail.trades[0].closePrice, 4, '离场价应是下一根开盘价')
+  assert.ok(/时序/.test(seqExitDetail.trades[0].reasonDetail || '') && /锚点后\+2根/.test(seqExitDetail.trades[0].reasonDetail || ''),
+    'reasonDetail 应写明时序出场：' + seqExitDetail.trades[0].reasonDetail)
+  const badSeq = await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        name: '缺锚点时序卡',
+        entryGroups: [{ steps: [{ offset: 2, conditions: [{ field: '收盘', op: '>', value: 1 }] }] }]
+      }
+    }
+  })
+  assert.strictEqual(badSeq.status, 400, '时序情景缺锚点应保存失败')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-seq-exit' } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: seqExitCard.id } })
+  console.log('OK 时序情景：锚点+偏移触发 / 时序出场不早于入场 / 缺锚点拒绝')
+
+  // 同周期条件内的前N根引用（字段/比较列取前N根）
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-lag', name: '前N根引用表',
+        fields: [
+          { key: 'lg_time', label: '时间', type: 'text' },
+          { key: 'lg_close', label: '收盘', type: 'number' }
+        ],
+        rows: [1, 2, 1, 3, 2, 4].map((v, i) => ({
+          date: '2026-11-13',
+          values: { lg_time: '2026-11-13 09:3' + i, lg_close: v }
+        }))
+      }
+    }
+  })
+  const lagCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '前N根引用测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', refField: '收盘', refFactor: 1, refOffset: 1 }]
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '前N根引用测试卡')
+  assert.strictEqual(lagCard.conditions[0].refOffset, 1, '比较列取前1根应保存')
+  const lagRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: lagCard.id, datasetId: 'ds-lag', priceField: 'lg_close', holdDays: 1 }
+  })
+  assert.strictEqual(lagRun.status, 200, '前N根条件应能回测：' + JSON.stringify(lagRun.body && lagRun.body.error))
+  const lagRec = lagRun.body.theory.backtests[0]
+  assert.strictEqual(lagRec.summary.signals, 2, '收盘 > 前1根收盘 应命中 2 次（i=1、i=3），实际 ' + lagRec.summary.signals)
+  assert.strictEqual(lagRec.conditions[0].refOffset, 1, '回测记录应保留 refOffset')
+  const lagFilterCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '前N根过滤测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', value: 0 }],
+        filters: [{ field: '收盘', op: '>', value: 2, fieldOffset: 1 }]
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '前N根过滤测试卡')
+  assert.strictEqual(lagFilterCard.filters[0].fieldOffset, 1, '左字段取前1根应保存')
+  const lagFilterRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: lagFilterCard.id, datasetId: 'ds-lag', priceField: 'lg_close', holdDays: 1 }
+  })
+  assert.strictEqual(lagFilterRun.status, 200, '前N根过滤应能回测：' + JSON.stringify(lagFilterRun.body && lagFilterRun.body.error))
+  assert.strictEqual(lagFilterRun.body.theory.backtests[0].summary.signals, 1, '过滤取前1根 >2 应只在 i=4 命中一次')
+  const lagSeqCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '时序前N根测试卡', action: 'wait',
+        entryGroups: [{
+          logic: 'and',
+          conditions: [{ field: '收盘', op: '>', value: 0 }],
+          steps: [
+            { offset: 0, logic: 'and', conditions: [{ field: '收盘', op: '>', value: 0 }] },
+            { offset: 2, logic: 'and', conditions: [{ field: '收盘', op: '>', refField: '收盘', refFactor: 1, refOffset: 1 }] }
+          ]
+        }]
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '时序前N根测试卡')
+  assert.strictEqual(lagSeqCard.entryGroups[0].steps[1].conditions[0].refOffset, 1, '时序步里的前N根应保存')
+  const lagSeqRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: lagSeqCard.id, datasetId: 'ds-lag', priceField: 'lg_close', holdDays: 1 }
+  })
+  assert.strictEqual(lagSeqRun.status, 200, '时序步内前N根应能回测：' + JSON.stringify(lagSeqRun.body && lagSeqRun.body.error))
+  assert.strictEqual(lagSeqRun.body.theory.backtests[0].summary.signals, 1, '时序步内 收盘 > 前1根收盘 应只在 i=3 命中一次')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-lag' } })
+  for (const c of [lagCard, lagFilterCard, lagSeqCard]) await post('/theory/action', { type: 'deleteCard', payload: { id: c.id } })
+  console.log('OK 同周期前N根引用：条件取前N根 / 过滤取前N根 / 时序步内取前N根')
+
   // ===== AI 对比面板：多股票 × 多周期关键字 / 缓存 / 失败保留旧结果 =====
   try {
     ctx.llm = {

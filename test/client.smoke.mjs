@@ -93,12 +93,23 @@ const theory = {
       engine: { combos: [{ id: 4, vol: '低', turn: '中', amp: '低', meaning: '缩量横盘，方向不明', value: '⭐⭐ 等待', score: 2 }] }
     }
   ],
-  cards: [{ id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察', conditions: [{ field: 'f1', op: '>', value: 1 }] }],
+  cards: [{
+    id: 'card-1', name: '缩量反抽', tag: '均线', action: 'sell', ifText: '缩量且跌破 MA5', thenText: '减仓一半', elseText: '持有观察',
+    conditions: [{ field: 'f1', op: '>', value: '', refField: 'f2', refFactor: 1, fieldOffset: 1, refOffset: 2 }],
+    entryGroups: [{
+      logic: 'and',
+      conditions: [{ field: 'f1', op: '>', value: '', refField: 'f2', refFactor: 1, fieldOffset: 1, refOffset: 2 }],
+      steps: [
+        { offset: 0, logic: 'and', conditions: [{ field: 'f1', op: '>', value: '', refField: 'f2', refFactor: 1, fieldOffset: 1, refOffset: 2 }] },
+        { offset: 3, logic: 'and', conditions: [{ field: 'f2', op: '==', value: '大' }] }
+      ]
+    }]
+  }],
   backtests: [{
     id: 'bt-1', at: '2026-12-16T14:36:00.000Z', mode: 'pair', cardId: 'card-1', cardName: '缩量反抽', holdDays: 15,
     datasetName: '板块强度', stockValue: '', stockField: '',
     summary: {
-      trades: 3, signals: 3, winRate: 0.6667, avgReturn: 0.02, expectancy: 0.02,
+      trades: 3, signals: 3, wins: 2, winRate: 0.6667, avgReturn: 0.02, expectancy: 0.02,
       profitFactor: 1.8, payoff: 1.5, maxDrawdown: 0.08, best: 0.05, worst: -0.03, rows: 100
     },
     trades: [{
@@ -411,11 +422,14 @@ await clickTheoryTab('策略卡')
 all = texts(tree).join('\n')
 assert.ok(all.includes('缩量反抽'), '应显示策略卡名')
 // 适用字段/标签已从列表移除（策略直接读数据集字段），不再断言标签展示
-assert.ok(all.includes('验证 1 次'), '印证次数应为 1')
-assert.ok(all.includes('胜率 100%（1/1）'), '胜率应带分子分母')
-assert.ok(all.includes('平均盈亏比 2.50'), '平均盈亏比应来自关联日志')
-assert.ok(all.includes('按计划 100%'), '应显示按计划比例')
-assert.ok(all.includes('最近 2026-12-01'), '应显示最近验证日期')
+assert.ok(all.includes('回测验证') && all.includes('回测胜率') && all.includes('回测盈亏比'), '应有回测统计三列')
+assert.ok(all.includes('交易验证') && all.includes('交易胜率') && all.includes('交易盈亏比'), '应有交易统计三列')
+assert.ok(all.includes('1 次（3 笔）'), '回测验证应显示回测记录数与样本数')
+assert.ok(all.includes('66.7%（2/3）'), '回测胜率应按回测样本汇总')
+assert.ok(all.includes('1.50'), '回测盈亏比应来自回测的 payoff')
+assert.ok(all.includes('1 次 · 最近 2026-12-01'), '交易验证应显示日志次数和最近日期')
+assert.ok(all.includes('100%（1/1） · 按计划 100%'), '交易胜率应带分子分母和按计划比例')
+assert.ok(all.includes('2.50'), '交易盈亏比应来自关联日志')
 assert.ok(!all.includes('(已删除)'), '策略卡视图不应出现孤儿日志')
 assert.ok(all.includes('卖出'), '策略卡应显示「卖出」状态标签')
 assert.ok(!all.includes('策略卡统计'), '顶部重复的策略卡统计表应已删除（下方主表已有验证/胜率）')
@@ -423,7 +437,7 @@ console.log('FILTER DEBUG', all.split('\n').filter((l) => /全部|实盘策略|�
   assert.ok(all.includes('全部 1') && all.includes('实盘策略 0') && all.includes('买入 0') && all.includes('卖出 1') && all.includes('空策略 0'), '应有按类型的筛选与数量')
 const cardTab = findTheoryTab('策略卡')
 assert.ok(String(cardTab.props.className).includes('pos-theory-tab'), '理论库页签应使用加大样式')
-console.log('OK 策略卡统计：验证 1 次 / 胜率 100%（1/1）/ 盈亏比 2.50 / 按计划 100% / 最近日期')
+console.log('OK 策略卡统计：回测 3 列 + 交易 3 列（回测 66.7% 2/3 / 1.50；交易 100% 1/1 / 2.50）')
 console.log('OK 量化状态：卖出小点标签 + 全部/买入/卖出/等待 筛选')
 
 // 状态筛选：没有买入卡时给出空态，再切回全部
@@ -558,6 +572,24 @@ assert.ok(!all.includes('例如：我想要全市场股票的上市日期、名�
 assert.ok(all.includes('API接口'), '应有 API 接口入口')
 assert.ok(!all.includes('打开文件夹'), '不应再有「打开文件夹」')
 assert.ok(!all.includes('股票档案'), '不应再有股票档案模板按钮')
+assert.ok(all.includes('字段字典'), '数据库应新增自动生成的字段字典表')
+assert.ok(all.indexOf('字段字典') < all.indexOf('板块强度'), '字段字典应排在普通表前面')
+const dictRow = findNode((n) => n.props && typeof n.props.onClick === 'function' && String(n.props.className || '').includes('pos-card') && texts(n).join('').includes('字段字典'))
+assert.ok(dictRow, '字段字典应是可点击的数据库表行')
+dictRow.props.onClick()
+tree = await render()
+all = texts(tree).join('\n')
+for (const col of ['来源', '字段名', '类型', '标签', '版本', '规则来源', '释义', '公式 / 口径', '输入字段', '规则摘要', '规则明细', '出现表']) {
+  assert.ok(all.includes(col), '字段字典应有列：' + col)
+}
+for (const src of ['同花顺原字段', '快速补列', '持仓计算类', '本地字段·本机模板', '本地字段·字段标准']) {
+  assert.ok(all.includes(src), '字段字典应能区分来源：' + src)
+}
+assert.ok(all.includes('回踩拐头') && all.includes('收盘'), '字段字典应包含本地字段与同花顺字段')
+assert.ok(!all.includes('保存数据集'), '字段字典应是只读的（没有保存/编辑按钮）')
+const dictRow2 = findNode((n) => n.props && typeof n.props.onClick === 'function' && String(n.props.className || '').includes('pos-card') && texts(n).join('').includes('字段字典'))
+dictRow2.props.onClick()
+tree = await render()
 const dsRow = findNode((n) => n.props && typeof n.props.onClick === 'function' && texts(n).join('').includes('板块强度'))
 assert.ok(dsRow, '数据集应以可点击行显示')
 dsRow.props.onClick()
@@ -817,6 +849,57 @@ assert.ok(all.includes('信号测试-卖出'), '卖出卡应标「信号测试-�
 assert.ok(all.includes('编辑'), '表格每行应有编辑')
 assert.ok(all.includes('删除'), '表格每行应有删除')
 console.log('OK 策略卡表格：名称/标签/操作')
+
+// 时序情景：编辑卡里能看到锚点 + 偏移根，保存时带上 steps
+{
+  const cardRow = findNode((n) => n.type === 'tr' && texts(n).join('').includes('缩量反抽'))
+  assert.ok(cardRow, '应有策略卡行')
+  const editBtn = findNodeIn(cardRow, (n) => n.type === 'button' && texts(n).join('').trim() === '编辑')
+  assert.ok(editBtn, '策略卡行应有编辑按钮')
+  editBtn.props.onClick()
+  tree = await render()
+  all = texts(tree).join('\n')
+  assert.ok(all.includes('时序（锚点+偏移）') && all.includes('第1根（锚点，偏移 0）'), '编辑器应展示时序模式的锚点')
+  assert.ok(all.includes('锚点后'), '编辑器应展示锚点后的偏移根')
+  assert.ok(findNode((n) => n.type === 'div' && String((n.props && n.props.className) || '').includes('pos-scenario-box')),
+    '入场情景的大框应有 pos-scenario-box 类（深蓝边框）')
+  assert.ok(findNode((n) => n.type === 'div' && String((n.props && n.props.className) || '').includes('pos-scenario-step')),
+    '时序每一根的框应有 pos-scenario-step 类（深蓝边框）')
+  const modeSel = findNode((n) => n.type === 'select' && n.props && n.props.value === 'seq' &&
+    (n.children || []).some((o) => o && o.type === 'option' && texts(o).join('').trim() === '时序（锚点+偏移）'))
+  assert.ok(modeSel, '情景模式应为时序')
+  const offsetInput = findNode((n) => n.type === 'input' && n.props && n.props.type === 'number' &&
+    String(n.props.value) === '3' && String(n.props.title || '').includes('锚点后第几根'))
+  assert.ok(offsetInput, '应显示偏移 3 的输入框')
+  offsetInput.props.onChange({ target: { value: '5' } })
+  tree = await render()
+  const fieldLagInput = findNode((n) => n.type === 'input' && n.props && n.props.type === 'number' &&
+    String(n.props.value) === '1' && String(n.props.title || '').includes('字段取前'))
+  assert.ok(fieldLagInput, '条件行应显示字段取前1根')
+  assert.ok(all.includes('字段取前') && all.includes('比较列取前'), '条件行应显示字段取前/比较列取前标签')
+  const refLagInput = findNode((n) => n.type === 'input' && n.props && n.props.type === 'number' &&
+    String(n.props.value) === '2' && String(n.props.title || '').includes('比较列取前'))
+  assert.ok(refLagInput, '条件行应显示比较列取前2根')
+  refLagInput.props.onChange({ target: { value: '3' } })
+  tree = await render()
+  const saveBtn = findButtonExact('保存')
+  assert.ok(saveBtn, '编辑策略卡应有保存按钮')
+  await saveBtn.props.onClick()
+  tree = await render()
+  const saveCalls = calls.filter((c) => String(c.url).includes('/theory/action') && c.opts && c.opts.method === 'POST' &&
+    String(c.opts.body || '').includes('"type":"saveCard"'))
+  assert.ok(saveCalls.length, '应发出 saveCard')
+  const saveBody = JSON.parse(String(saveCalls[saveCalls.length - 1].opts.body))
+  const seqGroup = saveBody.payload.card.entryGroups[0]
+  assert.strictEqual(seqGroup.steps.length, 2, '保存时应带 2 个时序步骤')
+  assert.deepStrictEqual(seqGroup.steps.map((s) => Number(s.offset)), [0, 5], '偏移应随编辑保存')
+  assert.strictEqual(seqGroup.conditions.length, 1, 'conditions 应镜像锚点条件')
+  const savedAnchorCond = seqGroup.steps[0].conditions[0]
+  assert.strictEqual(Number(savedAnchorCond.fieldOffset), 1, '左字段取前N根应保存')
+  assert.strictEqual(Number(savedAnchorCond.refOffset), 3, '比较列取前N根应随编辑保存')
+  assert.strictEqual(Number(seqGroup.conditions[0].refOffset), 3, 'conditions 镜像的偏移也应更新')
+  console.log('OK 策略卡时序情景：锚点+偏移编辑与保存')
+}
 
 // AI 分析页：单股 / 对比切换 + 多选股票 + 周期列 + 关键字格子 + token 提示
 {
