@@ -106,10 +106,10 @@ const theory = {
     }]
   }],
   backtests: [{
-    id: 'bt-1', at: '2026-12-16T14:36:00.000Z', mode: 'pair', cardId: 'card-1', cardName: '缩量反抽', holdDays: 15,
+    id: 'bt-1', at: '2026-12-16T14:36:00.000Z', mode: 'pair', cardId: 'card-1', cardName: '缩量反抽', holdDays: 15, entryMode: 'same', batchId: 'btg-test-1',
     datasetName: '板块强度', stockValue: '', stockField: '',
     summary: {
-      trades: 3, signals: 3, wins: 2, winRate: 0.6667, avgReturn: 0.02, expectancy: 0.02,
+      trades: 3, signals: 3, entrySignals: 5, skippedByHolding: 2, wins: 2, winRate: 0.6667, avgReturn: 0.02, expectancy: 0.02,
       profitFactor: 1.8, payoff: 1.5, maxDrawdown: 0.08, best: 0.05, worst: -0.03, rows: 100
     },
     trades: [{
@@ -495,26 +495,117 @@ await clickExact('取消')
 await click('回测')
 all = texts(tree).join('\n')
 assert.ok(all.includes('开始回测'), '回测页应有开始回测')
+assert.ok(all.includes('回测指标（行=策略卡，列=股票）'), '顶部矩阵应改成回测指标')
+assert.ok(all.includes('格内顺序：期望值 · 盈利因子 · 最大回撤'), '顶部只写一次指标名')
+assert.ok(all.includes('2.00% · 1.80 · 8.00%'), '顶部矩阵单元格只显示三个值')
 assert.ok(all.includes('流式读取'), '回测页应说明不会整表加载')
 assert.ok(all.includes('数据范围'), '数据范围应有加粗标题')
 assert.ok(all.includes('持有周期'), '数据范围上面应有加粗的持有周期标题')
+assert.ok(findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '自定义根数'),
+  '持有周期应支持自定义输入')
+assert.ok(findNode((n) => n.type === 'button' && texts(n).join('').trim() === '至清仓' &&
+  String((n.props && n.props.title) || '').includes('每个持有周期各生成一条回测')), '持有周期第一个按钮应为至清仓')
+const holdChip30 = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '30 根' &&
+  String((n.props && n.props.title) || '').includes('每个持有周期各生成一条回测'))
+assert.ok(holdChip30, '持有周期应有多选按钮')
+holdChip30.props.onClick()
+tree = await render()
+all = texts(tree).join('\n')
+const holdChip30On = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '30 根' &&
+  String((n.props && n.props.title) || '').includes('每个持有周期各生成一条回测'))
+assert.ok(String((holdChip30On.props && holdChip30On.props.className) || '').includes(' on'), '点击后持有周期应选中')
+assert.ok(all.includes('开始测算（2 条）'), '多选持有周期后开始测算应显示条数')
+const editHoldBtn = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '编辑' &&
+  String((n.props && n.props.title) || '').includes('编辑已选持有周期'))
+assert.ok(editHoldBtn, '添加后面应有编辑持有周期按钮')
+editHoldBtn.props.onClick()
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('编辑持有周期') && all.includes('当前已选') && all.includes('快捷按钮'),
+  '编辑弹窗应能管理已选和快捷按钮')
+const holdRemove30 = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '30 根 ×' &&
+  String((n.props && n.props.title) || '') === '从当前选择移除')
+assert.ok(holdRemove30, '编辑弹窗应能删除当前已选的 30 根')
+holdRemove30.props.onClick()
+tree = await render()
+const holdChip30Off = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '30 根' &&
+  String((n.props && n.props.title) || '').includes('每个持有周期各生成一条回测'))
+assert.ok(!String((holdChip30Off.props && holdChip30Off.props.className) || '').includes(' on'), '在编辑弹窗删除后应取消选中')
+const presetDelete5 = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '删除' &&
+  String((n.props && n.props.title) || '') === '从快捷按钮删除 5 根')
+assert.ok(presetDelete5, '编辑弹窗每个快捷按钮后应有红色删除')
+presetDelete5.props.onClick()
+tree = await render()
+assert.ok(!findNode((n) => n.type === 'button' && texts(n).join('').trim() === '5 根' &&
+  String((n.props && n.props.title) || '').includes('每个持有周期各生成一条回测')), '点红色删除后 5 根快捷按钮应从表单隐藏')
+assert.ok(findNode((n) => n.type === 'button' && texts(n).join('').trim() === '恢复' &&
+  String((n.props && n.props.title) || '') === '恢复快捷按钮 5 根'), '删除的快捷按钮应能在已隐藏区恢复')
+await clickExact('恢复默认快捷按钮')
+tree = await render()
+assert.ok(findNode((n) => n.type === 'button' && texts(n).join('').trim() === '5 根' &&
+  String((n.props && n.props.title) || '').includes('每个持有周期各生成一条回测')), '恢复默认后 5 根快捷按钮应回来')
+await clickExact('完成')
+tree = await render()
+all = texts(tree).join('\n')
 assert.ok(findNode((n) => n.type === 'strong' && texts(n).join('').trim() === '价格列'), '价格列应是加粗字段名')
 assert.ok(findNode((n) => n.type === 'select' && (n.children || []).some((c) => c && c.type === 'option' && texts(c).join('').trim() === '选字段')),
   '价格列后面应有可选字段的下拉框')
 assert.ok(!all.includes('卖信号'), '买信号/卖信号下拉框应已删除')
 await click('历史回测')
 all = texts(tree).join('\n')
-for (const col of ['最大持有K线根数', '样本', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤']) {
+for (const col of ['组 / 时间', '最大持有K线根数', '入场信号', '实际成交', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤']) {
   assert.ok(all.includes(col), '历史测算表头应有：' + col)
 }
 assert.ok(all.includes('2.00%') && all.includes('1.80') && all.includes('8.00%'), '历史测算行应显示期望值/盈利因子/最大回撤')
 assert.ok(findButtonExact('导出'), '历史测算行应在删除前有导出按钮')
-const histRow = findNode((n) => n.type === 'tr' && texts(n).join('').includes('缩量反抽') && texts(n).join('').includes('导出'))
+const histGroupFilter = findNode((n) => n.type === 'select' && (n.children || []).some((o) => texts(o).join('').trim() === '全部组'))
+assert.ok(histGroupFilter, '历史测算应有回测组筛选')
+assert.ok((histGroupFilter.children || []).some((o) => o.props && String(o.props.value) === 'btg-test-1'), '回测组筛选应列出本组')
+assert.ok(all.includes('（1 条）'), '回测组选项应显示条数')
+histGroupFilter.props.onChange({ target: { value: '__none__' } })
+tree = await render()
+assert.ok(!findNode((n) => n.type === 'button' && texts(n).join('').trim() === '查看详情'), '筛选到不存在/空组时应隐藏历史行')
+await clickExact('清除筛选')
+tree = await render()
+const histDataFilter = findNode((n) => n.type === 'select' && (n.children || []).some((o) => texts(o).join('').trim() === '全部数据表'))
+assert.ok(histDataFilter, '历史测算应有数据表筛选下拉框')
+histDataFilter.props.onChange({ target: { value: '不存在的数据表' } })
+tree = await render()
+assert.ok(!findNode((n) => n.type === 'button' && texts(n).join('').trim() === '查看详情'), '筛选到不存在的数据表时应隐藏历史行')
+await clickExact('清除筛选')
+tree = await render()
+const histHoldFilterInput = findNode((n) => n.type === 'input' && n.props && String(n.props.placeholder || '').includes('可输入持有根数'))
+assert.ok(histHoldFilterInput, '历史测算应有持有根数筛选输入框')
+histHoldFilterInput.props.onChange({ target: { value: '240' } })
+tree = await render()
+assert.ok(!findNode((n) => n.type === 'button' && texts(n).join('').trim() === '查看详情'), '筛选到不存在的持有根数时应隐藏历史行')
+await clickExact('清除筛选')
+tree = await render()
+const histRow = findNode((n) => n.type === 'tr' && texts(n).join('').includes('导出'))
 assert.ok(histRow, '导出按钮应在这一行里')
-assert.ok((histRow.children || []).some((td) => texts(td).join('').trim() === '15 根'), '历史测算行应在样本前显示用户设置的最大持有K线根数')
+assert.ok((histRow.children || []).some((td) => texts(td).join('').trim() === '15 根'), '历史测算行应在入场信号前显示用户设置的最大持有K线根数')
 const histHead = findNode((n) => n.type === 'tr' && (n.children || []).some((th) => texts(th).join('').trim() === '最大持有K线根数'))
 const histHeads = (histHead && histHead.children ? histHead.children : []).map((th) => texts(th).join('').trim())
-assert.ok(histHeads.indexOf('最大持有K线根数') === histHeads.indexOf('样本') - 1, '最大持有K线根数应在样本前面一列')
+assert.ok(histHeads.indexOf('最大持有K线根数') === histHeads.indexOf('入场信号') - 1, '最大持有K线根数应在入场信号前面一列')
+assert.ok(histHeads.indexOf('实际成交') === histHeads.indexOf('入场信号') + 1, '入场信号后应紧跟实际成交')
+assert.ok(histHeads.indexOf('组 / 时间') === 0, '组和时间应合并成第一列')
+assert.ok(!histHeads.includes('策略卡') && !histHeads.includes('样本'), '历史测算表头不应再有策略卡和样本列')
+assert.ok(texts(histRow.children[4]).join('').trim() === '5' && texts(histRow.children[5]).join('').trim() === '3',
+  '历史测算行应分别显示入场信号数和实际成交数')
+const groupHeaderRow = findNode((n) => n.type === 'tr' && texts(n).join('').includes('（1 条）') && texts(n).join('').includes('▾'))
+assert.ok(groupHeaderRow, '历史测算应有可展开的回测组标题行')
+assert.ok(Number(groupHeaderRow.children[0].props.style.fontWeight) === 700, '组标题应加粗')
+assert.ok(groupHeaderRow.props.style.background !== histRow.props.style.background, '组行颜色应比组内结果行深')
+assert.ok(texts(groupHeaderRow).join('').includes('全部') && texts(groupHeaderRow).join('').includes('板块强度'),
+  '组标题行应显示股票和数据表')
+assert.ok(!texts(groupHeaderRow).join('').includes('2.00%'), '组标题行不应汇总数字指标')
+groupHeaderRow.props.onClick()
+tree = await render()
+assert.ok(!findNode((n) => n.type === 'button' && texts(n).join('').trim() === '查看详情'), '点击组标题后应折叠组内结果')
+assert.ok(findNode((n) => n.type === 'tr' && texts(n).join('').includes('（1 条）') && texts(n).join('').includes('▸')), '折叠后组标题行应保留并显示收起箭头')
+findNode((n) => n.type === 'tr' && texts(n).join('').includes('（1 条）') && texts(n).join('').includes('▸')).props.onClick()
+tree = await render()
+assert.ok(findNode((n) => n.type === 'button' && texts(n).join('').trim() === '查看详情'), '再点组标题应展开组内结果')
 const histModal = findNode((n) => n.type === 'div' && n.props && n.props.className === 'pos-modal')
 assert.ok(histModal && histModal.props.style && histModal.props.style.maxWidth === 1280, '历史测算弹窗应加宽到能放下全部操作')
 const stockSpan = findNode((n) => n.type === 'span' && n.props && n.props.title === '点击修改股票名称')
@@ -533,6 +624,9 @@ assert.ok(all.includes('三花智控'), '改完股票名称后历史行应显示
 await clickExact('查看详情')
 all = texts(tree).join('\n')
 assert.ok(!all.includes('交易 3 笔'), '测算详情红框里的交易笔数/胜率/平均收益应已删除')
+assert.ok(all.includes('入场信号 5 次') && all.includes('实际成交 3 笔') && all.includes('因持仓跳过 2 次'),
+  '测算详情应显示入场信号 / 实际成交 / 持仓跳过次数')
+assert.ok(all.includes('成交 信号当根收盘'), '测算详情应显示本次使用的入场成交方式')
 assert.ok(all.includes('期望值 2.00%') && all.includes('盈利因子 1.80') && all.includes('盈亏比 1.50') && all.includes('最大回撤 8.00%'),
   '测算详情外层应显示期望值/盈利因子/盈亏比/最大回撤')
 assert.ok(findNode((n) => n.type === 'table' && n.props && n.props.style && n.props.style.tableLayout === 'fixed'),
@@ -540,6 +634,18 @@ assert.ok(findNode((n) => n.type === 'table' && n.props && n.props.style && n.pr
 assert.ok(findNode((n) => n.type === 'td' && n.props && n.props.style && n.props.style.whiteSpace === 'normal'),
   '入场情景/离场原因单元格应允许换行')
 assert.ok(findButtonExact('导出表格（CSV）'), '测算详情应有导出表格（CSV）按钮')
+{
+  const sortButtons = []
+  walk(tree, (n) => {
+    if (n.type === 'button' && /按「.+」排序/.test(String((n.props && n.props.title) || ''))) sortButtons.push(n)
+  })
+  assert.strictEqual(sortButtons.length, 6, '测算详情应从开仓到收益的 6 个字段都可排序')
+  const retSort = sortButtons.find((n) => String(n.props.title || '').includes('按「收益」排序'))
+  retSort.props.onClick()
+  tree = await render()
+  const retSortAsc = findNode((n) => n.type === 'button' && String((n.props && n.props.title) || '').includes('按「收益」排序'))
+  assert.ok(texts(retSortAsc).join('').includes('▲'), '点击收益表头后应显示升序标记')
+}
 {
   const backBtns = []
   walk(tree, (n) => { if (n.type === 'button' && texts(n).join('').trim() === '返回列表') backBtns.push(n) })
@@ -861,6 +967,8 @@ console.log('OK 策略卡表格：名称/标签/操作')
   all = texts(tree).join('\n')
   assert.ok(all.includes('时序（锚点+偏移）') && all.includes('第1根（锚点，偏移 0）'), '编辑器应展示时序模式的锚点')
   assert.ok(all.includes('锚点后'), '编辑器应展示锚点后的偏移根')
+  assert.ok(all.includes('下面任一条件 或 当日结束') && all.includes('当日结束（入场当天最后一根强制清仓'),
+    '兜底/止损应把当日结束和止损条件显示为或')
   assert.ok(findNode((n) => n.type === 'div' && String((n.props && n.props.className) || '').includes('pos-scenario-box')),
     '入场情景的大框应有 pos-scenario-box 类（深蓝边框）')
   assert.ok(findNode((n) => n.type === 'div' && String((n.props && n.props.className) || '').includes('pos-scenario-step')),

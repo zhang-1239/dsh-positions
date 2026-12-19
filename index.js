@@ -26,6 +26,19 @@ import seed from './seed.js'
 const ROUTE = '/positions'
 const ROUTE_THEORY = '/theory'
 const MAX_BODY_BYTES = 32 * 1024 * 1024
+// 历史回测最多保留多少条；每条含逐笔明细，无限保留会让 theory.json 一直变大
+const BACKTEST_KEEP = 500
+function normalizeEntryMode(value) {
+  return value === 'same' || value === 'nextClose' ? value : 'next'
+}
+function normalizeHoldDaysList(raw, fallback) {
+  const base = Number.isFinite(Number(fallback)) ? Math.max(0, Math.min(1000000, Math.round(Number(fallback)))) : 0
+  const list = (Array.isArray(raw) ? raw : [])
+    .map((n) => Math.round(Number(n)))
+    .filter((n) => Number.isFinite(n) && n >= 0 && n <= 1000000)
+  const uniq = Array.from(new Set(list)).sort((a, b) => a - b)
+  return uniq.length ? uniq : [base]
+}
 const HERE = dirname(fileURLToPath(import.meta.url))
 // 「持仓」表是持仓成本台的只读镜像：不能删、不能直接改（每次持仓变动会整表重建）
 const POSITIONS_LOCKED = '「持仓」表由持仓成本台自动生成：数据跟着持仓页走，不能直接改或删；改数据请回持仓页记一笔，改表头请用持仓页的「表头管理」'
@@ -2511,7 +2524,7 @@ function normalizeTheoryStore(raw) {
     : []
   const eval27 = eval27FromStandards(standards)
   const backtests = Array.isArray(data.backtests)
-    ? data.backtests.filter(isObject).slice(0, 20).map((run) => ({
+    ? data.backtests.filter(isObject).slice(0, BACKTEST_KEEP).map((run) => ({
         id: str(run.id),
         at: str(run.at),
         mode: ['card', 'pair'].includes(str(run.mode)) ? str(run.mode) : 'standard',
@@ -2535,6 +2548,8 @@ function normalizeTheoryStore(raw) {
         rowStart: Math.max(1, Math.round(num(run.rowStart, 1))),
         rowEnd: Math.max(1, Math.round(num(run.rowEnd, 1000000))),
         holdDays: Math.max(1, Math.round(num(run.holdDays, 5))),
+        entryMode: normalizeEntryMode(run.entryMode),
+        batchId: str(run.batchId).slice(0, 80),
         direction: str(run.direction) === 'sell' ? 'sell' : 'buy',
         priceField: str(run.priceField),
         conditions: Array.isArray(run.conditions) ? run.conditions.filter(isObject) : [],
@@ -2546,7 +2561,9 @@ function normalizeTheoryStore(raw) {
       }))
     : []
   const drafts = Array.isArray(data.drafts)
-    ? data.drafts.filter(isObject).slice(0, 50).map((d) => ({
+    ? data.drafts.filter(isObject).slice(0, 50).map((d) => {
+        const holdDays = Math.max(0, Math.min(1000000, Math.round(num(d.holdDays, 30))))
+        return {
         id: str(d.id).trim() || 'draft-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6),
         cardId: str(d.cardId),
         datasetId: str(d.datasetId),
@@ -2559,7 +2576,9 @@ function normalizeTheoryStore(raw) {
         rowEnd: Math.max(1, Math.round(num(d.rowEnd, 1000000))),
         priceField: str(d.priceField),
         direction: str(d.direction) === 'sell' ? 'sell' : 'buy',
-        holdDays: Math.max(0, Math.min(250, Math.round(num(d.holdDays, 30)))),
+        holdDays,
+        holdDaysList: normalizeHoldDaysList(d.holdDaysList, holdDays),
+        entryMode: normalizeEntryMode(d.entryMode),
         pairOpenCardId: str(d.pairOpenCardId),
         pairCloseCardId: str(d.pairCloseCardId),
         conditions: Array.isArray(d.conditions)
@@ -2572,7 +2591,8 @@ function normalizeTheoryStore(raw) {
             })).filter((c) => c.field)
           : [],
         savedAt: str(d.savedAt) || new Date().toISOString()
-      }))
+      }
+      })
     : []
   return { version: 6, items, values, inbox, standards, cards, logs, datasets, chat, eval27, backtests, drafts }
 }
@@ -4967,7 +4987,7 @@ export function apply(ctx, config) {
       summary,
       sample: hits
     }
-    state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+    state.backtests = [run].concat(state.backtests || []).slice(0, BACKTEST_KEEP)
     state.lastBacktest = run.id
     return state
   }
@@ -5199,7 +5219,8 @@ export function apply(ctx, config) {
       holdDays: holdMax || 0,
       direction: 'buy',
       priceField,
-      entryMode: payload && payload.entryMode === 'same' ? 'same' : 'next',
+      entryMode: normalizeEntryMode(payload?.entryMode),
+      batchId: str(payload?.batchId).slice(0, 80),
       conditions: openConds,
       entryConditions: openConds,
       exitConditions: closeConds,
@@ -5207,7 +5228,7 @@ export function apply(ctx, config) {
       sample: trades.slice(0, 50),
       trades: trades.slice(0, 2000)
     }
-    state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+    state.backtests = [run].concat(state.backtests || []).slice(0, BACKTEST_KEEP)
     state.lastBacktest = run.id
     return state
   }
@@ -5476,6 +5497,7 @@ export function apply(ctx, config) {
       }
       const entryGroupText = (gi) => groupText(entryGroups[gi], gi, 'entry')
       let i = 0
+      let entrySkippedByHolding = 0
       while (i < scoped.length - 2 && trades.length < 2000) {
         const egi = entryGroupOfAt(i)
         if (egi < 0 || !passFilterAt(i)) { i += 1; continue }
@@ -5558,6 +5580,10 @@ export function apply(ctx, config) {
         const grossRet = exitFill / entryPrice - 1
         const netRet = (sellPrice * (1 - feeSide)) / entryCost - 1
         trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitFill * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round(netRet * 1000000) / 1000000, grossRet: Math.round(grossRet * 1000000) / 1000000, reason, reasonDetail, entryGroup: egi + 1, entryDetail, exitGroup })
+        // 单持仓：持仓区间（含离场根）里再次出现的入场信号不会成交，单独计数方便解释“样本”差异
+        for (let k = i + 1; k <= exitIdx; k += 1) {
+          if (entryHitAt(k) && passFilterAt(k)) entrySkippedByHolding += 1
+        }
         i = exitIdx + 1
       }
       if (!trades.length) throw bad('没有出现完整的配对交易')
@@ -5567,7 +5593,8 @@ export function apply(ctx, config) {
       const rets = trades.map((t) => t.ret)
       const wins = rets.filter((r) => r > 0).length
       const summary = {
-        rows: scoped.length, computed: trades.length, trades: trades.length, wins, winRate: wins / trades.length,
+        rows: scoped.length, computed: trades.length, trades: trades.length, entrySignals, skippedByHolding: entrySkippedByHolding,
+        wins, winRate: wins / trades.length,
         avgReturn: rets.reduce((a, b) => a + b, 0) / trades.length, best: Math.max.apply(null, rets), worst: Math.min.apply(null, rets),
         avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length),
         stopExits: trades.filter((t) => t.reason === 'stop').length
@@ -5579,11 +5606,11 @@ export function apply(ctx, config) {
         datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-        holdDays, noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
+        holdDays, entryMode: normalizeEntryMode(payload?.entryMode), batchId: str(payload?.batchId).slice(0, 80), noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
         summary,
         sample: trades.slice(0, 50), trades: trades.slice(0, 2000)
       }
-      state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+      state.backtests = [run].concat(state.backtests || []).slice(0, BACKTEST_KEEP)
       state.lastBacktest = run.id
       return state
     }
@@ -5623,11 +5650,11 @@ export function apply(ctx, config) {
       datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
       stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
       rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-      holdDays, direction, priceField, conditions: signalList,
+      holdDays, entryMode: normalizeEntryMode(payload?.entryMode), batchId: str(payload?.batchId).slice(0, 80), direction, priceField, conditions: signalList,
       summary,
       sample: samples
     }
-    state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+    state.backtests = [run].concat(state.backtests || []).slice(0, BACKTEST_KEEP)
     state.lastBacktest = run.id
     return state
   }
@@ -5730,6 +5757,7 @@ export function apply(ctx, config) {
       const raw = payload?.draft
       if (!isObject(raw)) throw bad('草稿内容不对')
       const id = str(raw.id).trim() || 'draft-' + Date.now() + '-' + Math.random().toString(16).slice(2, 6)
+      const holdDays = Math.max(0, Math.min(1000000, Math.round(num(raw.holdDays, 30))))
       const draft = {
         id,
         cardId: str(raw.cardId),
@@ -5743,7 +5771,9 @@ export function apply(ctx, config) {
         rowEnd: Math.max(1, Math.round(num(raw.rowEnd, 1000000))),
         priceField: str(raw.priceField),
         direction: str(raw.direction) === 'sell' ? 'sell' : 'buy',
-        holdDays: Math.max(0, Math.min(250, Math.round(num(raw.holdDays, 30)))),
+        holdDays,
+        holdDaysList: normalizeHoldDaysList(raw.holdDaysList, holdDays),
+        entryMode: normalizeEntryMode(raw.entryMode),
         pairOpenCardId: str(raw.pairOpenCardId),
         pairCloseCardId: str(raw.pairCloseCardId),
         conditions: Array.isArray(raw.conditions) ? raw.conditions.filter(isObject) : [],
@@ -6075,7 +6105,7 @@ export function apply(ctx, config) {
         summary,
         sample
       }
-      state.backtests = [run].concat(state.backtests || []).slice(0, 20)
+      state.backtests = [run].concat(state.backtests || []).slice(0, BACKTEST_KEEP)
       state.lastBacktest = run.id
       return state
     },

@@ -707,9 +707,10 @@ try {
   })
   const btPair = await post('/theory/action', {
     type: 'runBacktest',
-    payload: { pairOpenCardId: 'card-open', pairCloseCardId: 'card-close', datasetId: 'ds-bt2', priceField: 'f_price' }
+    payload: { pairOpenCardId: 'card-open', pairCloseCardId: 'card-close', datasetId: 'ds-bt2', priceField: 'f_price', batchId: 'btg-pair-test' }
   })
   assert.strictEqual(btPair.body.theory.backtests[0].mode, 'pair')
+  assert.strictEqual(btPair.body.theory.backtests[0].batchId, 'btg-pair-test', '配对回测应记录回测组')
   assert.ok(btPair.body.theory.backtests[0].summary.trades >= 1, '配对回测应有交易')
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-open', keepLogs: true } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-close', keepLogs: true } })
@@ -751,10 +752,15 @@ try {
   })
   const btMin = await post('/theory/action', {
     type: 'runBacktest',
-    payload: { cardId: 'card-min', datasetId: 'ds-min', priceField: 'm_close', holdDays: 2 }
+    payload: { cardId: 'card-min', datasetId: 'ds-min', priceField: 'm_close', holdDays: 2, batchId: 'btg-min-test' }
   })
   const minRun = btMin.body.theory.backtests[0]
   assert.ok(minRun, '分钟回测应产生记录')
+  assert.strictEqual(minRun.batchId, 'btg-min-test', '策略卡回测应记录回测组')
+  assert.ok(Number(minRun.summary.entrySignals) > Number(minRun.summary.trades), '入场信号次数应多于成交笔数')
+  assert.ok(Number(minRun.summary.skippedByHolding) > 0, '应统计持仓期间被跳过的入场信号')
+  assert.ok(Number(minRun.summary.skippedByHolding) <= Number(minRun.summary.entrySignals) - Number(minRun.summary.trades),
+    '持仓跳过不应超过未成交信号数')
   const minDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: minRun.id } })).body.theory.lastRunDetail
   assert.ok(minDetail.trades.length >= 1, '分钟回测应有配对交易')
   assert.ok(/09:\d{2}/.test(String(minDetail.trades[0].openAt)), '开仓时间应带时分：' + minDetail.trades[0].openAt)
@@ -1068,9 +1074,12 @@ try {
   // 回测草稿：保存 / 删除（回测页的条目，不动策略卡）
   const draftSaved = await post('/theory/action', {
     type: 'saveDraft',
-    payload: { draft: { id: 'draft-test', cardId: 'card-bt', datasetId: 'ds-bt2', priceField: 'f_price', direction: 'sell', holdDays: 30, conditions: [{ field: 'f_price', op: '>', value: 10 }] } }
+    payload: { draft: { id: 'draft-test', cardId: 'card-bt', datasetId: 'ds-bt2', priceField: 'f_price', direction: 'sell', holdDays: 30, holdDaysList: [15, 30], entryMode: 'same', conditions: [{ field: 'f_price', op: '>', value: 10 }] } }
   })
   assert.ok(draftSaved.body.theory.drafts.some((d) => d.id === 'draft-test'), '草稿应保存')
+  const savedTestDraft = draftSaved.body.theory.drafts.find((d) => d.id === 'draft-test')
+  assert.deepStrictEqual(savedTestDraft.holdDaysList, [15, 30], '草稿应保存多选持有周期')
+  assert.strictEqual(savedTestDraft.entryMode, 'same', '草稿应保存入场成交方式')
   const draftDeleted = await post('/theory/action', { type: 'deleteDraft', payload: { id: 'draft-test' } })
   assert.ok(!draftDeleted.body.theory.drafts.some((d) => d.id === 'draft-test'), '草稿应删除')
   console.log('OK 回测草稿：保存 / 删除')
@@ -1652,6 +1661,7 @@ try {
     }
   })).body.theory.cards.find((c) => c.name === '开盘成交测试卡')
   const openRun = await post('/theory/action', { type: 'runBacktest', payload: { cardId: openCardT.id, datasetId: 'ds-open', priceField: 'o_close', holdDays: 0, entryMode: 'next' } })
+  assert.strictEqual(openRun.body.theory.backtests[0].entryMode, 'next', '回测记录应保存入场成交方式')
   const openDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: openRun.body.theory.backtests[0].id } })).body.theory.lastRunDetail
   const tOpen = openDetail.trades[0]
   assert.strictEqual(tOpen.openPrice, 11, '入场应按下一根开盘价 11 成交')

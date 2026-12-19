@@ -3373,7 +3373,7 @@ window.__ModuleLoader__.load({
       }
     }
     const CARD_METRIC_TIPS = {
-      回测验证: '关联的回测记录数（最多保留最近 20 次）；括号内是这些回测的总样本笔数',
+      回测验证: '关联的回测记录数（最多保留最近 500 次）；括号内是这些回测的总样本笔数',
       回测胜率: '所有关联回测的胜场 ÷ 总样本（交易笔数或信号次数），括号为 胜场/样本',
       回测盈亏比: '各次回测的平均盈利 ÷ 平均亏损，按各次回测样本数加权',
       交易验证: '关联的交易日志条数',
@@ -3398,6 +3398,14 @@ window.__ModuleLoader__.load({
       if (Number.isNaN(d.getTime())) return s.slice(0, 16).replace('T', ' ')
       const p = (n) => String(n).padStart(2, '0')
       return d.getFullYear() + '-' + p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes())
+    }
+    function fmtBatchTime(value) {
+      const s = String(value || '').trim()
+      if (!s) return '—'
+      const d = new Date(s)
+      if (Number.isNaN(d.getTime())) return s.slice(0, 19).replace('T', ' ')
+      const p = (n) => String(n).padStart(2, '0')
+      return p(d.getMonth() + 1) + '-' + p(d.getDate()) + ' ' + p(d.getHours()) + ':' + p(d.getMinutes()) + ':' + p(d.getSeconds())
     }
 
     // 一笔回测附近的 K 线（买 / 卖 / 条件命中），纯 SVG，不依赖图表库
@@ -3600,8 +3608,16 @@ window.__ModuleLoader__.load({
       const [btConds, setBtConds] = useState([{ field: '', op: '>', value: '' }])
       const [btPrice, setBtPrice] = useState('')
       const [btDir, setBtDir] = useState('sell')
-      // 默认不限制持有（'到范围结束'）；想限制时在回测表单里选 5/15/30/... 根 K 线
-      const [btHold, setBtHold] = useState(0)
+      // 持有周期可多选；默认不限制持有（'至清仓'）
+      const [btHolds, setBtHolds] = useState([0])
+      const [btHoldCustom, setBtHoldCustom] = useState('')
+      const [holdEditorOpen, setHoldEditorOpen] = useState(false)
+      const [hiddenHoldPresets, setHiddenHoldPresets] = useState(() => {
+        try {
+          const raw = JSON.parse(localStorage.getItem('pos.hiddenHoldPresets') || '[]')
+          return Array.isArray(raw) ? raw.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n > 0) : []
+        } catch { return [] }
+      })
       // 成本：ETF 无印花税，只有手续费（默认单边约 0.00601%），滑点按 0.001 元/股
       const [btFeePct, setBtFeePct] = useState(0.00601)
       const [btSlip, setBtSlip] = useState(0.001)
@@ -3619,6 +3635,11 @@ window.__ModuleLoader__.load({
       const [cardOpen, setCardOpen] = useState('')
       const [histOpen, setHistOpen] = useState(false)
       const [histRun, setHistRun] = useState(null)
+      const [histHoldFilter, setHistHoldFilter] = useState('')
+      const [histDataFilter, setHistDataFilter] = useState('')
+      const [histBatchFilter, setHistBatchFilter] = useState('')
+      const [collapsedBatches, setCollapsedBatches] = useState([])
+      const [tradeSort, setTradeSort] = useState(null)
       const [btStockEdit, setBtStockEdit] = useState(null)
       const [runFull, setRunFull] = useState(null)
       const [tradeWin, setTradeWin] = useState(null)
@@ -3668,7 +3689,13 @@ window.__ModuleLoader__.load({
         setBtRowTo(d.rowEnd === 1000000 ? '' : d.rowEnd || '')
         setBtPrice(d.priceField || '')
         setBtDir(d.direction || 'sell')
-        setBtHold(d.holdDays === undefined ? 30 : d.holdDays)
+        {
+          const rawList = Array.isArray(d.holdDaysList) && d.holdDaysList.length ? d.holdDaysList : [d.holdDays === undefined ? 30 : d.holdDays]
+          const list = Array.from(new Set(rawList.map((n) => Number(n)).filter((n) => Number.isFinite(n) && n >= 0).map((n) => Math.round(n))))
+          setBtHolds(list.length ? list.sort((a, b) => a - b) : [0])
+          setBtHoldCustom('')
+        }
+        setBtEntry(d.entryMode === 'same' || d.entryMode === 'nextClose' ? d.entryMode : 'next')
         setBtConds((d.conditions || []).map((c) => Object.assign({}, c)))
         setBtPair(Boolean(d.pairOpenCardId && d.pairCloseCardId))
         setBtOpenCard(d.pairOpenCardId || '')
@@ -4854,15 +4881,42 @@ window.__ModuleLoader__.load({
         id: (btDrafts[btIndex] && btDrafts[btIndex].id) || '',
         cardId: btCard, datasetId: btDs, stockField: btStockCol, stockValue: btStock,
         rangeMode: btRange, dateFrom: btFrom, dateTo: btTo, rowStart: btRowFrom, rowEnd: btRowTo,
-        priceField: btPrice, direction: btDir, holdDays: btHold, entryMode: btEntry,
+        priceField: btPrice, direction: btDir, holdDays: btHolds[0] === undefined ? 0 : btHolds[0], holdDaysList: btHolds.slice(), entryMode: btEntry,
         conditions: btConds.filter((c) => c.field),
         pairOpenCardId: btPair ? btOpenCard : '',
         pairCloseCardId: btPair ? btCloseCard : ''
       }, patch || {})
+      const toggleBtHold = (n) => setBtHolds((prev) => {
+        if (prev.includes(n)) {
+          return prev.filter((x) => x !== n)
+        }
+        return prev.concat([Number(n)]).sort((a, b) => a - b)
+      })
+      const addBtHoldCustom = () => {
+        const raw = btHoldCustom.trim()
+        if (raw === '') return
+        const n = Number(raw)
+        if (!Number.isFinite(n) || n < 0) return
+        const v = Math.round(n)
+        setBtHolds((prev) => (prev.includes(v) ? prev : prev.concat([v]).sort((a, b) => a - b)))
+        setBtHoldCustom('')
+      }
+      const saveHiddenHoldPresets = (next) => {
+        setHiddenHoldPresets(next)
+        try { localStorage.setItem('pos.hiddenHoldPresets', JSON.stringify(next)) } catch { /* ignore */ }
+      }
+      const toggleHiddenHoldPreset = (n) => {
+        const hidden = hiddenHoldPresets.includes(n)
+        const next = hidden ? hiddenHoldPresets.filter((x) => x !== n) : hiddenHoldPresets.concat([n]).sort((a, b) => a - b)
+        saveHiddenHoldPresets(next)
+        if (!hidden) setBtHolds((prev) => prev.filter((x) => x !== n))
+      }
       // 历史测算列表的一行（只在「历史测算」弹窗里用）
       const BT_METRIC_TIPS = {
-        样本: '回测交易笔数（信号模式为信号次数）',
-        最大持有K线根数: '用户设置的持有上限：入场后最多持有 N 根；到结束 = 不设上限',
+        '组 / 时间': '同一次点击开始测算生成的多条回测属于同一组；同一组只改了持有周期。点组标题可展开/收起；组标题只显示组时间、股票和数据表，其他数值不汇总',
+        入场信号: '满足入场情景的总次数（不受当前是否持仓限制）；单持仓下这些信号不一定都能成交，旧记录无此字段时显示 —',
+        实际成交: '实际完成的成交笔数；配对模式为交易笔数，信号测试模式无成交',
+        最大持有K线根数: '用户设置的持有上限：入场后最多持有 N 根；至清仓 = 不设最大持有根数（出场/止损/当日清仓仍会先触发，都没有时才拿到数据末尾）',
         期望值: '平均每笔净收益（已扣手续费 / 滑点）',
         盈利因子: '总盈利 ÷ 总亏损（按每笔净收益）',
         盈亏比: '平均每笔盈利 ÷ 平均每笔亏损',
@@ -4876,16 +4930,19 @@ window.__ModuleLoader__.load({
         const res = await act('updateBacktest', { id: run.id, stockValue: next })
         if (res) showToast(next ? '股票名称已改为：' + next : '已改回「全部」')
       }
-      const btHistoryRow = (run) => {
+      const btHistoryRow = (run, inGroup) => {
         const sum = run.summary || {}
         const expect = sum.expectancy !== undefined ? sum.expectancy : sum.avgReturn
         const holdRaw = run.holdDays !== undefined ? run.holdDays : run.holdMax
         const holdText = holdRaw === undefined || holdRaw === null || !Number.isFinite(Number(holdRaw))
           ? '—'
-          : (Number(holdRaw) === 0 ? '到结束' : Math.round(Number(holdRaw)) + ' 根')
-        return h('tr', { key: run.id },
+          : (Number(holdRaw) === 0 ? '至清仓' : Math.round(Number(holdRaw)) + ' 根')
+        const entrySignalCount = run.mode === 'pair'
+          ? (sum.entrySignals != null ? Number(sum.entrySignals) : null)
+          : (sum.signals != null ? Number(sum.signals) : null)
+        const actualTradeCount = run.mode === 'pair' && sum.trades != null ? Number(sum.trades) : null
+        return h('tr', { key: run.id, style: inGroup ? { background: '#e6eff9' } : undefined },
         h('td', null, fmtLocal(run.at)),
-        h('td', null, run.cardName || '—'),
         h('td', null, btStockEdit && btStockEdit.id === run.id
           ? h('input', {
               className: 'pos-input', style: { width: 110 }, autoFocus: true,
@@ -4907,7 +4964,8 @@ window.__ModuleLoader__.load({
             }, run.stockValue || '全部')),
         h('td', null, run.datasetName || '—'),
         h('td', null, holdText),
-        h('td', null, String((sum.trades || sum.signals) || 0)),
+        h('td', null, entrySignalCount != null && Number.isFinite(entrySignalCount) ? String(entrySignalCount) : '—'),
+        h('td', null, actualTradeCount != null && Number.isFinite(actualTradeCount) ? String(actualTradeCount) : '—'),
         h('td', null, sum.winRate != null ? (sum.winRate * 100).toFixed(1) + '%' : '—'),
         h('td', null, expect != null && Number.isFinite(Number(expect)) ? (Number(expect) * 100).toFixed(2) + '%' : '—'),
         h('td', null, sum.profitFactor == null ? (sum.profitFactor === null ? '∞' : '—') : Number(sum.profitFactor).toFixed(2)),
@@ -4915,6 +4973,7 @@ window.__ModuleLoader__.load({
         h('td', null, sum.maxDrawdown != null ? (Number(sum.maxDrawdown) * 100).toFixed(2) + '%' : '—'),
         h('td', { style: { whiteSpace: 'nowrap' } },
           h('button', { className: 'pos-link', onClick: async () => {
+                    setTradeSort(null)
                     setHistRun(run.id)
                     try {
                       const res = await act('getBacktest', { id: run.id })
@@ -4934,6 +4993,8 @@ window.__ModuleLoader__.load({
                 rowStart: run.rowStart || 1, rowEnd: run.rowEnd || 1000000,
                 priceField: run.priceField || '', direction: run.direction || 'sell',
                 holdDays: run.holdDays === undefined ? 30 : run.holdDays,
+                holdDaysList: [run.holdDays === undefined ? 30 : run.holdDays],
+                entryMode: run.entryMode === 'same' || run.entryMode === 'nextClose' ? run.entryMode : 'next',
                 conditions: run.conditions || []
               }
               const nextDrafts = btDrafts.concat([draft])
@@ -4980,6 +5041,11 @@ window.__ModuleLoader__.load({
           showToast('取 K 线失败：' + (err.message || err))
         }
       }
+      const toggleTradeSort = (key) => setTradeSort((prev) => {
+        if (!prev || prev.key !== key) return { key, dir: 'asc' }
+        if (prev.dir === 'asc') return { key, dir: 'desc' }
+        return null
+      })
       // 历史回测详情：把明细导出成 CSV 表格（Excel 可直接打开）
       const exportRunCsv = async (run) => {
         try {
@@ -5056,7 +5122,7 @@ window.__ModuleLoader__.load({
             pct(sum.best), pct(sum.worst), sum.rows === undefined ? '' : String(sum.rows),
             run.feeSide === undefined ? '' : (Number(run.feeSide) * 100).toFixed(4),
             run.slip === undefined ? '' : String(run.slip),
-            run.holdDays === 0 ? '到结束' : (run.holdDays === undefined ? '' : String(run.holdDays))
+            run.holdDays === 0 ? '至清仓' : (run.holdDays === undefined ? '' : String(run.holdDays))
           ]
           const csvLines = [['回测汇总'], summaryHeader, summaryRow, []]
           if (comboRows.length) {
@@ -6894,13 +6960,19 @@ window.__ModuleLoader__.load({
                 if (!run) return h('div', { className: 'pos-empty', style: { padding: 16 } }, '这条记录不在了')
                 const sum = run.summary || {}
                 const expect = sum.expectancy !== undefined ? sum.expectancy : sum.avgReturn
+                const entryModeLabel = run.entryMode === 'same' ? '信号当根收盘' : (run.entryMode === 'nextClose' ? '下一根收盘' : '下一根开盘')
+                const entrySignalCount = run.mode === 'pair' && sum.entrySignals != null ? Number(sum.entrySignals) : null
+                const holdingSkipped = sum.skippedByHolding != null ? Number(sum.skippedByHolding) : null
+                const skippedTotal = entrySignalCount != null ? Math.max(0, entrySignalCount - (Number(sum.trades) || 0)) : null
+                const otherSkipped = skippedTotal != null && holdingSkipped != null ? Math.max(0, skippedTotal - holdingSkipped) : null
                 return h('div', null,
                   h('div', { style: { display: 'flex', gap: 14, flexWrap: 'wrap', marginBottom: 8 } },
                     h('strong', null, run.cardName || '—'),
                     h('span', { className: 'pos-muted' }, run.datasetName || '—'),
                     h('span', { className: 'pos-muted' }, '股票 ' + (run.stockValue || '全部')),
                     h('span', { className: 'pos-muted' }, (run.rangeMode === 'date' ? (run.dateFrom || '…') + '~' + (run.dateTo || '…') : run.rangeMode === 'rows' ? '行 ' + run.rowStart + '~' + run.rowEnd : '全部数据')),
-                    h('span', { className: 'pos-muted' }, '持有 ' + (run.holdDays === 0 ? '到结束' : run.holdDays + ' 根')),
+                    h('span', { className: 'pos-muted' }, '持有 ' + (run.holdDays === 0 ? '至清仓' : run.holdDays + ' 根')),
+                    h('span', { className: 'pos-muted' }, '成交 ' + entryModeLabel),
                     (run.feeSide || run.slip)
                       ? h('span', { className: 'pos-muted' }, '已扣成本：单边手续费 ' + ((run.feeSide || 0) * 100).toFixed(4) + '% + 滑点 ' + (run.slip || 0) + ' 元/股')
                       : null,
@@ -6913,6 +6985,12 @@ window.__ModuleLoader__.load({
                     h('span', null, '最大回撤 ' + (sum.maxDrawdown != null ? (Number(sum.maxDrawdown) * 100).toFixed(2) + '%' : '—')),
                     h('span', { className: 'pos-muted' }, '最好 ' + (((sum.best || 0) * 100).toFixed(2)) + '% · 最差 ' + (((sum.worst || 0) * 100).toFixed(2)) + '%'),
                     h('span', { className: 'pos-muted' }, '行数 ' + (sum.rows || 0))),
+                  entrySignalCount != null
+                    ? h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
+                        '入场信号 ' + entrySignalCount + ' 次 · 实际成交 ' + ((sum.trades) || 0) + ' 笔' +
+                        (holdingSkipped != null ? ' · 因持仓跳过 ' + holdingSkipped + ' 次' : '') +
+                        (otherSkipped ? ' · 其他未成交 ' + otherSkipped + ' 次' : ''))
+                    : null,
                   h('div', { className: 'pos-linked-head', style: { display: 'flex', alignItems: 'center', gap: 10 } },
                     h('span', null, run.mode === 'pair' ? '配对交易明细（共 ' + ((sum.trades) || 0) + ' 笔，点「看K线」看买点/卖点）' : '信号样本（前 50，点「看K线」看信号点）'),
                     h('button', { className: 'pos-mini', style: { marginLeft: 'auto' }, onClick: () => exportRunCsv(run) }, '导出表格（CSV）')),
@@ -6955,16 +7033,58 @@ window.__ModuleLoader__.load({
                                 h('td', null, ((c.wins / c.n) * 100).toFixed(1) + '%'),
                                 h('td', { style: { color: c.sum >= 0 ? '#b42318' : '#047857' } }, ((c.sum / c.n) * 100).toFixed(2) + '%')))))))
                       : null
+                    const pairColumns = [
+                      { label: '开仓', sort: 'open' }, { label: '开仓价', sort: 'openPrice' },
+                      { label: '平仓', sort: 'close' }, { label: '平仓价', sort: 'closePrice' },
+                      { label: '持有', sort: 'bars' }, { label: '收益', sort: 'ret' },
+                      { label: '入场情景' }, { label: '离场原因' }, { label: 'K线' }
+                    ]
+                    const sortValue = (row, key) => {
+                      if (key === 'open') return String(row.openAt || row.openDate || '')
+                      if (key === 'openPrice') return Number(row.openPrice)
+                      if (key === 'close') return String(row.closeAt || row.closeDate || '')
+                      if (key === 'closePrice') return Number(row.closePrice)
+                      if (key === 'bars') return Number(row.bars)
+                      if (key === 'ret') return Number(row.ret)
+                      return 0
+                    }
+                    const indexedRows = rowsList.map((row, ri) => ({ row, ri }))
+                    const pairRows = tradeSort
+                      ? indexedRows.slice().sort((a, b) => {
+                          const av = sortValue(a.row, tradeSort.key)
+                          const bv = sortValue(b.row, tradeSort.key)
+                          let cmp
+                          if (typeof av === 'string' || typeof bv === 'string') cmp = String(av).localeCompare(String(bv))
+                          else {
+                            const an = Number.isFinite(av) ? av : 0
+                            const bn = Number.isFinite(bv) ? bv : 0
+                            cmp = an - bn
+                          }
+                          if (tradeSort.dir === 'desc') cmp = -cmp
+                          return cmp || a.ri - b.ri
+                        })
+                      : indexedRows
                     return run.mode === 'pair'
                       ? h('div', null,
                           comboBlock,
                           h('div', { className: 'pos-table-wrap', style: { maxHeight: 360 } },
                           h('table', { className: 'pos-table pos-table-preview', style: { tableLayout: 'fixed', width: '100%' } },
                             h('colgroup', null,
-                              ['122px', '60px', '122px', '60px', '44px', '60px', null, '210px', '48px']
+                              ['134px', '68px', '134px', '68px', '56px', '68px', null, '210px', '48px']
                                 .map((w, i) => h('col', { key: i, style: w ? { width: w } : undefined }))),
-                            h('thead', null, h('tr', null, ['开仓', '开仓价', '平仓', '平仓价', '持有', '收益', '入场情景', '离场原因', 'K线'].map((t, k) => h('th', { key: k }, t)))),
-                            h('tbody', null, rowsList.map((row, ri) => h('tr', { key: ri },
+                            h('thead', null, h('tr', null, pairColumns.map((col, k) => {
+                              const active = col.sort && tradeSort && tradeSort.key === col.sort
+                              return h('th', { key: k, style: col.sort ? { cursor: 'pointer', whiteSpace: 'nowrap' } : undefined },
+                                col.sort
+                                  ? h('button', {
+                                      className: 'pos-link',
+                                      style: { border: 'none', background: 'transparent', padding: 0, font: 'inherit', color: 'inherit', cursor: 'pointer', textDecoration: 'none', whiteSpace: 'nowrap' },
+                                      title: '点击按「' + col.label + '」排序（升序 → 降序 → 恢复原顺序）',
+                                      onClick: () => toggleTradeSort(col.sort)
+                                    }, col.label + (active ? (tradeSort.dir === 'asc' ? ' ▲' : ' ▼') : ' ↕'))
+                                  : col.label)
+                            }))),
+                            h('tbody', null, pairRows.map(({ row, ri }) => h('tr', { key: ri },
                               h('td', null, fmtWhen(row.openAt || row.openDate)),
                               h('td', null, Number(row.openPrice).toFixed(2)),
                               h('td', null, fmtWhen(row.closeAt || row.closeDate)),
@@ -6988,14 +7108,108 @@ window.__ModuleLoader__.load({
               })()
             : (() => {
                 const cardRuns = btCard ? btRuns.filter((r) => r.cardId === btCard) : btRuns
-                return cardRuns.length
-                  ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 420 } },
-                      h('table', { className: 'pos-table pos-table-preview' },
-                        h('thead', null, h('tr', null, ['时间', '策略卡', '股票', '数据表', '最大持有K线根数', '样本', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤', '操作']
-                          .map((t, k) => h('th', { key: k, title: BT_METRIC_TIPS[t] || undefined }, t)))),
-                        h('tbody', null, cardRuns.map(btHistoryRow))))
-                  : h('div', { className: 'pos-empty', style: { padding: 16 } },
-                      btCard ? '这张策略卡还没有历史测算' : '还没有历史测算')
+                const batchMap = new Map()
+                for (const r of cardRuns) {
+                  if (!r.batchId) continue
+                  const cur = batchMap.get(r.batchId) || { id: r.batchId, firstAt: r.at || '', count: 0 }
+                  if (String(r.at || '') < String(cur.firstAt || '')) cur.firstAt = r.at || ''
+                  cur.count += 1
+                  batchMap.set(r.batchId, cur)
+                }
+                const batchList = Array.from(batchMap.values()).sort((a, b) => String(b.firstAt).localeCompare(String(a.firstAt)))
+                const hasUngrouped = cardRuns.some((r) => !r.batchId)
+                const batchFiltered = histBatchFilter === ''
+                  ? cardRuns
+                  : (histBatchFilter === '__none__'
+                      ? cardRuns.filter((r) => !r.batchId)
+                      : cardRuns.filter((r) => r.batchId === histBatchFilter))
+                const dataChoices = Array.from(new Set(cardRuns.map((r) => r.datasetName || '—')))
+                const dataFiltered = histDataFilter ? batchFiltered.filter((r) => (r.datasetName || '—') === histDataFilter) : batchFiltered
+                const holdText = histHoldFilter.trim()
+                const holdNum = holdText === '' ? null : Number(holdText)
+                const holdFilter = holdNum === null ? null : (Number.isFinite(holdNum) && holdNum >= 0 ? Math.round(holdNum) : NaN)
+                const shownRuns = holdFilter === null ? dataFiltered : dataFiltered.filter((r) => {
+                  const n = Number(r.holdDays)
+                  return Number.isFinite(n) && Math.round(n) === holdFilter
+                })
+                const holdChoices = Array.from(new Set([0, 5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 480].concat(
+                  cardRuns.map((r) => { const n = Number(r.holdDays); return Number.isFinite(n) ? Math.round(n) : 0 })
+                ))).sort((a, b) => a - b)
+                const historyColumns = ['组 / 时间', '股票', '数据表', '最大持有K线根数', '入场信号', '实际成交', '胜率', '期望值', '盈利因子', '盈亏比', '最大回撤', '操作']
+                const toggleBatch = (id) => setCollapsedBatches((prev) => (prev.includes(id) ? prev.filter((x) => x !== id) : prev.concat([id])))
+                const byBatch = new Map()
+                for (const r of shownRuns) {
+                  if (!r.batchId) continue
+                  if (!byBatch.has(r.batchId)) byBatch.set(r.batchId, [])
+                  byBatch.get(r.batchId).push(r)
+                }
+                const emittedBatches = new Set()
+                const historyRows = []
+                for (const run of shownRuns) {
+                  if (!run.batchId) {
+                    historyRows.push(btHistoryRow(run, false))
+                    continue
+                  }
+                  if (emittedBatches.has(run.batchId)) continue
+                  emittedBatches.add(run.batchId)
+                  const members = byBatch.get(run.batchId) || []
+                  const g = batchMap.get(run.batchId)
+                  const collapsed = collapsedBatches.includes(run.batchId)
+                  const stockLabel = Array.from(new Set(members.map((m) => m.stockValue || '全部'))).join('、')
+                  const datasetLabel = Array.from(new Set(members.map((m) => m.datasetName || '—'))).join('、')
+                  historyRows.push(h('tr', {
+                    key: 'batch-' + run.batchId,
+                    style: { background: '#cfdef0', cursor: 'pointer' },
+                    title: '点击展开/收起这一组回测',
+                    onClick: () => toggleBatch(run.batchId)
+                  },
+                    h('td', { style: { fontWeight: 700, color: '#1f3b64', background: '#cfdef0' } },
+                      (collapsed ? '▸ ' : '▾ ') + fmtBatchTime(g ? g.firstAt : run.at) + '（' + members.length + ' 条）'),
+                    h('td', { style: { fontWeight: 700, color: '#1f3b64', background: '#cfdef0' } }, stockLabel || '—'),
+                    h('td', { style: { fontWeight: 700, color: '#1f3b64', background: '#cfdef0' } }, datasetLabel || '—'),
+                    h('td', { colSpan: historyColumns.length - 3, style: { background: '#cfdef0' } })))
+                  if (!collapsed) for (const member of members) historyRows.push(btHistoryRow(member, true))
+                }
+                return h('div', null,
+                  h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginBottom: 8 } },
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '回测组'),
+                    h('select', {
+                      className: 'pos-select', value: histBatchFilter,
+                      title: '按同一次开始测算生成的回测组筛选',
+                      onChange: (e) => setHistBatchFilter(e.target.value)
+                    },
+                      h('option', { value: '' }, '全部组'),
+                      batchList.map((g) => h('option', { key: g.id, value: g.id }, fmtBatchTime(g.firstAt) + '（' + g.count + ' 条）')),
+                      hasUngrouped ? h('option', { value: '__none__' }, '未分组') : null),
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '数据表筛选'),
+                    h('select', {
+                      className: 'pos-select', value: histDataFilter,
+                      title: '按数据表筛选历史回测',
+                      onChange: (e) => setHistDataFilter(e.target.value)
+                    },
+                      h('option', { value: '' }, '全部数据表'),
+                      dataChoices.map((name) => h('option', { key: name, value: name }, name))),
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '持有根数筛选'),
+                    h('input', {
+                      className: 'pos-input', style: { width: 220 }, type: 'number', min: 0, step: 1,
+                      list: 'pos-history-hold-list', placeholder: '全部；可输入持有根数',
+                      title: '按历史测算的持有根数筛选；0 = 至清仓',
+                      value: histHoldFilter,
+                      onChange: (e) => setHistHoldFilter(e.target.value)
+                    }),
+                    h('datalist', { id: 'pos-history-hold-list' }, holdChoices.map((n) =>
+                      h('option', { key: n, value: n }, n === 0 ? '至清仓' : n + ' 根'))),
+                    (histHoldFilter || histDataFilter || histBatchFilter)
+                      ? h('button', { className: 'pos-mini', onClick: () => { setHistHoldFilter(''); setHistDataFilter(''); setHistBatchFilter('') } }, '清除筛选')
+                      : null),
+                  shownRuns.length
+                    ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 420 } },
+                        h('table', { className: 'pos-table pos-table-preview' },
+                          h('thead', null, h('tr', null, historyColumns
+                            .map((t, k) => h('th', { key: k, title: BT_METRIC_TIPS[t] || undefined }, t)))),
+                          h('tbody', null, historyRows)))
+                    : h('div', { className: 'pos-empty', style: { padding: 16 } },
+                        cardRuns.length ? '当前筛选条件下没有历史测算' : (btCard ? '这张策略卡还没有历史测算' : '还没有历史测算')))
               })())
           : null,
         fieldsOpen && dbDraft ? h(Modal, { title: '表字段 · ' + dbDraft.name, onClose: () => setFieldsOpen(false), maxWidth: 640 },
@@ -7065,8 +7279,13 @@ window.__ModuleLoader__.load({
             ? h('div', null,
                 h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 10 } },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
-                    h('div', { className: 'pos-linked-head', style: { margin: 0 } }, '回测胜率（行=策略卡，列=股票，格=胜率）'),
+                    h('div', {
+                      className: 'pos-linked-head', style: { margin: 0 },
+                      title: '按该策略卡 + 股票的全部历史回测汇总：期望值、盈利因子按样本数加权，最大回撤取最大值'
+                    }, '回测指标（行=策略卡，列=股票）'),
                     h('button', { className: 'pos-mini', style: { marginLeft: 'auto' }, onClick: () => setBtTranspose(!btTranspose) }, '行列转换')),
+                  h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 2 } },
+                    '格内顺序：期望值 · 盈利因子 · 最大回撤（按该策略卡 + 股票全部历史回测汇总；前两项按样本数加权，最大回撤取最大值）'),
                   (() => {
                     const cardNames = Array.from(new Set(cards.map((c) => c.name).concat(btRuns.map((r) => r.cardName || '—'))))
                     const stocks = Array.from(new Set(btRuns.map((r) => r.stockValue || '全部')))
@@ -7074,9 +7293,26 @@ window.__ModuleLoader__.load({
                     if (!cardNames.length) cardNames.push('—')
                     const cellOf = (cardName, stock) => {
                       const runs = btRuns.filter((r) => (r.stockValue || '全部') === stock && (r.cardName || '—') === cardName)
-                      const signals = runs.reduce((n, r) => n + (Number((r.summary && (r.summary.trades || r.summary.signals))) || 0), 0)
-                      const wins = runs.reduce((n, r) => n + (Number(r.summary && r.summary.wins) || 0), 0)
-                      return { signals, wins, rate: signals ? wins / signals : null }
+                      let expWeight = 0, expSum = 0, pfWeight = 0, pfSum = 0, hasInfinitePf = false, maxDD = null
+                      for (const r of runs) {
+                        const s = r.summary || {}
+                        const n = Number(s.trades || s.signals) || 0
+                        const eRaw = s.expectancy !== undefined ? s.expectancy : s.avgReturn
+                        const e = Number(eRaw)
+                        if (n > 0 && eRaw != null && Number.isFinite(e)) { expWeight += n; expSum += e * n }
+                        if (s.profitFactor === null) hasInfinitePf = true
+                        else if (n > 0 && Number.isFinite(Number(s.profitFactor))) { pfWeight += n; pfSum += Number(s.profitFactor) * n }
+                        if (s.maxDrawdown != null) {
+                          const dd = Number(s.maxDrawdown)
+                          if (Number.isFinite(dd)) maxDD = maxDD === null ? dd : Math.max(maxDD, dd)
+                        }
+                      }
+                      return {
+                        runs: runs.length,
+                        expectancy: expWeight ? expSum / expWeight : null,
+                        profitFactor: pfWeight ? pfSum / pfWeight : (hasInfinitePf ? Infinity : null),
+                        maxDrawdown: maxDD
+                      }
                     }
                     const rowKeys = btTranspose ? stocks : cardNames
                     const colKeys = btTranspose ? cardNames : stocks
@@ -7088,7 +7324,12 @@ window.__ModuleLoader__.load({
                           h('td', { style: { fontWeight: 600 } }, rowKey),
                           colKeys.map((colKey) => {
                             const cell = btTranspose ? cellOf(colKey, rowKey) : cellOf(rowKey, colKey)
-                            return h('td', { key: colKey }, cell.rate === null ? '—' : (cell.rate * 100).toFixed(1) + '%（' + cell.signals + '）')
+                            const parts = cell.runs ? [
+                              cell.expectancy != null ? (cell.expectancy * 100).toFixed(2) + '%' : '—',
+                              cell.profitFactor != null ? (cell.profitFactor === Infinity ? '∞' : cell.profitFactor.toFixed(2)) : '—',
+                              cell.maxDrawdown != null ? (cell.maxDrawdown * 100).toFixed(2) + '%' : '—'
+                            ] : []
+                            return h('td', { key: colKey, style: { whiteSpace: 'normal', lineHeight: 1.45 } }, parts.length ? parts.join(' · ') : '—')
                           }))))))
                   })()),
                 h('div', { className: 'pos-card', style: { padding: 8, marginBottom: 10 } },
@@ -7233,55 +7474,76 @@ window.__ModuleLoader__.load({
                       }, '历史回测' + (btCard ? '（' + btRuns.filter((r) => r.cardId === btCard).length + '）' : '')),
                       h('button', {
                         className: 'pos-btn primary',
-                        disabled: btBusy || !btCard || !btDs || !btPrice,
+                        disabled: btBusy || !btCard || !btDs || !btPrice || !btHolds.length,
                         onClick: async () => {
-                          if (!btCard || !btDs || !btPrice) {
+                          if (!btCard || !btDs || !btPrice || !btHolds.length) {
                             const miss = []
                             if (!btCard) miss.push('策略卡')
                             if (!btDs) miss.push('数据表')
                             if (!btPrice) miss.push('价格列')
+                            if (!btHolds.length) miss.push('持有周期')
                             showToast('测算失败：缺 ' + miss.join('、'))
                             return
                           }
                           setBtBusy(true)
                           try {
-                            const res = await act('runBacktest', {
-                              cardId: btCard,
-                              datasetId: btDs,
-                              stockField: btStockCol,
-                              stockValue: btStock,
-                              rangeMode: btRange,
-                              dateFrom: btFrom,
-                              dateTo: btTo,
-                              rowStart: btRowFrom,
-                              rowEnd: btRowTo,
-                              priceField: btPrice,
-                              direction: btDir,
-                              holdDays: btHold,
-                              conditions: btConds.filter((c) => c.field && (String(c.refField || '').trim() !== '' || String(c.value).trim() !== '')),
-                              pairOpenCardId: btPair ? btOpenCard : '',
-                              pairCloseCardId: btPair ? btCloseCard : '',
-                              holdMax: btPair ? (btHold === 0 ? 0 : btHold) : 0,
-                              feeSide: Number(btFeePct || 0) / 100,
-                              slip: Number(btSlip || 0)
-                            })
-                            if (res && res.ok) {
+                            const holds = btHolds.slice().sort((a, b) => a - b)
+                            const batchId = 'btg-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 8)
+                            const generated = []
+                            let lastRun = null
+                            let failed = false
+                            for (const hold of holds) {
+                              const res = await act('runBacktest', {
+                                cardId: btCard,
+                                datasetId: btDs,
+                                stockField: btStockCol,
+                                stockValue: btStock,
+                                rangeMode: btRange,
+                                dateFrom: btFrom,
+                                dateTo: btTo,
+                                rowStart: btRowFrom,
+                                rowEnd: btRowTo,
+                                priceField: btPrice,
+                                direction: btDir,
+                                holdDays: hold,
+                                entryMode: btEntry,
+                                batchId,
+                                conditions: btConds.filter((c) => c.field && (String(c.refField || '').trim() !== '' || String(c.value).trim() !== '')),
+                                pairOpenCardId: btPair ? btOpenCard : '',
+                                pairCloseCardId: btPair ? btCloseCard : '',
+                                holdMax: btPair ? (hold === 0 ? 0 : hold) : 0,
+                                feeSide: Number(btFeePct || 0) / 100,
+                                slip: Number(btSlip || 0)
+                              })
+                              if (!res || !res.ok) {
+                                failed = true
+                                showToast('测算失败：' + ((res && res.error) || '看页面顶部提示'))
+                                break
+                              }
                               // lastBacktest 是 run 的 id，不是 run 本身：要按 id 找回来再读 summary
                               const runId = res.theory && res.theory.lastBacktest
                               const run = runId ? ((res.theory && res.theory.backtests) || []).find((r) => r.id === runId) : null
-                              if (runId) setBtView(runId)
-                              const sum = (run && run.summary) || {}
-                              const isPair = Boolean(run && run.mode === 'pair')
-                              const n = isPair ? (sum.trades || 0) : (sum.signals || 0)
-                              showToast('测算成功：' + (isPair ? '配对 ' + n + ' 笔' : '信号 ' + n + ' 次'))
-                            } else {
-                              showToast('测算失败：' + ((res && res.error) || '看页面顶部提示'))
+                              if (runId) generated.push({ hold, runId })
+                              if (run) lastRun = run
+                            }
+                            if (!failed && generated.length) {
+                              setBtView(generated[generated.length - 1].runId)
+                              if (generated.length === 1) {
+                                const sum = (lastRun && lastRun.summary) || {}
+                                const isPair = Boolean(lastRun && lastRun.mode === 'pair')
+                                const n = isPair ? (sum.trades || 0) : (sum.signals || 0)
+                                showToast('测算成功：' + (isPair ? '配对 ' + n + ' 笔' : '信号 ' + n + ' 次'))
+                              } else {
+                                showToast('已生成 ' + generated.length + ' 条同组回测（' + generated.map((x) => x.hold === 0 ? '至清仓' : x.hold + ' 根').join(' / ') + '），可在「历史回测」查看')
+                              }
+                            } else if (failed && generated.length) {
+                              showToast('已生成 ' + generated.length + ' 条，后面的持有周期失败')
                             }
                           } finally {
                             setBtBusy(false)
                           }
                         }
-                      }, btBusy ? '测算中…' : '开始测算'))),
+                      }, btBusy ? '测算中…' : '开始测算' + (btHolds.length > 1 ? '（' + btHolds.length + ' 条）' : '')))),
                   h('div', { style: { display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } },
                     h('strong', { style: { fontSize: 12 } }, '数据'),
                     h('select', {
@@ -7353,20 +7615,85 @@ window.__ModuleLoader__.load({
                           cards.map((c) => h('option', { key: c.id, value: c.id }, c.name)))
                       : null,
                     btPair
-                      ? h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '配对模式用两张卡自己的条件；「持有」= 最长持有根数，0/到范围结束=不设上限')
+                      ? h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '配对模式用两张卡自己的条件；「持有」= 最长持有根数，0/至清仓=不设上限')
                       : null),
                   h('div', { style: { marginTop: 10 } },
                     h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 } },
-                      h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '持有周期'),
+                      h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '持有周期（可多选）'),
+                      (() => {
+                        const presets = [5, 10, 15, 20, 30, 45, 60, 90, 120, 180, 240, 480]
+                        const visible = presets.filter((n) => !hiddenHoldPresets.includes(n))
+                        const extra = btHolds.filter((n) => n !== 0 && !visible.includes(n)).sort((a, b) => a - b)
+                        const chip = (n) => h('button', {
+                          key: n, type: 'button',
+                          className: 'pos-mini' + (btHolds.includes(n) ? ' on' : ''),
+                          title: '点击切换；可多选，开始测算时每个持有周期各生成一条回测',
+                          onClick: () => toggleBtHold(n)
+                        }, n === 0 ? '至清仓' : n + ' 根')
+                        return h('div', { style: { display: 'inline-flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' } },
+                          chip(0),
+                          visible.map(chip),
+                          extra.map(chip),
+                          h('input', {
+                            className: 'pos-input', style: { width: 92 }, type: 'number', min: 0, step: 1,
+                            placeholder: '自定义根数', title: '输入后点「添加」加入本次多选',
+                            value: btHoldCustom,
+                            onChange: (e) => setBtHoldCustom(e.target.value),
+                            onKeyDown: (e) => { if (e.key === 'Enter') { e.preventDefault(); addBtHoldCustom() } }
+                          }),
+                          h('button', { type: 'button', className: 'pos-mini', title: '把自定义持有根数加入多选', onClick: addBtHoldCustom }, '添加'),
+                          h('button', { type: 'button', className: 'pos-mini', title: '编辑已选持有周期和快捷按钮', onClick: () => setHoldEditorOpen(true) }, '编辑'),
+                          holdEditorOpen ? h(Modal, {
+                            title: '编辑持有周期', closeLabel: '完成',
+                            onClose: () => setHoldEditorOpen(false), maxWidth: 620
+                          },
+                            h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
+                              '「当前已选」点带 × 的项删除；「快捷按钮」每个后面的红色删除会让它不在表单里显示（本机记住），已隐藏的可在下面恢复；「至清仓」始终保留在第一位。'),
+                            h('div', { style: { marginBottom: 12 } },
+                              h('strong', { style: { fontSize: 12 } }, '当前已选'),
+                              h('div', { className: 'pos-chips', style: { marginTop: 6 } },
+                                btHolds.length
+                                  ? btHolds.map((n) => h('button', {
+                                      key: n, type: 'button', className: 'pos-mini',
+                                      style: { color: '#b42318' }, title: '从当前选择移除',
+                                      onClick: () => toggleBtHold(n)
+                                    }, (n === 0 ? '至清仓' : n + ' 根') + ' ×'))
+                                  : h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '还没有选择'))),
+                            h('div', null,
+                              h('strong', { style: { fontSize: 12 } }, '快捷按钮（点红色「删除」从表单隐藏）'),
+                              h('div', { className: 'pos-chips', style: { marginTop: 6 } },
+                                presets.filter((n) => !hiddenHoldPresets.includes(n)).map((n) =>
+                                  h('span', { key: n, style: { display: 'inline-flex', alignItems: 'center', gap: 2 } },
+                                    h('button', {
+                                      type: 'button', className: 'pos-mini' + (btHolds.includes(n) ? ' on' : ''),
+                                      title: '点击选择/取消', onClick: () => toggleBtHold(n)
+                                    }, n + ' 根'),
+                                    h('button', {
+                                      type: 'button', className: 'pos-link danger',
+                                      title: '从快捷按钮删除 ' + n + ' 根',
+                                      onClick: () => toggleHiddenHoldPreset(n)
+                                    }, '删除')))),
+                              hiddenHoldPresets.length
+                                ? h('div', { style: { marginTop: 10 } },
+                                    h('strong', { style: { fontSize: 12 } }, '已隐藏的快捷按钮（点恢复）'),
+                                    h('div', { className: 'pos-chips', style: { marginTop: 6 } },
+                                      hiddenHoldPresets.filter((n) => presets.includes(n)).map((n) =>
+                                        h('span', { key: n, style: { display: 'inline-flex', alignItems: 'center', gap: 2 } },
+                                          h('span', { className: 'pos-mini done', style: { cursor: 'default' } }, n + ' 根'),
+                                          h('button', {
+                                            type: 'button', className: 'pos-link',
+                                            title: '恢复快捷按钮 ' + n + ' 根',
+                                            onClick: () => toggleHiddenHoldPreset(n)
+                                          }, '恢复')))))
+                                : null,
+                              h('button', {
+                                type: 'button', className: 'pos-mini', style: { marginTop: 8 },
+                                onClick: () => saveHiddenHoldPresets([])
+                              }, '恢复默认快捷按钮'))
+                          ) : null)
+                      })(),
                       h('select', {
-                        className: 'pos-select', value: btHold, title: '分时数据 1 根 = 1 分钟，日线 1 根 = 1 天；到范围结束 = 不设持有上限',
-                        onChange: (e) => setBtHold(Number(e.target.value))
-                      },
-                      [5, 15, 30, 60, 120, 240].map((n) => h('option', { key: n, value: n }, n + ' 根 K 线')).concat([
-                        h('option', { key: 0, value: 0 }, '到范围结束')
-                      ])),
-                      h('select', {
-                        className: 'pos-select', value: btEntry, title: '买入/卖出都按下一根 K 线的开盘价成交（信号当根收盘=按信号那根的收盘价）',
+                        className: 'pos-select', value: btEntry, title: '入场价按所选口径：下一根开盘 / 信号当根收盘 / 下一根收盘；条件触发的离场仍按下一根开盘价成交',
                         onChange: (e) => setBtEntry(e.target.value)
                       },
                       h('option', { value: 'next' }, '下一根开盘买入'),
@@ -7585,11 +7912,14 @@ window.__ModuleLoader__.load({
                         onClick: () => setGroups(groups.concat([{ logic: 'and', conditions: [] }]))
                       }, '+ 增加出场情景'))
                   })(),
-                  h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '兜底 / 止损（风控，任一触发就离场；可空）'),
-                  slotEditor(cardDraft.stopConditions || [], (list) => setCardDraft(Object.assign({}, cardDraft, { stopConditions: list }))),
-                  h('label', { style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 12, margin: '2px 0 8px' } },
-                    h('input', { type: 'checkbox', checked: cardDraft.noOvernight === true, onChange: (e) => setCardDraft(Object.assign({}, cardDraft, { noOvernight: e.target.checked })) }),
-                    h('span', null, '当日清仓（不留隔夜）：回测时在入场当天最后一根强制离场')),
+                  h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '兜底 / 止损（风控，下面任一条件 或 当日结束，任一触发就离场；可空）'),
+                  h('div', { style: { border: '1px solid #b9c8e0', borderRadius: 6, background: '#f8fafc', padding: '8px 10px', marginBottom: 8 } },
+                    slotEditor(cardDraft.stopConditions || [], (list) => setCardDraft(Object.assign({}, cardDraft, { stopConditions: list }))),
+                    h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', fontSize: 12, marginTop: 4 } },
+                      h('span', { style: { color: '#4f6ea9', fontWeight: 600 } }, '或'),
+                      h('label', { style: { display: 'flex', alignItems: 'center', gap: 6 } },
+                        h('input', { type: 'checkbox', checked: cardDraft.noOvernight === true, onChange: (e) => setCardDraft(Object.assign({}, cardDraft, { noOvernight: e.target.checked })) }),
+                        h('span', null, '当日结束（入场当天最后一根强制清仓；不留隔夜）')))),
                   h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
                     h('button', { className: 'pos-btn', onClick: () => setCardDraft(null) }, '取消'),
                     h('button', { className: 'pos-btn primary', onClick: saveCard }, '保存')))
