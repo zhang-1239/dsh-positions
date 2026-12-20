@@ -1576,6 +1576,17 @@ function bad(message) {
 const THEORY_TYPES = ['term', 'idea']
 const INBOX_TAGS = ['term', 'idea', 'avoid']
 const CARD_ACTIONS = ['buy', 'sell', 'wait']
+const CONDITION_DEFAULT_UNITS = {
+  涨幅: '%', 振幅: '%', '换手%': '%', 日内开涨幅: '%', 每日开涨幅: '%',
+  持仓涨幅: '%', 持仓跌幅: '%', 最高浮盈: '%', 最大浮亏: '%', 回撤: '%',
+  开盘: '元', 最高: '元', 最低: '元', 收盘: '元', 现价: '元', 成本价: '元', 持仓成本: '元',
+  入场价: '元', 持仓最高价: '元', 持仓最低价: '元', 当日开盘价: '元', 均价线: '元',
+  MA5: '元', MA10: '元', MA20: '元', MA60: '元', 总手: '手', 量均20: '手',
+  持有根数: '根', 成交次数: '次'
+}
+function defaultConditionUnit(field) {
+  return CONDITION_DEFAULT_UNITS[str(field).trim()] || ''
+}
 const DB_FIELD_TYPES = ['text', 'number', 'date', 'enum', 'formula']
 const DB_RULE_OPS = ['>', '>=', '<', '<=', '==', '!=']
 
@@ -2052,15 +2063,25 @@ function validateFieldDraft(standards, std) {
 
 function normalizeConditionList(list, limit) {
   return Array.isArray(list)
-    ? list.filter(isObject).map((c) => ({
-        field: str(c.field).trim().slice(0, 40),
-        op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
-        value: c.value === undefined || c.value === null ? '' : String(c.value).slice(0, 40),
-        refField: str(c.refField).trim().slice(0, 40),
-        refFactor: Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1,
-        fieldOffset: Math.max(0, Math.min(1000, Math.round(num(c.fieldOffset, 0)))),
-        refOffset: Math.max(0, Math.min(1000, Math.round(num(c.refOffset, 0))))
-      })).filter((c) => c.field).slice(0, limit || 20)
+    ? list.filter(isObject).map((c) => {
+        const field = str(c.field).trim().slice(0, 40)
+        const refField = str(c.refField).trim().slice(0, 40)
+        const refFactorRaw = Number(c.refFactor)
+        const refFactor = refField && Number.isFinite(refFactorRaw) && refFactorRaw !== 0 ? refFactorRaw : 1
+        const refOffset = refField ? Math.max(0, Math.min(1000, Math.round(num(c.refOffset, 0)))) : 0
+        const hasUnit = Object.prototype.hasOwnProperty.call(c, 'valueUnit')
+        const valueUnit = hasUnit ? str(c.valueUnit).trim().slice(0, 10) : defaultConditionUnit(field)
+        return {
+          field,
+          op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
+          value: c.value === undefined || c.value === null ? '' : String(c.value).slice(0, 40),
+          valueUnit,
+          refField,
+          refFactor,
+          fieldOffset: Math.max(0, Math.min(1000, Math.round(num(c.fieldOffset, 0)))),
+          refOffset
+        }
+      }).filter((c) => c.field).slice(0, limit || 20)
     : []
 }
 
@@ -2164,6 +2185,116 @@ function normalizeCard(raw) {
     createdAt: str(raw.createdAt) || new Date().toISOString(),
     updatedAt: new Date().toISOString()
   }
+}
+
+// 回测时保存当时实际执行的规则，历史记录展示和重算都以这份快照为准
+function cardRuleSnapshot(card) {
+  const clone = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v))
+  return {
+    filters: clone((card && card.filters) || []),
+    entryGroups: clone((card && card.entryGroups) || []),
+    exitGroups: clone((card && card.exitGroups) || []),
+    stopConditions: clone((card && card.stopConditions) || []),
+    exitLogic: card && card.exitLogic === 'or' ? 'or' : 'and',
+    noOvernight: Boolean(card && card.noOvernight)
+  }
+}
+
+const FEE_STOCK_TYPES = ['A股', 'ETF', '港股']
+const FEE_MODEL_DEFAULTS = {
+  'A股': { commissionPct: 0.025, stampBuyPct: 0, stampSellPct: 0.05, transferPct: 0.001, otherPct: 0 },
+  'ETF': { commissionPct: 0.00601, stampBuyPct: 0, stampSellPct: 0, transferPct: 0, otherPct: 0 },
+  '港股': { commissionPct: 0.03, stampBuyPct: 0.1, stampSellPct: 0.1, transferPct: 0, otherPct: 0.0105 }
+}
+
+function normalizeFeeModel(raw) {
+  if (!isObject(raw)) return null
+  const stockType = FEE_STOCK_TYPES.includes(str(raw.stockType)) ? str(raw.stockType) : 'A股'
+  const base = FEE_MODEL_DEFAULTS[stockType]
+  const pct = (value, fallback) => {
+    if (value === undefined || value === null || value === '') return fallback
+    const n = Number(value)
+    return Number.isFinite(n) ? Math.max(0, Math.min(20, n)) : fallback
+  }
+  return {
+    stockType,
+    brokerName: str(raw.brokerName).trim().slice(0, 40),
+    commissionPct: pct(raw.commissionPct, base.commissionPct),
+    stampBuyPct: pct(raw.stampBuyPct, base.stampBuyPct),
+    stampSellPct: pct(raw.stampSellPct, base.stampSellPct),
+    transferPct: pct(raw.transferPct, base.transferPct),
+    otherPct: pct(raw.otherPct, base.otherPct)
+  }
+}
+
+function feeRatesOfPayload(payload) {
+  const model = normalizeFeeModel(payload?.feeModel)
+  if (model) {
+    const buyRate = (model.commissionPct + model.stampBuyPct + model.transferPct + model.otherPct) / 100
+    const sellRate = (model.commissionPct + model.stampSellPct + model.transferPct + model.otherPct) / 100
+    return {
+      model,
+      buyRate: Math.max(0, Math.min(0.5, buyRate)),
+      sellRate: Math.max(0, Math.min(0.5, sellRate))
+    }
+  }
+  const feeSide = Math.max(0, Math.min(0.05, num(payload?.feeSide, 0)))
+  return { model: null, buyRate: feeSide, sellRate: feeSide }
+}
+
+function ruleCondSignature(c) {
+  return JSON.stringify({
+    field: str(c && c.field),
+    op: str(c && c.op),
+    value: c && c.value !== undefined && c.value !== null ? String(c.value) : '',
+    valueUnit: c && c.valueUnit !== undefined && c.valueUnit !== null ? String(c.valueUnit) : '',
+    fieldOffset: Math.max(0, Math.round(num(c && c.fieldOffset, 0))),
+    refField: str(c && c.refField),
+    refOffset: Math.max(0, Math.round(num(c && c.refOffset, 0))),
+    refFactor: Number.isFinite(Number(c && c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1
+  })
+}
+
+function ruleLeafSignatures(snapshot) {
+  const s = isObject(snapshot) ? snapshot : {}
+  const out = {}
+  const add = (path, sig) => { out[path] = sig }
+  const conds = (list, prefix) => {
+    (Array.isArray(list) ? list : []).forEach((c, i) => add(prefix + ':c:' + i, ruleCondSignature(c)))
+  }
+  ;(Array.isArray(s.filters) ? s.filters : []).forEach((c, i) => add('filters:' + i, ruleCondSignature(c)))
+  for (const section of ['entry', 'exit']) {
+    const groups = Array.isArray(s[section + 'Groups']) ? s[section + 'Groups'] : []
+    groups.forEach((g, gi) => {
+      if (!isObject(g)) return
+      add(section + ':' + gi + ':logic', JSON.stringify(str(g.logic) === 'or' ? 'or' : 'and'))
+      const steps = Array.isArray(g.steps) && g.steps.length ? g.steps : null
+      if (steps) {
+        steps.forEach((step, si) => {
+          if (!isObject(step)) return
+          add(section + ':' + gi + ':step:' + si + ':meta', JSON.stringify({
+            offset: Math.max(0, Math.round(num(step.offset, 0))),
+            logic: str(step.logic) === 'or' ? 'or' : 'and'
+          }))
+          conds(step.conditions, section + ':' + gi + ':step:' + si)
+        })
+      } else {
+        conds(g.conditions, section + ':' + gi)
+      }
+    })
+  }
+  ;(Array.isArray(s.stopConditions) ? s.stopConditions : []).forEach((c, i) => add('stop:' + i, ruleCondSignature(c)))
+  if (s.noOvernight !== undefined) add('stop:noOvernight', s.noOvernight ? '1' : '0')
+  return out
+}
+
+function ruleDiffOf(base, next) {
+  if (!isObject(base)) return null
+  const a = ruleLeafSignatures(base)
+  const b = ruleLeafSignatures(next)
+  const changed = Object.keys(b).filter((k) => a[k] !== b[k])
+  const removed = Object.keys(a).filter((k) => !(k in b))
+  return { changed, removed }
 }
 
 function normalizeLog(raw) {
@@ -2378,7 +2509,7 @@ function normalizeDataset(raw) {
   const name = str(raw.name).trim()
   if (!name) return null
   const parsed = Array.isArray(raw.fields)
-    ? raw.fields.map((f, i) => normalizeDatasetField(f, i)).filter(Boolean).slice(0, 20)
+    ? raw.fields.map((f, i) => normalizeDatasetField(f, i)).filter(Boolean).slice(0, 40)
     : []
   const seen = new Set()
   const fields = parsed.map((f, i) => {
@@ -2464,15 +2595,41 @@ function metricsFromReturns(rawRets) {
     expectancy: rets.reduce((a, b) => a + b, 0) / rets.length,
     profitFactor: grossLoss > 0 ? grossWin / grossLoss : null,
     payoff: avgLoss > 0 ? avgWin / avgLoss : null,
+    cumulativeReturn: equity - 1,
+    equityMaxDrawdown: maxDrawdown,
     maxDrawdown
   }
+}
+function maxTradeDrawdownOf(list) {
+  const vals = (Array.isArray(list) ? list : []).map((t) => Number(t && t.maxDrawdown)).filter((n) => Number.isFinite(n))
+  return vals.length ? Math.max.apply(null, vals) : null
 }
 // 老回测的 summary 没有这些指标时，用存下来的逐笔明细现算一份（不改变存储）
 function enrichRunSummary(run) {
   const sum = isObject(run && run.summary) ? run.summary : {}
-  if (sum.expectancy !== undefined && sum.profitFactor !== undefined && sum.maxDrawdown !== undefined) return sum
   const list = (Array.isArray(run && run.trades) && run.trades.length) ? run.trades : (Array.isArray(run && run.sample) ? run.sample : [])
-  return Object.assign({}, sum, metricsFromReturns(list.map((t) => t && t.ret)))
+  const hasCore = sum.expectancy !== undefined && sum.profitFactor !== undefined && sum.maxDrawdown !== undefined
+  const out = hasCore ? Object.assign({}, sum) : Object.assign({}, sum, metricsFromReturns(list.map((t) => t && t.ret)))
+  const tradeDd = Array.isArray(run && run.trades) ? maxTradeDrawdownOf(run.trades) : null
+  if (tradeDd !== null) out.maxDrawdown = tradeDd
+  if ((out.cumulativeReturn === undefined || out.equityMaxDrawdown === undefined) && Array.isArray(run && run.trades) && run.trades.length) {
+    const expected = Number(sum.trades)
+    if (!Number.isFinite(expected) || run.trades.length >= expected) {
+      let equity = 1
+      let peak = 1
+      let maxDd = 0
+      for (const t of run.trades) {
+        const r = Number(t && t.ret)
+        equity *= 1 + (Number.isFinite(r) ? r : 0)
+        if (equity > peak) peak = equity
+        const dd = 1 - equity / peak
+        if (dd > maxDd) maxDd = dd
+      }
+      if (out.cumulativeReturn === undefined) out.cumulativeReturn = equity - 1
+      if (out.equityMaxDrawdown === undefined) out.equityMaxDrawdown = maxDd
+    }
+  }
+  return out
 }
 // 列表响应里去掉逐笔明细（详情/看K线再按需取），theory 体积能小一个数量级
 function publicTheory(theory) {
@@ -2552,6 +2709,13 @@ function normalizeTheoryStore(raw) {
         batchId: str(run.batchId).slice(0, 80),
         direction: str(run.direction) === 'sell' ? 'sell' : 'buy',
         priceField: str(run.priceField),
+        noOvernight: run.noOvernight === true,
+        feeSide: Number.isFinite(Number(run.feeSide)) ? Number(run.feeSide) : undefined,
+        feeModel: normalizeFeeModel(run.feeModel),
+        slip: Number.isFinite(Number(run.slip)) ? Number(run.slip) : undefined,
+        ruleSnapshot: isObject(run.ruleSnapshot) ? run.ruleSnapshot : null,
+        ruleBaseSnapshot: isObject(run.ruleBaseSnapshot) ? run.ruleBaseSnapshot : null,
+        ruleDiff: isObject(run.ruleDiff) ? run.ruleDiff : null,
         conditions: Array.isArray(run.conditions) ? run.conditions.filter(isObject) : [],
         entryConditions: Array.isArray(run.entryConditions) ? run.entryConditions.filter(isObject) : [],
         exitConditions: Array.isArray(run.exitConditions) ? run.exitConditions.filter(isObject) : [],
@@ -2581,15 +2745,9 @@ function normalizeTheoryStore(raw) {
         entryMode: normalizeEntryMode(d.entryMode),
         pairOpenCardId: str(d.pairOpenCardId),
         pairCloseCardId: str(d.pairCloseCardId),
-        conditions: Array.isArray(d.conditions)
-          ? d.conditions.filter(isObject).map((c) => ({
-              field: str(c.field),
-              op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
-              value: c.value === undefined || c.value === null ? '' : String(c.value),
-              refField: str(c.refField),
-              refFactor: Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1
-            })).filter((c) => c.field)
-          : [],
+        feeModel: normalizeFeeModel(d.feeModel),
+        slip: Number.isFinite(Number(d.slip)) ? Number(d.slip) : undefined,
+        conditions: normalizeConditionList(d.conditions),
         savedAt: str(d.savedAt) || new Date().toISOString()
       }
       })
@@ -4259,7 +4417,7 @@ export function apply(ctx, config) {
     try { dbRead.close() } catch { /* ignore */ }
   })
 
-  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'openchg', 'pullback', 'belowvwap', 'rsirecover', 'standard']
+  const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'dayopen', 'openchg', 'pullback', 'belowvwap', 'rsirecover', 'standard']
 
   function findFieldByLabel(dataset, label) {
     const key = str(label).trim()
@@ -4481,15 +4639,36 @@ export function apply(ctx, config) {
           rows[i].values[outField] = out
         }
         added.push(str(step.out) || ('MA' + period))
+      } else if (op === 'dayopen') {
+        const outField = ensureCalcField(dataset, str(step.out) || '当日开盘价', '')
+        const openKey = findFieldByLabel(dataset, step.source || '开盘')
+        if (!openKey) throw bad('找不到开盘列')
+        let currentDay = null
+        let dayOpen = null
+        for (const row of rows) {
+          const day = dateOf(row)
+          const o = numOf(row, step.source || '开盘')
+          if (day !== currentDay) { currentDay = day; dayOpen = null }
+          if (dayOpen === null && o !== null) dayOpen = o
+          row.values[outField] = dayOpen === null ? undefined : Math.round(dayOpen * 1000) / 1000
+        }
+        added.push(str(step.out) || '当日开盘价')
       } else if (op === 'openchg') {
         const outField = ensureCalcField(dataset, str(step.out) || '每日开涨幅', '')
         const openKey = findFieldByLabel(dataset, step.source || '开盘')
         const closeKey = findFieldByLabel(dataset, step.target || '收盘')
         if (!openKey || !closeKey) throw bad('找不到开盘/收盘列')
+        let currentDay = null
+        let dayOpen = null
         for (const row of rows) {
+          const day = dateOf(row)
           const o = numOf(row, step.source || '开盘')
           const c = numOf(row, step.target || '收盘')
-          row.values[outField] = o && c !== null ? Math.round(((c - o) / o) * 10000) / 100 : undefined
+          if (day !== currentDay) { currentDay = day; dayOpen = null }
+          if (dayOpen === null && o !== null) dayOpen = o
+          row.values[outField] = dayOpen !== null && dayOpen !== 0 && c !== null
+            ? Math.round(((c - dayOpen) / dayOpen) * 10000) / 100
+            : undefined
         }
         added.push(str(step.out) || '每日开涨幅')
       } else if (op === 'pullback') {
@@ -4670,6 +4849,8 @@ export function apply(ctx, config) {
     MA10: { op: 'ma', source: '收盘', period: 10, out: 'MA10' },
     MA20: { op: 'ma', source: '收盘', period: 20, out: 'MA20' },
     MA60: { op: 'ma', source: '收盘', period: 60, out: 'MA60' },
+    当日开盘价: { op: 'dayopen', source: '开盘', out: '当日开盘价' },
+    日内开涨幅: { op: 'openchg', source: '开盘', target: '收盘', out: '日内开涨幅' },
     每日开涨幅: { op: 'openchg', source: '开盘', target: '收盘', out: '每日开涨幅' },
     分钟号: { op: 'minuteindex', out: '分钟号' },
   }
@@ -4749,8 +4930,11 @@ export function apply(ctx, config) {
       const p = num(s.period, 5)
       return { desc: '收盘价 ' + p + ' 期简单均线', formula: 'MA' + p + ' = 前 ' + p + ' 根收盘的算术平均' }
     }
+    if (op === 'dayopen') {
+      return { desc: '当天第一根的开盘价（同一天每根都相同；日K表就是当天开盘）', formula: '当日开盘价 = 每个交易日第一根的「' + (str(s.source) || '开盘') + '」' }
+    }
     if (op === 'openchg') {
-      return { desc: '（收盘 − 开盘）/ 开盘 × 100，当天内部涨幅', formula: '(' + (str(s.target) || '收盘') + ' − ' + (str(s.source) || '开盘') + ') / ' + (str(s.source) || '开盘') + ' × 100' }
+      return { desc: '（收盘 − 当日开盘价）/ 当日开盘价 × 100，日内涨跌幅（每天第一根开盘为基准）', formula: '(' + (str(s.target) || '收盘') + ' − 当日开盘价) / 当日开盘价 × 100' }
     }
     if (op === 'pullback') {
       const band = num(s.band, 0.002)
@@ -4983,7 +5167,7 @@ export function apply(ctx, config) {
       holdDays,
       direction,
       priceField,
-      conditions: resolved.map((c) => ({ field: str(c.field), op: str(c.op), value: c.value, refField: str(c.refField), refFactor: Number(c.refFactor) || 1 })),
+      conditions: resolved.map((c) => ({ field: str(c.field), op: str(c.op), value: c.value, valueUnit: str(c.valueUnit), refField: str(c.refField), refFactor: Number(c.refFactor) || 1 })),
       summary,
       sample: hits
     }
@@ -5063,7 +5247,7 @@ export function apply(ctx, config) {
     }
     if (scoped.length < 3) throw bad('筛选后数据太少')
 
-    const feeSide = Math.max(0, Math.min(0.05, num(payload?.feeSide, 0)))
+    const feeRates = feeRatesOfPayload(payload)
     const slip = Math.max(0, num(payload?.slip, 0))
     const priceOf = (row) => Number(row.values[priceField])
     // 下一根开盘价成交（没有开盘列时退回收盘价）
@@ -5118,7 +5302,7 @@ export function apply(ctx, config) {
       const entryPrice = sameBar || payload?.entryMode === 'nextClose' ? priceOf(scoped[entryIdx]) : openOf(scoped[entryIdx])
       if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
       const buyPrice = entryPrice + slip
-      const entryCost = buyPrice * (1 + feeSide)
+      const entryCost = buyPrice * (1 + feeRates.buyRate)
       const lastIdx = scoped.length - 1
       let limit = holdMax > 0 ? Math.min(lastIdx, entryIdx + holdMax) : lastIdx
       const entryDay = String(scoped[entryIdx].date || '').slice(0, 10)
@@ -5137,9 +5321,10 @@ export function apply(ctx, config) {
       const keyToLabelP = new Map(fields.map((f) => [f.key, f.label]))
       const condLabelP = (c) => {
         const left = keyToLabelP.get(c.field) || c.field
+        const unit = c.valueUnit || defaultConditionUnit(left)
         const right = c.refField
           ? (keyToLabelP.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
-          : String(c.value)
+          : String(c.value) + (unit && String(c.value).trim() !== '' ? unit : '')
         return left + ' ' + c.op + ' ' + right
       }
       for (let j = entryIdx + 1; j <= limit; j += 1) {
@@ -5163,6 +5348,16 @@ export function apply(ctx, config) {
       }
       const exitPrice = exitAtOpen ? openOf(scoped[exitIdx]) : priceOf(scoped[exitIdx])
       if (!Number.isFinite(exitPrice) || exitPrice <= 0) { i = exitIdx + 1; continue }
+      let ddPeak = entryPrice
+      let tradeMaxDd = 0
+      const observeDd = (p) => {
+        if (!Number.isFinite(p) || p <= 0) return
+        if (p > ddPeak) ddPeak = p
+        tradeMaxDd = Math.max(tradeMaxDd, (ddPeak - p) / ddPeak)
+      }
+      const ddLastBar = exitAtOpen ? exitIdx - 1 : exitIdx
+      for (let k = entryIdx; k <= ddLastBar && k < scoped.length; k += 1) observeDd(priceOf(scoped[k]))
+      observeDd(exitPrice)
       trades.push({
         openDate: scoped[entryIdx].date,
         openAt: whenOf(scoped[entryIdx]),
@@ -5171,8 +5366,9 @@ export function apply(ctx, config) {
         closeAt: whenOf(scoped[exitIdx]),
         closePrice: Math.round(exitPrice * 1000) / 1000,
         bars: exitIdx - entryIdx,
-        ret: Math.round(((Math.max(0, exitPrice - slip) * (1 - feeSide)) / entryCost - 1) * 1000000) / 1000000,
+        ret: Math.round(((Math.max(0, exitPrice - slip) * (1 - feeRates.sellRate)) / entryCost - 1) * 1000000) / 1000000,
         grossRet: Math.round((exitPrice / entryPrice - 1) * 1000000) / 1000000,
+        maxDrawdown: Math.round(tradeMaxDd * 1000000) / 1000000,
         entryGroup: openGi + 1,
         entryDetail: '入场情景 ' + (openGi + 1) + '（' + (openGroups[openGi].logic === 'or' ? '或' : '且') + '）',
         exitGroup: 0,
@@ -5197,6 +5393,8 @@ export function apply(ctx, config) {
       avgBars: Math.round(trades.reduce((a, b) => a + b.bars, 0) / trades.length)
     }
     Object.assign(summary, metricsFromReturns(rets))
+    const maxTradeDd = maxTradeDrawdownOf(trades)
+    if (maxTradeDd !== null) summary.maxDrawdown = maxTradeDd
     const run = {
       id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
       at: new Date().toISOString(),
@@ -5205,7 +5403,7 @@ export function apply(ctx, config) {
       cardName: openCard.name + ' → ' + closeCard.name,
       pairOpenCardId: openCard.id,
       pairCloseCardId: closeCard.id,
-      holdMax, feeSide, slip,
+      holdMax, feeModel: feeRates.model, feeSide: feeRates.model ? undefined : feeRates.buyRate, slip,
       datasetId: ds.id,
       datasetName: ds.name,
       rows: scoped.length,
@@ -5236,8 +5434,32 @@ export function apply(ctx, config) {
   function runCardStrategy(state, payload) {
     const ds = dbLoadDatasets().find((d) => d.id === str(payload?.datasetId))
     if (!ds) throw bad('找不到数据集')
-    const card = (state.cards || []).find((c) => c.id === str(payload?.cardId))
+    let card = (state.cards || []).find((c) => c.id === str(payload?.cardId))
     if (!card) throw bad('找不到策略卡')
+    let incomingRule = payload?.ruleSnapshot
+    if (typeof incomingRule === 'string') {
+      try { incomingRule = JSON.parse(incomingRule) } catch { throw bad('规则快照不是合法 JSON') }
+    }
+    if (isObject(incomingRule)) {
+      const nextEntryGroups = incomingRule.entryGroups !== undefined ? incomingRule.entryGroups : card.entryGroups
+      const nextExitGroups = incomingRule.exitGroups !== undefined ? incomingRule.exitGroups : card.exitGroups
+      const nextCard = normalizeCard(Object.assign({}, card, {
+        filters: incomingRule.filters !== undefined ? incomingRule.filters : card.filters,
+        entryGroups: nextEntryGroups,
+        exitGroups: nextExitGroups,
+        conditions: Array.isArray(nextEntryGroups) && nextEntryGroups.length ? (nextEntryGroups[0].conditions || []) : [],
+        exitConditions: Array.isArray(nextExitGroups) && nextExitGroups.length ? (nextExitGroups[0].conditions || []) : [],
+        stopConditions: incomingRule.stopConditions !== undefined ? incomingRule.stopConditions : card.stopConditions,
+        exitLogic: incomingRule.exitLogic !== undefined ? incomingRule.exitLogic : card.exitLogic,
+        noOvernight: incomingRule.noOvernight !== undefined ? incomingRule.noOvernight : card.noOvernight
+      }))
+      if (!nextCard) throw bad('规则快照无效')
+      card = nextCard
+    }
+    let incomingBase = payload?.ruleBaseSnapshot
+    if (typeof incomingBase === 'string') {
+      try { incomingBase = JSON.parse(incomingBase) } catch { incomingBase = null }
+    }
     const fields = Array.isArray(ds.fields) ? ds.fields : []
     const fieldKeys = new Set(fields.map((f) => f.key))
     const labelToKey = new Map(fields.map((f) => [f.label, f.key]))
@@ -5347,7 +5569,7 @@ export function apply(ctx, config) {
     }
     if (scoped.length < 3) throw bad('筛选后数据太少')
 
-    const feeSide = Math.max(0, Math.min(0.05, num(payload?.feeSide, 0)))
+    const feeRates = feeRatesOfPayload(payload)
     const slip = Math.max(0, num(payload?.slip, 0))
     const priceOf = (row) => Number(row.values[priceField])
     // 下一根开盘价成交（没有开盘列时退回收盘价）
@@ -5471,9 +5693,10 @@ export function apply(ctx, config) {
       const condLabel = (c) => {
         const lagPrefix = (n) => (Number(n) > 0 ? '前' + Number(n) + '根' : '')
         const left = lagPrefix(c.fieldOffset) + (keyToLabel.get(c.field) || c.field)
+        const unit = c.valueUnit || defaultConditionUnit(keyToLabel.get(c.field) || c.field)
         const right = c.refField
           ? lagPrefix(c.refOffset) + (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
-          : String(c.value)
+          : String(c.value) + (unit && String(c.value).trim() !== '' ? unit : '')
         return left + ' ' + c.op + ' ' + right
       }
       const logicText = (logic) => (logic === 'or' ? '或' : '且')
@@ -5508,7 +5731,7 @@ export function apply(ctx, config) {
         const entryPrice = sameBar || payload?.entryMode === 'nextClose' ? priceOf(scoped[entryIdx]) : openOf(scoped[entryIdx])
         if (!Number.isFinite(entryPrice) || entryPrice <= 0) { i += 1; continue }
         const buyPrice = entryPrice + slip
-        const entryCost = buyPrice * (1 + feeSide)
+        const entryCost = buyPrice * (1 + feeRates.buyRate)
         const lastIdx = scoped.length - 1
         let limit = holdDays > 0 ? Math.min(lastIdx, entryIdx + holdDays) : lastIdx
         const entryDay = String(scoped[entryIdx].date || '').slice(0, 10)
@@ -5578,8 +5801,18 @@ export function apply(ctx, config) {
         const exitFill = exitAtOpen ? openOf(scoped[exitIdx]) : priceOf(scoped[exitIdx])
         const sellPrice = Math.max(0, exitFill - slip)
         const grossRet = exitFill / entryPrice - 1
-        const netRet = (sellPrice * (1 - feeSide)) / entryCost - 1
-        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitFill * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round(netRet * 1000000) / 1000000, grossRet: Math.round(grossRet * 1000000) / 1000000, reason, reasonDetail, entryGroup: egi + 1, entryDetail, exitGroup })
+        const netRet = (sellPrice * (1 - feeRates.sellRate)) / entryCost - 1
+        let ddPeak = entryPrice
+        let tradeMaxDd = 0
+        const observeDd = (p) => {
+          if (!Number.isFinite(p) || p <= 0) return
+          if (p > ddPeak) ddPeak = p
+          tradeMaxDd = Math.max(tradeMaxDd, (ddPeak - p) / ddPeak)
+        }
+        const ddLastBar = exitAtOpen ? exitIdx - 1 : exitIdx
+        for (let k = entryIdx; k <= ddLastBar && k < scoped.length; k += 1) observeDd(priceOf(scoped[k]))
+        observeDd(exitFill)
+        trades.push({ openDate: scoped[entryIdx].date, openAt: whenOf(scoped[entryIdx]), openPrice: Math.round(entryPrice * 1000) / 1000, closeDate: scoped[exitIdx].date, closeAt: whenOf(scoped[exitIdx]), closePrice: Math.round(exitFill * 1000) / 1000, bars: exitIdx - entryIdx, ret: Math.round(netRet * 1000000) / 1000000, grossRet: Math.round(grossRet * 1000000) / 1000000, maxDrawdown: Math.round(tradeMaxDd * 1000000) / 1000000, reason, reasonDetail, entryGroup: egi + 1, entryDetail, exitGroup })
         // 单持仓：持仓区间（含离场根）里再次出现的入场信号不会成交，单独计数方便解释“样本”差异
         for (let k = i + 1; k <= exitIdx; k += 1) {
           if (entryHitAt(k) && passFilterAt(k)) entrySkippedByHolding += 1
@@ -5600,13 +5833,17 @@ export function apply(ctx, config) {
         stopExits: trades.filter((t) => t.reason === 'stop').length
       }
       Object.assign(summary, metricsFromReturns(rets))
+      const maxTradeDd = maxTradeDrawdownOf(trades)
+      if (maxTradeDd !== null) summary.maxDrawdown = maxTradeDd
+      const nextRuleSnapshot = cardRuleSnapshot(card)
+      const ruleDiff = isObject(incomingBase) ? ruleDiffOf(incomingBase, nextRuleSnapshot) : null
       const run = {
         id: 'bt-' + Date.now().toString(36) + '-' + Math.random().toString(16).slice(2, 6),
         at: new Date().toISOString(), mode: 'pair', cardId: card.id, cardName: card.name,
         datasetId: ds.id, datasetName: ds.name, rows: scoped.length,
         stockField, stockValue, rangeMode, dateFrom: str(payload?.dateFrom), dateTo: str(payload?.dateTo),
         rowStart: Math.max(1, Math.round(num(payload?.rowStart, 1))), rowEnd: Math.max(1, Math.round(num(payload?.rowEnd, 1000000))),
-        holdDays, entryMode: normalizeEntryMode(payload?.entryMode), batchId: str(payload?.batchId).slice(0, 80), noOvernight, feeSide, slip, entryGroups: rawEntryGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
+        holdDays, entryMode: normalizeEntryMode(payload?.entryMode), batchId: str(payload?.batchId).slice(0, 80), noOvernight, feeModel: feeRates.model, feeSide: feeRates.model ? undefined : feeRates.buyRate, slip, ruleSnapshot: nextRuleSnapshot, ruleBaseSnapshot: isObject(incomingBase) ? incomingBase : null, ruleDiff, entryGroups: rawEntryGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), exitLogic: card.exitLogic === 'or' ? 'or' : 'and', exitGroups: rawExitGroups.map((g) => Object.assign({ logic: g.logic === 'or' ? 'or' : 'and', conditions: g.conditions || [] }, Array.isArray(g.steps) && g.steps.length ? { steps: g.steps } : {})), direction: 'buy', priceField, conditions: entry.concat(exitC), entryConditions: entry, exitConditions: exitC,
         summary,
         sample: trades.slice(0, 50), trades: trades.slice(0, 2000)
       }
@@ -5776,7 +6013,9 @@ export function apply(ctx, config) {
         entryMode: normalizeEntryMode(raw.entryMode),
         pairOpenCardId: str(raw.pairOpenCardId),
         pairCloseCardId: str(raw.pairCloseCardId),
-        conditions: Array.isArray(raw.conditions) ? raw.conditions.filter(isObject) : [],
+        feeModel: normalizeFeeModel(raw.feeModel),
+        slip: Number.isFinite(Number(raw.slip)) ? Number(raw.slip) : undefined,
+        conditions: normalizeConditionList(raw.conditions),
         savedAt: new Date().toISOString()
       }
       state.drafts = state.drafts || []
@@ -6112,6 +6351,12 @@ export function apply(ctx, config) {
     deleteBacktest(state, payload) {
       const id = str(payload?.id).trim()
       state.backtests = (state.backtests || []).filter((r) => r.id !== id)
+      return state
+    },
+    deleteBacktestGroup(state, payload) {
+      const batchId = str(payload?.batchId).trim()
+      if (!batchId) throw bad('缺少回测组')
+      state.backtests = (state.backtests || []).filter((r) => r.batchId !== batchId)
       return state
     },
     updateBacktest(state, payload) {
@@ -6613,7 +6858,7 @@ export function apply(ctx, config) {
       const id = str(payload?.id).trim()
       const run = (state.backtests || []).find((r) => r.id === id)
       if (!run) throw bad('这条记录不在了')
-      state.lastRunDetail = run
+      state.lastRunDetail = Object.assign({}, run, { summary: enrichRunSummary(run) })
       return state
     },
     // 某笔回测附近的 K 线（给「看K线」用）：返回开仓前 before 根到平仓后 after 根

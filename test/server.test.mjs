@@ -256,6 +256,20 @@ try {
   assert.strictEqual(actionSaved.body.theory.cards[0].action, 'sell')
   const actionBad = await post('/theory/action', { type: 'saveCard', payload: { card: { id: cardId, name: '缩量反抽', action: '暴涨' } } })
   assert.strictEqual(actionBad.body.theory.cards[0].action, 'wait', '非法状态应回落为等待')
+  const unitSaved = await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: 'card-unit-test', name: '固定值单位测试卡', action: 'wait',
+        entryGroups: [{ logic: 'and', conditions: [{ field: '日内开涨幅', op: '<=', value: '-2' }] }],
+        exitGroups: [{ logic: 'and', conditions: [{ field: '现价', op: '>=', value: '10', valueUnit: '元' }] }]
+      }
+    }
+  })
+  const unitCard = unitSaved.body.theory.cards.find((c) => c.id === 'card-unit-test')
+  assert.strictEqual(unitCard.entryGroups[0].conditions[0].valueUnit, '%', '百分比字段的固定值应默认带 % 单位')
+  assert.strictEqual(unitCard.exitGroups[0].conditions[0].valueUnit, '元', '手动选择的固定值单位应保留')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-unit-test', keepLogs: true } })
 
   // 灵感新增「避雷」分类
   await post('/theory/action', { type: 'addInbox', payload: { text: '别在涨停板上追高', tag: 'avoid' } })
@@ -712,6 +726,14 @@ try {
   assert.strictEqual(btPair.body.theory.backtests[0].mode, 'pair')
   assert.strictEqual(btPair.body.theory.backtests[0].batchId, 'btg-pair-test', '配对回测应记录回测组')
   assert.ok(btPair.body.theory.backtests[0].summary.trades >= 1, '配对回测应有交易')
+  const btPairSameGroup = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { pairOpenCardId: 'card-open', pairCloseCardId: 'card-close', datasetId: 'ds-bt2', priceField: 'f_price', holdDays: 2, batchId: 'btg-pair-test' }
+  })
+  assert.strictEqual(btPairSameGroup.body.theory.backtests.filter((r) => r.batchId === 'btg-pair-test').length, 2, '同组应可包含多条回测')
+  const delPairGroup = await post('/theory/action', { type: 'deleteBacktestGroup', payload: { batchId: 'btg-pair-test' } })
+  assert.ok(!delPairGroup.body.theory.backtests.some((r) => r.batchId === 'btg-pair-test'), '按组删除应删掉整组回测')
+  assert.strictEqual(delPairGroup.body.theory.backtests.filter((r) => r.batchId === 'btg-pair-test').length, 0, '按组删除应删掉整组的所有回测')
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-open', keepLogs: true } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-close', keepLogs: true } })
   console.log('OK 配对回测：开仓卡 → 平仓卡')
@@ -757,12 +779,37 @@ try {
   const minRun = btMin.body.theory.backtests[0]
   assert.ok(minRun, '分钟回测应产生记录')
   assert.strictEqual(minRun.batchId, 'btg-min-test', '策略卡回测应记录回测组')
+  assert.ok(minRun.ruleSnapshot && Array.isArray(minRun.ruleSnapshot.entryGroups) && Array.isArray(minRun.ruleSnapshot.exitGroups) && Array.isArray(minRun.ruleSnapshot.filters) && Array.isArray(minRun.ruleSnapshot.stopConditions),
+    '策略卡回测应保存完整的规则快照（过滤/入场/出场/兜底）')
+  const btRuleSnap = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: {
+      cardId: 'card-min', datasetId: 'ds-min', priceField: 'm_close', holdDays: 2, batchId: 'btg-rule-snap',
+      ruleBaseSnapshot: minRun.ruleSnapshot,
+      ruleSnapshot: {
+        filters: [], stopConditions: [], noOvernight: false,
+        entryGroups: [{ logic: 'and', conditions: [{ field: 'm_close', op: '>', value: 1.015 }] }],
+        exitGroups: [{ logic: 'and', conditions: [{ field: 'm_close', op: '>', value: 1.02 }] }]
+      }
+    }
+  })
+  const snapRun = btRuleSnap.body && btRuleSnap.body.theory && btRuleSnap.body.theory.backtests[0]
+  assert.ok(snapRun, '带规则快照的回测应成功：' + JSON.stringify(btRuleSnap.body && btRuleSnap.body.error))
+  assert.strictEqual(String(snapRun.ruleSnapshot.entryGroups[0].conditions[0].value), '1.015', '重算应按传入的规则快照执行')
+  assert.ok(snapRun.ruleDiff && Array.isArray(snapRun.ruleDiff.changed) && snapRun.ruleDiff.changed.includes('entry:0:c:0'),
+    '重算应按原快照生成改动条件路径：' + JSON.stringify(snapRun.ruleDiff))
+  assert.ok(snapRun.ruleBaseSnapshot && Array.isArray(snapRun.ruleBaseSnapshot.entryGroups), '重算记录应保留来源规则快照')
+  assert.ok(Number(snapRun.summary.entrySignals) < Number(minRun.summary.entrySignals), '规则快照改变后入场信号应随之变化')
+  await post('/theory/action', { type: 'deleteBacktest', payload: { id: snapRun.id } })
   assert.ok(Number(minRun.summary.entrySignals) > Number(minRun.summary.trades), '入场信号次数应多于成交笔数')
+  assert.ok(Number.isFinite(Number(minRun.summary.cumulativeReturn)), '回测 summary 应带累计净收益率')
+  assert.ok(Number.isFinite(Number(minRun.summary.equityMaxDrawdown)), '回测 summary 应带累计最大回撤')
   assert.ok(Number(minRun.summary.skippedByHolding) > 0, '应统计持仓期间被跳过的入场信号')
   assert.ok(Number(minRun.summary.skippedByHolding) <= Number(minRun.summary.entrySignals) - Number(minRun.summary.trades),
     '持仓跳过不应超过未成交信号数')
   const minDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: minRun.id } })).body.theory.lastRunDetail
   assert.ok(minDetail.trades.length >= 1, '分钟回测应有配对交易')
+  assert.ok(Number.isFinite(Number(minDetail.trades[0].maxDrawdown)), '每笔交易应记录持有期最大回撤')
   assert.ok(/09:\d{2}/.test(String(minDetail.trades[0].openAt)), '开仓时间应带时分：' + minDetail.trades[0].openAt)
   assert.ok(/09:\d{2}/.test(String(minDetail.trades[0].closeAt)), '平仓时间应带时分：' + minDetail.trades[0].closeAt)
   const win = await post('/theory/action', { type: 'getTradeWindow', payload: { runId: minRun.id, index: 0, before: 2, after: 2 } })
@@ -776,9 +823,59 @@ try {
   assert.ok(w.bars.every((b) => Number.isFinite(Number(b.vwap))), '每根 K 线都应有均价线（用 金额/总手 现算）：' + JSON.stringify(w.bars.map((b) => b.vwap)))
   assert.ok(Math.abs(Number(w.bars[0].vwap) - 1) < 0.001, '第 1 根均价线 = 1000/(10×100) = 1')
   assert.ok(Math.abs(Number(w.bars[1].vwap) - 1.5) < 0.001, '第 2 根均价线 = 3000/2000 = 1.5')
+  const btFeeModel = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: {
+      cardId: 'card-min', datasetId: 'ds-min', priceField: 'm_close', holdDays: 2, batchId: 'btg-fee-model',
+      slip: 0,
+      feeModel: { stockType: 'A股', brokerName: '测试券商', commissionPct: 0.025, stampBuyPct: 0, stampSellPct: 0.05, transferPct: 0.001, otherPct: 0 }
+    }
+  })
+  const feeRun = btFeeModel.body && btFeeModel.body.theory && btFeeModel.body.theory.backtests[0]
+  assert.ok(feeRun && feeRun.feeModel && feeRun.feeModel.brokerName === '测试券商', '回测应保存券商名称和手续费模型')
+  assert.ok(Number(feeRun.summary.avgReturn) < Number(minRun.summary.avgReturn), '加上 A股佣金/印花税/过户费后收益应低于零费用基准')
+  await post('/theory/action', { type: 'deleteBacktest', payload: { id: feeRun.id } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-min', keepLogs: true } })
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-min' } })
   console.log('OK 回测明细：开仓/平仓带时间 / 取K线窗口 / 条件命中标记')
+
+  // 每笔交易最大回撤：按所选价格列收盘，从阶段最高点到之后最低点
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-dd', name: '回撤路径',
+        fields: [
+          { key: 'dd_time', label: '时间', type: 'text' },
+          { key: 'dd_open', label: '开盘', type: 'number' },
+          { key: 'dd_close', label: '收盘', type: 'number' }
+        ],
+        rows: [
+          ['09:30', 10, 10], ['09:31', 12, 12], ['09:32', 12, 9], ['09:33', 9, 11], ['09:34', 11, 10]
+        ].map(([t, o, c]) => ({ date: '2026-10-20', values: { dd_time: '2026-10-20 ' + t, dd_open: o, dd_close: c } }))
+      }
+    }
+  })
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: 'card-dd', name: '回撤测试卡', action: 'wait',
+        conditions: [{ field: '收盘', op: '>', value: '0' }],
+        exitConditions: [{ field: '持有根数', op: '>=', value: '2' }],
+        holdDays: 10
+      }
+    }
+  })
+  const ddRun = await post('/theory/action', { type: 'runBacktest', payload: { cardId: 'card-dd', datasetId: 'ds-dd', priceField: 'dd_close', holdDays: 10 } })
+  const ddRunId = ddRun.body.theory.backtests[0].id
+  const ddDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: ddRunId } })).body.theory.lastRunDetail
+  assert.ok(ddDetail.trades.length >= 1, '回撤路径应产生交易')
+  assert.ok(Math.abs(Number(ddDetail.trades[0].maxDrawdown) - 0.25) < 0.00001, '最大回撤应为（12-9）/12=25%：' + JSON.stringify(ddDetail.trades[0]))
+  assert.ok(Math.abs(Number(ddRun.body.theory.backtests[0].summary.maxDrawdown) - 0.25) < 0.00001, '汇总的最大回撤应取所有单笔里最大的那次')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-dd', keepLogs: true } })
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-dd' } })
+  console.log('OK 每笔交易最大回撤：阶段最高→之后最低，按价格列收盘计算')
 
   // 时间只有「日期,星期」+ 分钟号 的同花顺导出：按交易时段推算 HH:MM
   const tf = { key: 'f1' }
@@ -859,6 +956,39 @@ try {
   assert.strictEqual(legacyRows[0].values['calc-x3'], 0, '每日开涨幅应重算出来')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-legacy' } })
   console.log('OK 老表重算：按列名反推加工参数并补齐')
+
+  // 当日开盘价 / 日内开涨幅：同一天内保持不变，跨日切换；字段数超过20也能保存
+  await post('/theory/action', {
+    type: 'saveDataset',
+    payload: {
+      dataset: {
+        id: 'ds-dayopen', name: '日内开盘测试',
+        fields: [
+          { key: 'od_time', label: '时间', type: 'text' },
+          { key: 'od_open', label: '开盘', type: 'number' },
+          { key: 'od_close', label: '收盘', type: 'number' },
+          ...Array.from({ length: 17 }, (_, i) => ({ key: 'od_spare' + i, label: '备用' + i, type: 'number' }))
+        ],
+        rows: [
+          { date: '2026-11-11', values: { od_time: '2026-11-11 09:30', od_open: 10, od_close: 10 } },
+          { date: '2026-11-11', values: { od_time: '2026-11-11 09:31', od_open: 10.2, od_close: 9.8 } },
+          { date: '2026-11-11', values: { od_time: '2026-11-11 09:32', od_open: 9.7, od_close: 9.9 } },
+          { date: '2026-11-12', values: { od_time: '2026-11-12 09:30', od_open: 20, od_close: 20 } },
+          { date: '2026-11-12', values: { od_time: '2026-11-12 09:31', od_open: 19.5, od_close: 19.8 } }
+        ]
+      }
+    }
+  })
+  await post('/theory/action', { type: 'applyColumn', payload: { datasetId: 'ds-dayopen', op: 'dayopen', source: '开盘', out: '当日开盘价' } })
+  await post('/theory/action', { type: 'applyColumn', payload: { datasetId: 'ds-dayopen', op: 'openchg', source: '开盘', target: '收盘', out: '日内开涨幅' } })
+  const dayOpenDs = (await post('/theory/action', { type: 'getDataset', payload: { id: 'ds-dayopen' } })).body.theory.dataset
+  assert.strictEqual(dayOpenDs.fields.length, 22, '数据集字段上限应允许超过20列')
+  const dayOpenKey = dayOpenDs.fields.find((f) => f.label === '当日开盘价').key
+  const dayChgKey = dayOpenDs.fields.find((f) => f.label === '日内开涨幅').key
+  assert.deepStrictEqual(dayOpenDs.rows.map((r) => Number(r.values[dayOpenKey])), [10, 10, 10, 20, 20], '当日开盘价应在同一天内保持不变、跨日切换')
+  assert.deepStrictEqual(dayOpenDs.rows.map((r) => Number(r.values[dayChgKey])), [0, -2, -1, 0, -1], '日内开涨幅应按当日开盘计算')
+  await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-dayopen' } })
+  console.log('OK 当日开盘价 / 日内开涨幅：按日首根开盘算，字段数可超过20')
 
   // 回踩拐头（新口径）：前 3 根收盘在均价线上方且依次走低，本根贴近均价线、收阳、收盘高于均价线
   await post('/theory/action', {
@@ -1074,12 +1204,15 @@ try {
   // 回测草稿：保存 / 删除（回测页的条目，不动策略卡）
   const draftSaved = await post('/theory/action', {
     type: 'saveDraft',
-    payload: { draft: { id: 'draft-test', cardId: 'card-bt', datasetId: 'ds-bt2', priceField: 'f_price', direction: 'sell', holdDays: 30, holdDaysList: [15, 30], entryMode: 'same', conditions: [{ field: 'f_price', op: '>', value: 10 }] } }
+    payload: { draft: { id: 'draft-test', cardId: 'card-bt', datasetId: 'ds-bt2', priceField: 'f_price', direction: 'sell', holdDays: 30, holdDaysList: [15, 30], entryMode: 'same', conditions: [{ field: 'f_price', op: '>', value: 10 }],
+      slip: 0.002, feeModel: { stockType: 'ETF', brokerName: '测试券商', commissionPct: 0.01, stampBuyPct: 0, stampSellPct: 0, transferPct: 0, otherPct: 0 } } }
   })
   assert.ok(draftSaved.body.theory.drafts.some((d) => d.id === 'draft-test'), '草稿应保存')
   const savedTestDraft = draftSaved.body.theory.drafts.find((d) => d.id === 'draft-test')
   assert.deepStrictEqual(savedTestDraft.holdDaysList, [15, 30], '草稿应保存多选持有周期')
   assert.strictEqual(savedTestDraft.entryMode, 'same', '草稿应保存入场成交方式')
+  assert.strictEqual(savedTestDraft.feeModel && savedTestDraft.feeModel.stockType, 'ETF', '草稿应保存股票类型和费率模型')
+  assert.strictEqual(savedTestDraft.slip, 0.002, '草稿应保存滑点')
   const draftDeleted = await post('/theory/action', { type: 'deleteDraft', payload: { id: 'draft-test' } })
   assert.ok(!draftDeleted.body.theory.drafts.some((d) => d.id === 'draft-test'), '草稿应删除')
   console.log('OK 回测草稿：保存 / 删除')
@@ -1438,6 +1571,8 @@ try {
   assert.ok(Math.abs(metrics.profitFactor - 0.13 / 0.07) < 1e-9, '盈利因子 = 总盈利 / 总亏损')
   assert.ok(Math.abs(metrics.payoff - 0.065 / 0.035) < 1e-9, '盈亏比 = 平均盈利 / 平均亏损')
   assert.ok(Math.abs(metrics.maxDrawdown - (1 - 1.0241 / 1.1)) < 1e-9, '最大回撤按逐笔复利净值计算')
+  assert.ok(Math.abs(metrics.cumulativeReturn - (1.1 * 0.95 * 0.98 * 1.03 - 1)) < 1e-9, '累计净收益率按逐笔复利计算')
+  assert.ok(Math.abs(metrics.equityMaxDrawdown - (1 - 1.0241 / 1.1)) < 1e-9, '累计最大回撤按逐笔复利净值计算')
   const dyn2RunId = dyn2Run.body.theory.backtests[0].id
   const renameRes = await post('/theory/action', {
     type: 'updateBacktest', payload: { id: dyn2RunId, stockValue: ' 三花智控 ' }
