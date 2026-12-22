@@ -979,6 +979,19 @@ const actions = {
     return state
   },
 
+  setGroupColor(state, payload) {
+    const stock = findStock(state, str(payload?.name).trim())
+    if (!stock) throw bad('找不到这只股票')
+    const groupLabel = str(payload?.groupLabel).trim()
+    if (!groupLabel) throw bad('缺少分组')
+    const color = String(payload?.color || '')
+    const valid = /^#[0-9a-fA-F]{6}$/.test(color) ? color.toLowerCase() : ''
+    for (const record of stock.records) {
+      if (record.groupLabel === groupLabel) record.color = valid
+    }
+    return state
+  },
+
   setRecordColor(state, payload) {
     const stock = findStock(state, str(payload?.name).trim())
     if (!stock) throw bad('找不到这只股票')
