@@ -89,19 +89,19 @@ function normalizeRecord(raw) {
   const date = dateMatch[1]
   const time = dateMatch[2] || str(raw.time).slice(0, 8)
   const sideRaw = str(raw.side).trim()
-  const side = sideRaw === '卖出' || sideRaw === '卖'
-    ? '卖出'
-    : sideRaw === '买入' || sideRaw === '买'
-      ? '买入'
-      : ['分红', '红利', '股息', '派息'].includes(sideRaw)
-        ? '分红'
-        : ['红利税', '分红税', '扣税', '税'].includes(sideRaw)
-          ? '红利税'
-          : null
+  const side = (() => {
+    if (sideRaw === '卖出' || sideRaw === '卖') return '卖出'
+    if (sideRaw === '买入' || sideRaw === '买') return '买入'
+    // 股息红利差异扣税 / 红利税 / 红利补税：都按红利税处理（增加成本）
+    if (/扣税|红利税|分红税|补税|差异税|所得税/.test(sideRaw) || sideRaw === '税') return '红利税'
+    if (['分红', '红利', '股息', '派息'].includes(sideRaw) || /^股息红利/.test(sideRaw)) return '分红'
+    return null
+  })()
   if (!side) return null
   const color = /^#[0-9a-fA-F]{6}$/.test(String(raw.color || '')) ? String(raw.color).toLowerCase() : ''
   const groupId = /^[A-Za-z0-9_-]{1,24}$/.test(String(raw.groupId || '')) ? String(raw.groupId) : ''
   const groupLabel = str(raw.groupLabel).slice(0, 12)
+  const waveId = /^[A-Za-z0-9_-]{1,40}$/.test(str(raw.waveId)) ? str(raw.waveId) : ''
   if (side === '分红' || side === '红利税') {
     let amount
     if (raw.amount !== undefined) amount = Math.abs(num(raw.amount))
@@ -114,6 +114,7 @@ function normalizeRecord(raw) {
   const qty = num(raw.qty)
   if (price <= 0 || qty <= 0) return null
   const record = { date, time, side, price, qty, excluded: raw.excluded === true, color, groupId, groupLabel }
+  if (waveId) record.waveId = waveId
   if (raw.feeOverride !== undefined && raw.feeOverride !== null && raw.feeOverride !== '') {
     const fee = num(raw.feeOverride, NaN)
     if (Number.isFinite(fee) && fee >= 0) record.feeOverride = fee
@@ -121,8 +122,82 @@ function normalizeRecord(raw) {
   return record
 }
 
+function normalizeDividendSettings(raw) {
+  const obj = isObject(raw) ? raw : {}
+  let start = Math.round(num(obj.yearStart, 2025))
+  let end = Math.round(num(obj.yearEnd, 2033))
+  if (!Number.isFinite(start) || start < 2000 || start > 2100) start = 2025
+  if (!Number.isFinite(end) || end < 2000 || end > 2100) end = 2033
+  if (start > end) {
+    const temp = start
+    start = end
+    end = temp
+  }
+  if (end - start > 40) end = Math.min(2100, start + 40)
+  return { yearStart: start, yearEnd: end }
+}
+
+// 股票自己的分红参数：每 10 股预计分红、按年手填的计划浮盈股数、年度分红/红利税手填值、波次。
+function normalizeStockDividend(raw) {
+  const obj = isObject(raw) ? raw : {}
+  const per10 = Math.max(0, Math.min(1000000, num(obj.per10, 0)))
+  const plan = {}
+  if (isObject(obj.plan)) {
+    for (const key of Object.keys(obj.plan).slice(0, 80)) {
+      const year = Math.round(Number(key))
+      const value = Number(obj.plan[key])
+      if (!Number.isFinite(year) || year < 2000 || year > 2100) continue
+      if (Number.isFinite(value) && value >= 0) plan[String(year)] = Math.min(value, 1000000000)
+    }
+  }
+  const annual = {}
+  if (isObject(obj.annual)) {
+    for (const key of Object.keys(obj.annual).slice(0, 80)) {
+      const year = Math.round(Number(key))
+      if (!Number.isFinite(year) || year < 2000 || year > 2100) continue
+      const item = obj.annual[key]
+      if (!isObject(item)) continue
+      const cell = {}
+      for (const field of ['interest', 'tax']) {
+        if (!Object.prototype.hasOwnProperty.call(item, field)) continue
+        const value = Number(item[field])
+        if (Number.isFinite(value) && value >= 0) cell[field] = Math.min(value, 1000000000000)
+      }
+      if (Object.keys(cell).length) annual[String(year)] = cell
+    }
+  }
+  const waves = []
+  const seen = new Set()
+  for (const item of Array.isArray(obj.waves) ? obj.waves.slice(0, 200) : []) {
+    if (!isObject(item)) continue
+    let id = str(item.id).trim()
+    if (!/^[A-Za-z0-9_-]{1,40}$/.test(id) || seen.has(id)) {
+      let n = waves.length + 1
+      do { id = 'w' + n; n++ } while (seen.has(id))
+    }
+    seen.add(id)
+    const status = item.status === 'closed' ? 'closed' : 'open'
+    waves.push({
+      id,
+      label: (str(item.label).trim() || ('第' + (waves.length + 1) + '轮')).replace(/波$/, '轮').slice(0, 20),
+      status,
+      startDate: /^\d{4}-\d{2}-\d{2}$/.test(str(item.startDate)) ? str(item.startDate) : '',
+      endDate: status === 'closed' && /^\d{4}-\d{2}-\d{2}$/.test(str(item.endDate)) ? str(item.endDate) : '',
+      offsetOpening: item.offsetOpening !== false,
+      createdAt: str(item.createdAt).slice(0, 40)
+    })
+  }
+  return { per10, plan, annual, waves, hidden: obj.hidden === true }
+}
+
 function normalizeStock(raw) {
   if (!isObject(raw) || !str(raw.name).trim()) return null
+  const dividend = normalizeStockDividend(raw.dividend)
+  const waveIds = new Set(dividend.waves.map((w) => w.id))
+  const records = Array.isArray(raw.records) ? raw.records.map(normalizeRecord).filter(Boolean) : []
+  for (const record of records) {
+    if (record.waveId && !waveIds.has(record.waveId)) delete record.waveId
+  }
   return {
     name: str(raw.name).trim(),
     code: str(raw.code).replace(/\D/g, '').slice(0, 8),
@@ -136,7 +211,8 @@ function normalizeStock(raw) {
     fields: isObject(raw.fields)
       ? Object.keys(raw.fields).reduce((acc, k) => { acc[k] = str(raw.fields[k]).slice(0, 200); return acc }, {})
       : {},
-    records: Array.isArray(raw.records) ? raw.records.map(normalizeRecord).filter(Boolean) : []
+    dividend,
+    records
   }
 }
 
@@ -303,6 +379,7 @@ function normalizeState(raw) {
     version: 1,
     ui,
     groupOrder,
+    dividend: normalizeDividendSettings(state.dividend),
     charts,
     columns,
     positionsFields,
@@ -650,6 +727,57 @@ function sortRecordsChronologically(list) {
   })
 }
 
+/* ------------------------------------------------------------ 分红账本 */
+
+function ensureStockDividend(stock) {
+  if (!isObject(stock.dividend)) stock.dividend = { per10: 0, plan: {}, annual: {}, waves: [] }
+  if (!Number.isFinite(Number(stock.dividend.per10))) stock.dividend.per10 = 0
+  if (!isObject(stock.dividend.plan)) stock.dividend.plan = {}
+  if (!isObject(stock.dividend.annual)) stock.dividend.annual = {}
+  if (!Array.isArray(stock.dividend.waves)) stock.dividend.waves = []
+  return stock.dividend
+}
+
+function newWaveId(waves) {
+  let id = ''
+  do {
+    id = 'w' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6)
+  } while (waves.some((w) => w.id === id))
+  return id
+}
+
+// 合并两只股票时，把源股票的波次和计划一起带过来；波次 id 冲突就换新 id。
+function mergeStockDividend(dst, src) {
+  const a = ensureStockDividend(dst)
+  const b = ensureStockDividend(src)
+  if (!a.per10 && b.per10) a.per10 = b.per10
+  a.hidden = a.hidden === true && b.hidden === true
+  for (const year of Object.keys(b.plan || {})) {
+    if (a.plan[year] === undefined) a.plan[year] = b.plan[year]
+  }
+  for (const year of Object.keys(b.annual || {})) {
+    if (!isObject(a.annual[year])) a.annual[year] = {}
+    for (const field of ['interest', 'tax']) {
+      if (a.annual[year][field] === undefined && b.annual[year][field] !== undefined) {
+        a.annual[year][field] = b.annual[year][field]
+      }
+    }
+  }
+  const idMap = new Map()
+  for (const wave of b.waves) {
+    let id = wave.id
+    if (a.waves.some((w) => w.id === id)) id = newWaveId(a.waves)
+    idMap.set(wave.id, id)
+    a.waves.push(Object.assign({}, wave, { id }))
+  }
+  a.waves.sort((x, y) => String(x.startDate || '').localeCompare(String(y.startDate || '')))
+  for (const record of src.records || []) {
+    if (!record.waveId) continue
+    if (idMap.has(record.waveId)) record.waveId = idMap.get(record.waveId)
+    else delete record.waveId
+  }
+}
+
 const actions = {
   addTrade(state, payload) {
     const name = str(payload?.name).trim()
@@ -658,8 +786,23 @@ const actions = {
     if (!record) throw bad('成交记录不完整（日期/方向/价格/数量）')
     let stock = findStock(state, name)
     if (!stock) {
-      stock = { name, group: str(payload?.group).trim(), price: 0, dayPnl: 0, records: [] }
+      stock = { name, group: str(payload?.group).trim(), price: 0, dayPnl: 0, records: [], dividend: { per10: 0, plan: {}, annual: {}, waves: [], hidden: false } }
       state.stocks.push(stock)
+    }
+    const dividend = ensureStockDividend(stock)
+    if (record.side === '买入' || record.side === '卖出') {
+      const requested = str(payload?.waveId).trim()
+      if (requested) {
+        const targetWave = dividend.waves.find((w) => w.id === requested)
+        if (!targetWave) throw bad('找不到这一轮')
+        if (targetWave.status === 'closed') throw bad('这一轮已结束，请重新打开或新开一轮')
+        record.waveId = requested
+      } else {
+        const open = dividend.waves.filter((w) => w.status !== 'closed').slice(-1)[0]
+        // 只把波次开始日期之后的成交自动归进去，避免导入旧历史时误归到当前波。
+        if (open && (!open.startDate || record.date >= open.startDate)) record.waveId = open.id
+        else delete record.waveId
+      }
     }
     insertRecordChronologically(stock.records, record)
     if (payload?.price !== undefined && !stock.price) stock.price = record.price
@@ -862,6 +1005,10 @@ const actions = {
     const dst = (state.stocks || []).find((x) => x.name === to)
     if (!src) throw bad('找不到要合并掉的股票：' + from)
     if (!dst) throw bad('找不到目标股票：' + to)
+    const srcOpen = ensureStockDividend(src).waves.some((w) => w.status !== 'closed')
+    const dstOpen = ensureStockDividend(dst).waves.some((w) => w.status !== 'closed')
+    if (srcOpen && dstOpen) throw bad('两只股票都有进行中的轮次，先在分红账本结束其中一轮再合并')
+    mergeStockDividend(dst, src)
     dst.records = (dst.records || []).concat(src.records || [])
       .sort((a, b) => String((a.date || '') + (a.time || '')).localeCompare(String((b.date || '') + (b.time || ''))))
     if (!dst.code && src.code) dst.code = src.code
@@ -915,6 +1062,264 @@ const actions = {
     return state
   },
 
+  addWave(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    if (dividend.waves.some((w) => w.status !== 'closed')) throw bad('这只股票已有一轮在进行中，先结束它')
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(str(payload?.date))
+      ? str(payload.date)
+      : new Date().toISOString().slice(0, 10)
+    let boundary = ''
+    for (const w of dividend.waves) {
+      const b = w.status === 'closed' ? (w.endDate || w.startDate) : w.startDate
+      if (b && b > boundary) boundary = b
+    }
+    if (boundary && date < boundary) throw bad('开始日期不能早于上一轮的结束日期')
+    dividend.waves.push({
+      id: newWaveId(dividend.waves),
+      label: str(payload?.label).trim().slice(0, 20) || ('第' + (dividend.waves.length + 1) + '轮'),
+      status: 'open',
+      startDate: date,
+      endDate: '',
+      createdAt: new Date().toISOString()
+    })
+    return state
+  },
+
+  closeWave(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const wave = dividend.waves.find((w) => w.id === str(payload?.id).trim())
+    if (!wave) throw bad('找不到这一轮')
+    if (wave.status === 'closed') return state
+    const date = /^\d{4}-\d{2}-\d{2}$/.test(str(payload?.date))
+      ? str(payload.date)
+      : new Date().toISOString().slice(0, 10)
+    if (wave.startDate && date < wave.startDate) throw bad('结束日期不能早于开始日期')
+    const lastTradeDate = (stock.records || [])
+      .filter((r) => r.waveId === wave.id && (r.side === '买入' || r.side === '卖出'))
+      .map((r) => r.date)
+      .filter(Boolean)
+      .sort()
+      .pop()
+    if (lastTradeDate && date < lastTradeDate) throw bad('结束日期不能早于这一轮最后一笔成交日期')
+    wave.status = 'closed'
+    wave.endDate = date
+    return state
+  },
+
+  reopenWave(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const wave = dividend.waves.find((w) => w.id === str(payload?.id).trim())
+    if (!wave) throw bad('找不到这一轮')
+    if (wave.status !== 'closed') return state
+    if (dividend.waves.some((w) => w.id !== wave.id && w.status !== 'closed')) {
+      throw bad('这只股票已有一轮在进行中，先结束它')
+    }
+    wave.status = 'open'
+    wave.endDate = ''
+    return state
+  },
+
+  deleteWave(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const id = str(payload?.id).trim()
+    if (!dividend.waves.some((w) => w.id === id)) throw bad('找不到这一轮')
+    dividend.waves = dividend.waves.filter((w) => w.id !== id)
+    for (const record of stock.records || []) {
+      if (record.waveId === id) delete record.waveId
+    }
+    return state
+  },
+
+  renameWave(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const wave = dividend.waves.find((w) => w.id === str(payload?.id).trim())
+    if (!wave) throw bad('找不到这一轮')
+    const label = str(payload?.label).trim().slice(0, 20)
+    if (!label) throw bad('轮次名称不能为空')
+    wave.label = label
+    return state
+  },
+
+  // 把还没归波的买入/卖出记录收进一波；已经有进行中的波就并进去，否则新建「历史轮次」。
+  claimUnassignedRecords(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const records = (stock.records || []).filter((r) => (r.side === '买入' || r.side === '卖出') && !r.waveId)
+    if (!records.length) throw bad('没有未分轮次的买入/卖出记录')
+    const dates = records.map((r) => r.date).filter(Boolean).sort()
+    let wave = dividend.waves.filter((w) => w.status !== 'closed').slice(-1)[0]
+    if (!wave) {
+      wave = {
+        id: newWaveId(dividend.waves),
+        label: '历史轮次',
+        status: 'open',
+        startDate: dates[0] || new Date().toISOString().slice(0, 10),
+        endDate: '',
+        createdAt: new Date().toISOString()
+      }
+      dividend.waves.push(wave)
+    } else if (dates.length && (!wave.startDate || dates[0] < wave.startDate)) {
+      // 归入的旧成交比当前波开始日还早，把开始日往前挪，卡片日期才和明细一致。
+      wave.startDate = dates[0]
+    }
+    for (const record of records) record.waveId = wave.id
+    return state
+  },
+
+  // 只把选中的几笔未分波成交建成一波，或者并入当前进行中的波，方便拆分历史轮次次。
+  assignRecordsToWave(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const indexes = Array.isArray(payload?.indexes)
+      ? Array.from(new Set(payload.indexes.map((i) => Math.round(Number(i))).filter((i) => Number.isInteger(i) && i >= 0 && i < stock.records.length)))
+      : []
+    if (!indexes.length) throw bad('先勾选要归入轮次的成交记录')
+    for (const index of indexes) {
+      const record = stock.records[index]
+      if (!record || (record.side !== '买入' && record.side !== '卖出')) throw bad('只能归入买入/卖出记录')
+      if (record.waveId) throw bad('选中的成交里已经归入轮次的，请只选未分轮次的记录')
+    }
+    const requested = str(payload?.waveId).trim()
+    let wave = null
+    if (requested) {
+      wave = dividend.waves.find((w) => w.id === requested)
+      if (!wave) throw bad('找不到这一轮')
+      if (wave.status === 'closed') throw bad('这一轮已结束，请重新打开或新开一轮')
+    } else {
+      const dates = indexes.map((i) => stock.records[i].date).filter(Boolean).sort()
+      wave = {
+        id: newWaveId(dividend.waves),
+        label: '第' + (dividend.waves.length + 1) + '轮',
+        status: 'open',
+        startDate: dates[0] || new Date().toISOString().slice(0, 10),
+        endDate: '',
+        createdAt: new Date().toISOString()
+      }
+      dividend.waves.push(wave)
+    }
+    for (const index of indexes) {
+      const record = stock.records[index]
+      record.waveId = wave.id
+      if (record.date && (!wave.startDate || record.date < wave.startDate)) wave.startDate = record.date
+    }
+    return state
+  },
+
+  // 把记录移出所在轮次，回到「未分轮次」
+  unassignRecords(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const indexes = Array.isArray(payload?.indexes)
+      ? Array.from(new Set(payload.indexes.map((i) => Math.round(Number(i))).filter((i) => Number.isInteger(i) && i >= 0 && i < stock.records.length)))
+      : []
+    for (const index of indexes) {
+      const record = stock.records[index]
+      if (record && record.waveId) delete record.waveId
+    }
+    return state
+  },
+
+  setWaveOffset(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const dividend = ensureStockDividend(stock)
+    const wave = dividend.waves.find((w) => w.id === str(payload?.id).trim())
+    if (!wave) throw bad('找不到这一轮')
+    wave.offsetOpening = payload?.on !== false
+    return state
+  },
+
+  setDividendPer10(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const value = Number(payload?.per10)
+    if (!Number.isFinite(value) || value < 0) throw bad('每 10 股预计分红要填非负数字')
+    ensureStockDividend(stock).per10 = Math.min(value, 1000000)
+    return state
+  },
+
+  setDividendPlan(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const year = Math.round(Number(payload?.year))
+    if (!Number.isFinite(year) || year < 2000 || year > 2100) throw bad('年份不对')
+    const dividend = ensureStockDividend(stock)
+    const raw = payload?.value
+    if (raw === '' || raw === null || raw === undefined) {
+      delete dividend.plan[String(year)]
+      return state
+    }
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value < 0) throw bad('浮盈股数要填非负数字')
+    dividend.plan[String(year)] = Math.min(value, 1000000000)
+    return state
+  },
+
+  // 年度汇总表里分红、红利税的手填值。留空即删掉手填，恢复按记录合计。
+  setDividendAnnual(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    const year = Math.round(Number(payload?.year))
+    if (!Number.isFinite(year) || year < 2000 || year > 2100) throw bad('年份不对')
+    const field = str(payload?.field).trim()
+    if (field !== 'interest' && field !== 'tax') throw bad('只能修改分红或红利税')
+    const dividend = ensureStockDividend(stock)
+    const key = String(year)
+    const entry = isObject(dividend.annual[key]) ? dividend.annual[key] : {}
+    const raw = payload?.value
+    if (raw === '' || raw === null || raw === undefined) {
+      delete entry[field]
+      if (Object.keys(entry).length) dividend.annual[key] = entry
+      else delete dividend.annual[key]
+      return state
+    }
+    const value = Number(raw)
+    if (!Number.isFinite(value) || value < 0) throw bad('分红和红利税金额要填非负数字')
+    entry[field] = Math.min(value, 1000000000000)
+    dividend.annual[key] = entry
+    return state
+  },
+
+  setDividendRange(state, payload) {
+    state.dividend = normalizeDividendSettings({
+      yearStart: payload?.yearStart === undefined ? state.dividend?.yearStart : payload.yearStart,
+      yearEnd: payload?.yearEnd === undefined ? state.dividend?.yearEnd : payload.yearEnd
+    })
+    return state
+  },
+
+  setDividendHidden(state, payload) {
+    const name = str(payload?.name).trim()
+    const stock = findStock(state, name)
+    if (!stock) throw bad('找不到这只股票：' + name)
+    ensureStockDividend(stock).hidden = payload?.hidden === true
+    return state
+  },
+
   deleteStock(state, payload) {
     const name = str(payload?.name).trim()
     state.stocks = state.stocks.filter((s) => s.name !== name)
@@ -927,16 +1332,24 @@ const actions = {
     const stock = findStock(state, name)
     if (!stock) throw bad('找不到这只股票')
 
+    const hhmmss = (value) => {
+      const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String(value || '').trim())
+      return m ? m[1].padStart(2, '0') + ':' + m[2] + ':' + (m[3] || '00') : ''
+    }
+    const match = isObject(payload?.match) ? payload.match : null
+    const sameAsMatch = (r) => {
+      if (!r || !match) return false
+      if (r.date !== match.date || r.side !== match.side) return false
+      if (hhmmss(match.time) && hhmmss(r.time) !== hhmmss(match.time)) return false
+      if (r.side === '分红' || r.side === '红利税') {
+        return Math.abs(Number(r.amount) || 0) === Math.abs(Number(match.amount) || 0)
+      }
+      return Number(r.price) === Number(match.price) && Number(r.qty) === Number(match.qty)
+    }
     let index = num(payload?.index, -1)
-    const match = payload?.match
-    if (isObject(match)) {
-      index = stock.records.findIndex(
-        (r) =>
-          r.date === match.date &&
-          r.side === match.side &&
-          Number(r.price) === Number(match.price) &&
-          Number(r.qty) === Number(match.qty)
-      )
+    const indexOk = index >= 0 && index < stock.records.length && (!match || sameAsMatch(stock.records[index]))
+    if (!indexOk) {
+      index = match ? stock.records.findIndex(sameAsMatch) : -1
     }
     if (index < 0 || index >= stock.records.length) throw bad('找不到这条成交')
     stock.records.splice(index, 1)
@@ -1455,6 +1868,7 @@ function toMiniPayload(state) {
       }
       const out = { date: r.date, side: SIDE_TO_MINI[r.side] || r.side, price: Number(r.price), qty: Number(r.qty) }
       if (r.feeOverride !== undefined && r.feeOverride !== null) out.fee = Number(r.feeOverride)
+      if (r.waveId) out.waveId = r.waveId
       return out
     })
     const qty = lastQty(records)
@@ -1466,6 +1880,7 @@ function toMiniPayload(state) {
       dayPnl: Number(s.dayPnl) || 0,
       variant: s.variant || '',
       fields: s.fields && typeof s.fields === 'object' ? s.fields : {},
+      dividend: s.dividend,
       records
     }
   })
@@ -1507,7 +1922,12 @@ function toMiniPayload(state) {
       activeId: state.activeFeeRule
     },
     columns: (state.columns || []).filter((c) => !c.builtin).map((c) => ({ key: c.key, label: c.label })),
-    groups: Array.from(new Set(state.stocks.map((s) => s.group).filter(Boolean)))
+    groups: Array.from(new Set(state.stocks.map((s) => s.group).filter(Boolean))),
+    dividend: state.dividend,
+    dividendStocks: state.stocks.reduce((acc, s, i) => {
+      acc[sids.get(s.name) || ('s' + (i + 1))] = s.dividend
+      return acc
+    }, {})
   }
 }
 
@@ -1527,6 +1947,7 @@ function fromMiniPayload(payload) {
         qty: Number(r.qty)
       }
       if (r.fee !== undefined) out.feeOverride = Number(r.fee)
+      if (r.waveId) out.waveId = r.waveId
       return out
     })
     const qty = lastQty(records)
@@ -1542,6 +1963,7 @@ function fromMiniPayload(payload) {
         note: (payload.notes && payload.notes[sid]) || '',
         variant: s.variant || '',
         fields: s.fields && typeof s.fields === 'object' ? s.fields : {},
+        dividend: s.dividend || (payload.dividendStocks && payload.dividendStocks[sid]) || undefined,
         records
       },
       sid
@@ -1574,7 +1996,8 @@ function fromMiniPayload(payload) {
     feeRules,
     activeFeeRule: payload.feeRules ? payload.feeRules.activeId : undefined,
     customColumns,
-    calc
+    calc,
+    dividend: payload.dividend
   }
 }
 
@@ -3356,6 +3779,86 @@ async function aiChartData(stock, periodKey) {
   }
 }
 
+function tdxRsiSeries(closes, period, dayKeys) {
+  const n = closes.length
+  const out = new Array(n).fill(null)
+  if (!(period > 0) || n < 2) return out
+  let hasIntraday = false
+  if (dayKeys) {
+    const count = new Map()
+    for (let i = 0; i < n; i++) {
+      const d = String(dayKeys[i] || '')
+      const total = (count.get(d) || 0) + 1
+      count.set(d, total)
+      if (total > 1) hasIntraday = true
+    }
+  }
+  if (!hasIntraday) {
+    // 日线：连续序列，首根差值起算（通达信初始化）
+    let g = null
+    let l = null
+    for (let i = 1; i < n; i++) {
+      const prev = closes[i - 1]
+      const cur = closes[i]
+      if (!Number.isFinite(prev) || !Number.isFinite(cur)) {
+        out[i] = g === null ? null : (g + l === 0 ? 50 : 100 * g / (g + l))
+        continue
+      }
+      const diff = cur - prev
+      const gain = diff > 0 ? diff : 0
+      const loss = diff < 0 ? -diff : 0
+      if (g === null) { g = gain; l = loss }
+      else { g = (gain + (period - 1) * g) / period; l = (loss + (period - 1) * l) / period }
+      out[i] = g + l === 0 ? 50 : 100 * g / (g + l)
+    }
+    return out
+  }
+  // 分时：每日重置、初始状态为 0；当天前 2 根（09:30、09:31）不出值，09:32 起出值
+  let g = 0
+  let l = 0
+  let day = ''
+  let count = 0
+  for (let i = 0; i < n; i++) {
+    const d = dayKeys ? String(dayKeys[i] || '') : ''
+    if (d !== day) {
+      day = d
+      g = 0
+      l = 0
+      count = 0
+    }
+    if (count === 0) {
+      // 当天第一根：只作为次根的差分基准
+      count = 1
+      continue
+    }
+    const prev = closes[i - 1]
+    const cur = closes[i]
+    if (Number.isFinite(prev) && Number.isFinite(cur)) {
+      const diff = cur - prev
+      const gain = diff > 0 ? diff : 0
+      const loss = diff < 0 ? -diff : 0
+      g = (gain + (period - 1) * g) / period
+      l = (loss + (period - 1) * l) / period
+    }
+    if (count >= 2) out[i] = g + l === 0 ? 50 : 100 * g / (g + l)
+    count++
+  }
+  return out
+}
+
+function emaSeries(values, period) {
+  const list = (values || []).map(Number)
+  if (!list.length) return []
+  const k = 2 / (period + 1)
+  const out = []
+  let prev = list[0]
+  for (let i = 0; i < list.length; i++) {
+    prev = i === 0 ? list[0] : list[i] * k + prev * (1 - k)
+    out.push(prev)
+  }
+  return out
+}
+
 function aiSma(values, period) {
   const list = (values || []).map(Number).filter((v) => Number.isFinite(v))
   if (period <= 0 || list.length < period) return null
@@ -3976,7 +4479,8 @@ export function apply(ctx, config) {
             feeRules: normalized.feeRules,
             activeFeeRule: normalized.activeFeeRule,
             customColumns: normalized.columns.filter((c) => !c.builtin),
-            calc: normalized.calc
+            calc: normalized.calc,
+            dividend: normalized.dividend
           }
         } else {
           send(res, 400, { ok: false, error: '认不出这个 JSON：既不是小程序导出，也不是插件备份' })
@@ -3992,6 +4496,7 @@ export function apply(ctx, config) {
           tags: state.tags,
           activeTags: state.activeTags,
           charts: state.charts,
+          dividend: converted.dividend || state.dividend,
           vision: state.vision,
           columns: state.columns.filter((c) => c.builtin).concat(converted.customColumns || []),
           feeRules: converted.feeRules || state.feeRules,
@@ -4029,7 +4534,7 @@ export function apply(ctx, config) {
 
         const prompt = [
           '你是股票成交记录提取器。从图片中提取所有成交记录，输出严格 JSON 数组，不要任何解释。',
-          '每项字段：date（YYYY-MM-DD）、time（HH:MM:SS，成交时间，没有就空字符串）、side（买入/卖出/分红）、price（数字）、qty（数字）、name（股票名称，没有就空字符串）。',
+          '每项字段：date（YYYY-MM-DD）、time（HH:MM:SS，成交时间，没有就空字符串）、side（买入/卖出/分红/红利税；图片里的「股息红利差异扣税」「红利税」「红利补税」一律填「红利税」）、price（数字）、qty（数字）、amount（数字：分红/红利税时只取图片里的「金额」列，买入卖出可省略）、name（股票名称，没有就空字符串）。',
           '如果图片里没有日期，date 用 ' + new Date().toISOString().slice(0, 10) + '。无法识别的行直接跳过。'
         ].join('\n')
 
@@ -4058,8 +4563,8 @@ export function apply(ctx, config) {
           const ocrPrompt = [
             '你是成交记录提取器。下面是从券商 App 截图 OCR 出来的文字，顺序按位置，可能缺列或不完整。',
             '只输出一个 JSON 数组，不要解释、不要 Markdown、不要任何多余文字。',
-            '每项格式：{"date":"YYYY-MM-DD","time":"HH:MM:SS","side":"买入/卖出/分红","price":数字,"qty":数字,"name":"股票名"}',
-            'time 是成交时间，图片里有就填（如 09:35:12），没有就给空字符串；没有日期就用 ' + new Date().toISOString().slice(0, 10) + '；判断不了的行跳过；一条都没有就输出 []。',
+            '每项格式：{"date":"YYYY-MM-DD","time":"HH:MM:SS","side":"买入/卖出/分红/红利税","price":数字,"qty":数字,"amount":数字,"name":"股票名"}；「股息红利差异扣税」「红利税」「红利补税」的 side 填「红利税」，amount 取「金额」列',
+            'time 是成交时间，图片里有就填（如 09:35:12），没有就给空字符串；分红/红利税行的 amount 取图片里的「金额」列（如果没有金额列，才用 价格×数量）；没有日期就用 ' + new Date().toISOString().slice(0, 10) + '；判断不了的行跳过；一条都没有就输出 []。',
             'OCR 文字：',
             cleaned.join('\n')
           ].join('\n')
@@ -4502,28 +5007,10 @@ export function apply(ctx, config) {
         const outField = ensureCalcField(dataset, str(step.out) || 'RSI', '')
         const period = Math.max(2, Math.min(100, Math.round(num(step.period, 14))))
         const closes = rows.map((row) => numOf(row, step.source))
-        let avgGain = 0
-        let avgLoss = 0
-        for (let i = 1; i < closes.length; i++) {
-          const prev = closes[i - 1]
-          const cur = closes[i]
-          let rsi = undefined
-          if (prev !== null && cur !== null) {
-            const diff = cur - prev
-            const gain = diff > 0 ? diff : 0
-            const loss = diff < 0 ? -diff : 0
-            if (i <= period) {
-              avgGain += gain / period
-              avgLoss += loss / period
-              if (i < period) rsi = undefined
-              else rsi = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
-            } else {
-              avgGain = (avgGain * (period - 1) + gain) / period
-              avgLoss = (avgLoss * (period - 1) + loss) / period
-              rsi = avgLoss === 0 ? 100 : 100 - 100 / (1 + avgGain / avgLoss)
-            }
-          }
-          rows[i].values[outField] = rsi === undefined ? undefined : Math.round(rsi * 100) / 100
+        const dayKeys = rows.map((row) => dateOf(row))
+        const series = tdxRsiSeries(closes, period, dayKeys)
+        for (let i = 0; i < rows.length; i++) {
+          rows[i].values[outField] = series[i] === null ? undefined : Math.round(series[i] * 100) / 100
         }
         added.push(str(step.out) || 'RSI')
       } else if (op === 'lowest') {
@@ -6992,6 +7479,21 @@ export function apply(ctx, config) {
         }
         return calcVwap ? calcVwap[i] : null
       }
+      // 指标序列（整表计算后再截窗口）
+      const allCloses = []
+      const allDays = []
+      for (let k = 0; k < rows.length; k++) {
+        const c = pick(closeF, rows[k])
+        allCloses.push(c === null ? pick(priceF, rows[k]) : c)
+        allDays.push(String(whenOf(rows[k])).slice(0, 10))
+      }
+      const rsi6All = tdxRsiSeries(allCloses, 6, allDays)
+      const rsi12All = tdxRsiSeries(allCloses, 12, allDays)
+      const ema12 = emaSeries(allCloses, 12)
+      const ema26 = emaSeries(allCloses, 26)
+      const difAll = allCloses.map((_, k) => ema12[k] - ema26[k])
+      const deaAll = emaSeries(difAll, 9)
+      const histAll = difAll.map((v, k) => (v - deaAll[k]) * 2)
       const bars = []
       for (let i = from; i <= to; i++) {
         const row = rows[i]
@@ -7007,6 +7509,12 @@ export function apply(ctx, config) {
           h: h === null ? base : h,
           l: l === null ? base : l,
           c: base,
+          v: volumeField ? pick(volumeField, row) : null,
+          rsi6: rsi6All[i] === null || rsi6All[i] === undefined ? null : Math.round(rsi6All[i] * 100) / 100,
+          rsi12: rsi12All[i] === null || rsi12All[i] === undefined ? null : Math.round(rsi12All[i] * 100) / 100,
+          dif: Number.isFinite(difAll[i]) ? difAll[i] : null,
+          dea: Number.isFinite(deaAll[i]) ? deaAll[i] : null,
+          hist: Number.isFinite(histAll[i]) ? histAll[i] : null,
           vwap: vwapOf(row, i),
           hit: matchBar(row)
         })

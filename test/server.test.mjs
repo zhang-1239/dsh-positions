@@ -1258,7 +1258,8 @@ try {
           { values: { f_time: '2025-01-02 09:31', f_close: 1, f_low: 1, f_vol: 10, f_amt: 1000 } },
           { values: { f_time: '2025-01-02 09:32', f_close: 2, f_low: 2, f_vol: 10, f_amt: 2000 } },
           { values: { f_time: '2025-01-03 09:31', f_close: 3, f_low: 3, f_vol: 10, f_amt: 3000 } },
-          { values: { f_time: '2025-01-03 09:32', f_close: 4, f_low: 4, f_vol: 10, f_amt: 4000 } }
+          { values: { f_time: '2025-01-03 09:32', f_close: 4, f_low: 4, f_vol: 10, f_amt: 4000 } },
+          { values: { f_time: '2025-01-03 09:33', f_close: 5, f_low: 5, f_vol: 10, f_amt: 5000 } }
         ]
       }
     }
@@ -1286,7 +1287,9 @@ try {
   const byLabel = (label) => calcDs.fields.find((f) => f.label === label).key
   assert.strictEqual(calcDs.rows[1].values[byLabel('均价线')], 1.5, '第 2 分钟累计均价应为 1.5')
   assert.strictEqual(calcDs.rows[3].values[byLabel('均价线')], 3.5, '次日累计均价应为 3.5')
-  assert.strictEqual(calcDs.rows[2].values[byLabel('RSI2')], 100, '连续上涨 RSI 应为 100')
+  assert.strictEqual(calcDs.rows[0].values[byLabel('RSI2')], undefined, '分时第一根不出 RSI')
+  assert.strictEqual(calcDs.rows[1].values[byLabel('RSI2')], undefined, '分时第二根不出 RSI')
+  assert.strictEqual(calcDs.rows[4].values[byLabel('RSI2')], 100, '当天第三根起连续上涨 RSI 应为 100')
   assert.strictEqual(calcDs.rows[2].values[byLabel('量比2')], 1, '量比应为 1')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-calc' } })
   console.log('OK 规则执行器：均价线 / RSI / 前低 / 量比')

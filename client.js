@@ -12,6 +12,15 @@ window.__ModuleLoader__.load({
 
     const API = '/positions'
     const PANEL_ID = 'positions'
+    const STATE_EVENT = 'dsh-positions-state'
+    const broadcastState = (state) => {
+      if (!state || typeof window === 'undefined') return
+      try {
+        if (typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+          window.dispatchEvent(new CustomEvent(STATE_EVENT, { detail: state }))
+        }
+      } catch { /* ignore */ }
+    }
 
     // 联网设置（页面级）：理论页默认开、持仓页默认关；存在本地 localStorage
     const NET_KEY = 'dsh-positions-net'
@@ -160,6 +169,176 @@ window.__ModuleLoader__.load({
         cost: q > 0 ? (invest / q).toFixed(3) : '—', error: ''
       }
     }
+
+    /* ------------------------------------------------------------ 分红账本计算 */
+
+    const dividendStamp = (r) => String(r.date || '') + ' ' + String(r.time || '')
+
+    const dividendTradesOf = (stock) => (stock.records || [])
+      .filter((r) => r.side === '买入' || r.side === '卖出')
+      .slice()
+      .sort((a, b) => dividendStamp(a).localeCompare(dividendStamp(b)))
+
+    // 一轮的结果：期初结转 + 本轮买入 - 本轮卖出。
+    // 剩余股数里已经由卖出回款覆盖掉本金的部分，就是「浮盈数量」。
+    function computeWaves(stock, rule) {
+      const category = resolveCategory(rule, stock)
+      const rawWaves = stock.dividend && Array.isArray(stock.dividend.waves) ? stock.dividend.waves : []
+      // 轮次按创建顺序结转，避免补一个更早的轮次把已结束轮次的期初/浮盈重算。
+      const waves = rawWaves.slice()
+      const trades = dividendTradesOf(stock)
+      let openingQty = 0
+      let openingBalance = 0
+      return waves.map((wave) => {
+        const records = trades.filter((r) => r.waveId === wave.id)
+        let buyQty = 0
+        let buyCost = 0
+        let sellQty = 0
+        let sellProceeds = 0
+        const rows = records.map((r) => {
+          const qty = Number(r.qty) || 0
+          const price = Number(r.price) || 0
+          const turnover = price * qty
+          const fee = r.feeOverride !== undefined && r.feeOverride !== null
+            ? Number(r.feeOverride)
+            : feeOf(category, r.side, turnover)
+          const net = r.side === '买入' ? turnover + fee : turnover - fee
+          if (r.side === '买入') { buyQty += qty; buyCost += net }
+          else { sellQty += qty; sellProceeds += net }
+          return Object.assign({}, r, { fee, turnover, net, _index: (stock.records || []).indexOf(r) })
+        })
+        const openingCost = Math.max(0, -openingBalance)
+        const openingProfit = Math.max(0, openingBalance)
+        const totalBuyQty = openingQty + buyQty
+        const totalBuyCost = openingCost + buyCost
+        const remainingQty = totalBuyQty - sellQty
+        const oversold = remainingQty < -1e-9
+        const offsetOpening = wave.offsetOpening !== false
+        const currentNet = sellProceeds - buyCost
+        const endingBalance = openingBalance + currentNet
+        // 期初结转的现金盈亏（正数盈利、负数未回本）都继续参与后面的轮次。
+        const cashProfit = offsetOpening ? Math.max(0, endingBalance) : Math.max(0, currentNet)
+        const unrecovered = offsetOpening
+          ? Math.max(0, -endingBalance)
+          : openingCost + Math.max(0, -currentNet)
+        const avgCost = totalBuyQty > 0 ? totalBuyCost / totalBuyQty : 0
+        const floatQty = remainingQty > 0 ? remainingQty : 0
+        const closed = wave.status === 'closed'
+        const lastDate = records.length ? records[records.length - 1].date : ''
+        const endDate = closed ? (wave.endDate || lastDate || wave.startDate || '') : ''
+        const year = /^\d{4}/.test(String(endDate || '')) ? Number(String(endDate).slice(0, 4)) : null
+        const result = Object.assign({}, wave, {
+          records: rows, openingQty, openingCost, openingBalance, openingProfit, buyQty, buyCost, sellQty, sellProceeds,
+          totalBuyQty, totalBuyCost, remainingQty, unrecovered, avgCost, floatQty, cashProfit,
+          netInvest: totalBuyCost - sellProceeds, oversold, closed, endDate, year
+        })
+        const carryQty = Math.max(0, remainingQty)
+        openingQty = carryQty
+        // 还有剩股才结转；整轮清掉后，盈亏都留在本轮，不带到下一轮。
+        openingBalance = carryQty > 1e-9 ? endingBalance : 0
+        return result
+      })
+    }
+
+    function waveYearMap(stock, rule) {
+      const out = {}
+      for (const wave of computeWaves(stock, rule)) {
+        if (!wave.closed || !wave.year) continue
+        out[wave.year] = (out[wave.year] || 0) + wave.floatQty
+      }
+      return out
+    }
+
+    function yearEndQty(stock, year) {
+      const end = String(year) + '-12-31'
+      let qty = 0
+      for (const r of stock.records || []) {
+        if (r.side !== '买入' && r.side !== '卖出') continue
+        if (!r.date || r.date > end) continue
+        qty += (r.side === '买入' ? 1 : -1) * (Number(r.qty) || 0)
+      }
+      return Math.max(0, qty)
+    }
+
+    function heldQtyOn(stock, date) {
+      const end = String(date || '')
+      if (!end) return 0
+      let qty = 0
+      for (const r of stock.records || []) {
+        if (r.side !== '买入' && r.side !== '卖出') continue
+        if (!r.date || r.date > end) continue
+        qty += (r.side === '买入' ? 1 : -1) * (Number(r.qty) || 0)
+      }
+      return qty
+    }
+
+    // 卖出时按持股期估红利税（先进先出）：≤30 天 20%，≤365 天 10%，超过 1 年 0。
+    function dividendTaxByYear(stock, perShare) {
+      const out = {}
+      const per = Number(perShare) || 0
+      if (!(per > 0)) return out
+      const lots = []
+      for (const r of dividendTradesOf(stock)) {
+        const qty = Number(r.qty) || 0
+        if (!(qty > 0)) continue
+        if (r.side === '买入') {
+          lots.push({ date: String(r.date || ''), qty })
+          continue
+        }
+        let left = qty
+        const year = String(r.date || '').slice(0, 4)
+        while (left > 0 && lots.length) {
+          const lot = lots[0]
+          const take = Math.min(lot.qty, left)
+          const buyAt = Date.parse(lot.date)
+          const sellAt = Date.parse(r.date)
+          const days = Number.isFinite(buyAt) && Number.isFinite(sellAt)
+            ? Math.max(0, Math.floor((sellAt - buyAt) / 86400000))
+            : Infinity
+          const rate = days <= 30 ? 0.2 : days <= 365 ? 0.1 : 0
+          out[year] = (out[year] || 0) + take * per * rate
+          lot.qty -= take
+          left -= take
+          if (lot.qty <= 1e-9) lots.shift()
+        }
+      }
+      return out
+    }
+
+    // 年度汇总表直接按成交记录里的分红、红利税收款金额按年合计。
+    function dividendYearTotals(stock) {
+      const out = {}
+      for (const r of stock.records || []) {
+        if (r.side !== '分红' && r.side !== '红利税') continue
+        const year = String(r.date || '').slice(0, 4)
+        if (!/^\d{4}$/.test(year)) continue
+        const amount = Math.abs(Number(r.amount != null
+          ? r.amount
+          : (Number(r.price) || 0) * (Number(r.qty) || 0))) || 0
+        if (!(amount > 0)) continue
+        if (!out[year]) out[year] = { dividend: 0, tax: 0 }
+        if (r.side === '分红') out[year].dividend += amount
+        else out[year].tax += amount
+      }
+      return out
+    }
+
+    const fmtQty = (value) => {
+      const n = Number(value) || 0
+      if (Math.abs(n - Math.round(n)) < 1e-6) return String(Math.round(n))
+      return n.toFixed(2).replace(/\.?0+$/, '')
+    }
+    const fmtAmount = (value) => Number(value || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
+    const fmtTax = (value) => {
+      const n = Number(value || 0)
+      return (n > 0 ? '-' : '') + fmtAmount(Math.abs(n))
+    }
+    const fmtInputAmount = (value) => (Number(value) || 0).toFixed(2)
+    const fmtInputTax = (value) => {
+      const n = Math.abs(Number(value) || 0)
+      return (n > 0 ? '-' : '') + n.toFixed(2)
+    }
+    const fmtPctValue = (value) => (Number.isFinite(Number(value)) ? Number(value).toFixed(1) + '%' : '—')
 
     const fmtPrice = (v) => (Number(v) < 10 ? Number(v).toFixed(3) : Number(v).toFixed(2))
     const money = (v) => '¥' + Number(v || 0).toLocaleString('zh-CN', { minimumFractionDigits: 2, maximumFractionDigits: 2 })
@@ -482,6 +661,47 @@ window.__ModuleLoader__.load({
 .pos-ai-range { width:130px; accent-color:#2457d6; cursor:pointer; }
 .pos-ai-range:disabled { opacity:.4; cursor:default; }
 .pos-ai-chart-range-label { white-space:nowrap; font-size:11px; color:#667085; }
+/* 分红账本 */
+.pos-div-section { padding:14px 16px; margin-bottom:14px; }
+.pos-div-section-head { display:flex; align-items:flex-start; gap:12px; justify-content:space-between; flex-wrap:wrap; margin-bottom:10px; }
+.pos-div-h3 { margin:0; font-size:15px; font-weight:600; }
+.pos-div-actions { display:flex; gap:8px; align-items:center; flex-wrap:wrap; }
+.pos-div-range { display:flex; gap:6px; align-items:center; }
+.pos-div-range input { width:72px; }
+.pos-div-plan-input { width:76px; height:28px; border-radius:7px; border:1px solid #dde3ee; background:#fff; padding:0 6px; font-size:12px; text-align:right; color:#1f2937; }
+.pos-div-plan-input.manual { background:#fff7e6; border-color:#f3d19e; }
+.pos-div-code, .pos-div-price { margin-left:6px; font-size:11px; font-weight:400; color:#98a2b3; white-space:nowrap; }
+.pos-div-stock { border:1px solid #e8edf5; border-radius:10px; margin-bottom:10px; overflow:hidden; background:#fff; }
+.pos-div-stock-head { display:flex; align-items:center; gap:10px; justify-content:space-between; padding:9px 12px; background:#fbfcff; flex-wrap:wrap; }
+.pos-div-stock-title { display:flex; align-items:center; gap:8px; flex-wrap:wrap; }
+.pos-div-stock-body { padding:0 12px 12px; }
+.pos-div-wave { border:1px solid #eef1f6; border-radius:10px; padding:10px 12px; margin-top:10px; background:#fff; }
+.pos-div-wave-head { display:flex; align-items:center; gap:10px; justify-content:space-between; flex-wrap:wrap; margin-bottom:8px; }
+.pos-div-wave-actions { display:flex; gap:4px; align-items:center; flex-wrap:wrap; }
+.pos-div-wave table { width:100%; }
+.pos-div-summary { display:flex; flex-wrap:wrap; gap:8px 18px; margin-top:8px; padding:8px 10px; border-radius:8px; background:#f8fafc; font-size:12px; }
+.pos-div-summary b { font-weight:600; }
+.pos-div-opening { margin:4px 0 6px; font-size:11px; color:#667085; }
+.pos-div-unassigned { margin-top:8px; padding:8px 10px; border:1px dashed #e3c27a; background:#fffbf0; border-radius:8px; font-size:12px; display:flex; align-items:center; gap:8px; justify-content:space-between; flex-wrap:wrap; }
+.pos-div-unassigned details { flex-basis:100%; }
+.pos-div-check { display:inline-flex; align-items:center; gap:6px; font-size:12px; color:#475467; }
+.pos-div-annual th, .pos-div-annual td { text-align:right; }
+.pos-div-annual th:first-child, .pos-div-annual td:first-child { text-align:left; }
+.pos-div-annual th.pos-div-group { text-align:center; }
+.pos-div-annual .pos-div-group-start { border-left:1px solid #cbd5e1; }
+.pos-div-annual .pos-div-plan-input { width:88px; }
+.pos-div-hint { margin:6px 0 0; font-size:11px; color:#98a2b3; }
+.pos-div-form { flex-wrap:wrap; overflow-x:visible; }
+.pos-div-table th.pos-div-sticky, .pos-div-table td.pos-div-sticky { position:sticky; left:0; z-index:1; background:#fff; box-shadow:inset -1px 0 0 #eef1f6; }
+.pos-div-table thead th.pos-div-sticky { z-index:3; background:#f8fafc; }
+.pos-div-table tr.pos-div-total td.pos-div-sticky { background:#f8fafc; }
+.pos-div-table th:nth-child(n+2), .pos-div-table td:nth-child(n+2) { text-align:right; }
+.pos-div-annual td.pos-div-sticky { background:#fff; }
+.pos-div-annual th.pos-div-sticky { background:#f8fafc; }
+@media (max-width: 720px) {
+  .pos-div-plan-input { height:34px; width:66px; }
+  .pos-div-form .pos-input { height:34px; }
+}
 `
 
     /* ------------------------------------------------------------ 图标 */
@@ -989,7 +1209,7 @@ window.__ModuleLoader__.load({
                       h('button', { key: 'e', className: 'pos-link', onClick: () => { setEditing(i); setDraft(Object.assign({}, r)) } }, '编辑'),
                       onMoveRecord ? h('button', { key: 'u', className: 'pos-link', onClick: () => onMoveRecord(stock.name, i, -1) }, '↑') : null,
                       onMoveRecord ? h('button', { key: 'd', className: 'pos-link', onClick: () => onMoveRecord(stock.name, i, 1) }, '↓') : null,
-                      h('button', { key: 'x', className: 'pos-link danger', onClick: () => onDeleteRecord(stock.name, r) }, '删除'),
+                      h('button', { key: 'x', className: 'pos-link danger', onClick: () => onDeleteRecord(stock.name, r, i) }, '删除'),
                       h('button', {
                         key: 't',
                         className: 'pos-toggle' + (r.excluded ? ' on' : ''),
@@ -1085,7 +1305,7 @@ window.__ModuleLoader__.load({
               h('button', {
                 className: 'pos-link danger',
                 onClick: () => {
-                  onDeleteRecord(stock.name, stock.records[menu.index])
+                  onDeleteRecord(stock.name, stock.records[menu.index], menu.index)
                   setMenu(null)
                 }
               }, '删除')
@@ -1299,11 +1519,13 @@ window.__ModuleLoader__.load({
     /* -------------------------------------------------------- 导入弹窗 */
 
     function normSide(value) {
-      const v = String(value || '').trim().toLowerCase()
+      const raw = String(value || '').trim()
+      const v = raw.toLowerCase()
       if (v === '买入' || v === '买' || v === 'b' || v === 'buy') return '买入'
       if (v === '卖出' || v === '卖' || v === 's' || v === 'sell') return '卖出'
-      if (v === '分红' || v === '红利' || v === '股息' || v === '派息' || v === 'dividend') return '分红'
-      if (v === '红利税' || v === '分红税' || v === '扣税' || v === '税' || v === 'tax') return '红利税'
+      // 股息红利差异扣税 / 红利税 / 红利补税 / 扣税 → 红利税（增加成本）
+      if (/扣税|红利税|分红税|补税|差异税|所得税/.test(raw) || v === '税' || v === 'tax') return '红利税'
+      if (raw === '分红' || raw === '红利' || raw === '股息' || raw === '派息' || v === 'dividend' || /^股息红利/.test(raw)) return '分红'
       return ''
     }
 
@@ -1314,9 +1536,10 @@ window.__ModuleLoader__.load({
       price: ['价格', 'price', '成交价', '成交价格', '均价', '单价', '成交均价'],
       qty: ['数量', 'qty', '成交量', '成交数量', '股数', '成交股数', '买卖数量', '实际数量'],
       fee: ['费用', 'fee', '手续费', '佣金', '总费用', '税费', '手续费及佣金'],
-      name: ['股票', '名称', 'name', 'stock', '股票名称', '证券名称', '证券代码', '代码', '股东代码', '证券']
+      name: ['股票', '名称', 'name', 'stock', '股票名称', '证券名称', '证券代码', '代码', '股东代码', '证券'],
+      amount: ['金额', 'amount', '红利金额', '分红金额', '到账金额', '入账金额', '发生金额', '清算金额']
     }
-    const COLUMN_LABELS = { date: '日期', time: '时间', side: '方向', price: '价格', qty: '数量', fee: '费用', name: '股票' }
+    const COLUMN_LABELS = { date: '日期', time: '时间', side: '方向', price: '价格', qty: '数量', fee: '费用', name: '股票', amount: '金额' }
 
     function normHeader(value) {
       return String(value || '').toLowerCase().replace(/[\s()（）:：\-_/]/g, '')
@@ -1424,6 +1647,7 @@ window.__ModuleLoader__.load({
         mapping.price = 2
         mapping.qty = 3
         const widest = rows.reduce((max, r) => Math.max(max, r.length), 4)
+        if (widest === 7) { mapping.fee = 4; mapping.name = 5; mapping.amount = 6 }
         const used = new Set(Object.values(mapping))
         if (mapping.name === undefined && rows.length) {
           let best = -1
@@ -1489,9 +1713,12 @@ window.__ModuleLoader__.load({
         else if (dividend) {
           const priceNum = Number(price)
           const qtyNum = Number(get('qty'))
-          amount = priceNum > 0 && qtyNum > 0
-            ? Math.abs(priceNum * qtyNum)
-            : Math.abs(Number(fee) || priceNum || qtyNum || 0)
+          const listedAmount = Number(get('amount'))
+          amount = listedAmount > 0
+            ? Math.abs(listedAmount)
+            : (priceNum > 0 && qtyNum > 0
+              ? Math.abs(priceNum * qtyNum)
+              : Math.abs(Number(fee) || priceNum || qtyNum || 0))
           if (!(amount > 0)) invalid = '金额无效'
         }
         else if (!(Number(price) > 0)) invalid = '价格无效'
@@ -2064,6 +2291,8 @@ window.__ModuleLoader__.load({
     function EntryPanel(props) {
       const { stocks, state, seed, onClose, onImport, onPatch } = props
       const [text, setText] = useState('')
+      const textRef = useRef('')
+      textRef.current = text
       const [rows, setRows] = useState([])
       const [note, setNote] = useState('')
       const [error, setError] = useState('')
@@ -2080,6 +2309,10 @@ window.__ModuleLoader__.load({
       const configured = !!(vision.apiKey && vision.baseUrl && vision.model)
       const enabled = vision.enabled === true && props.netAllowed !== false
 
+      const timeKeyOf = (value) => {
+        const m = /^(\d{1,2}):(\d{2})(?::(\d{2}))?/.exec(String(value || '').trim())
+        return m ? m[1].padStart(2, '0') + ':' + m[2] + ':' + (m[3] || '00') : ''
+      }
       const applyTable = (table, useMapping) => {
         const mapping = useMapping || {}
         const known = new Set(stocks.map((s) => s.name))
@@ -2087,7 +2320,7 @@ window.__ModuleLoader__.load({
         stocks.forEach((s) => {
           const set = new Set()
           ;(s.records || []).forEach((r) => {
-            set.add([String(r.date), String(r.side), Number(r.price), Number(r.qty)].join('|'))
+            set.add([String(r.date), timeKeyOf(r.time), String(r.side), Number(r.price) || 0, Number(r.qty) || 0, Number(r.amount) || 0].join('|'))
           })
           existingKeys.set(s.name, set)
         })
@@ -2097,12 +2330,23 @@ window.__ModuleLoader__.load({
           if (last) return Object.assign({}, r, { name: last, inherited: true })
           return r
         })
+        const seenBatch = new Map()
         const parsed = filled.map((r) => {
           const base = r.name
             ? Object.assign({}, r, { auto: false, isNew: !known.has(r.name) && !r.inherited })
             : Object.assign({}, r, { auto: !!matchByPrice(stocks, r.price), isNew: false })
-          const key = [String(base.date), String(base.side), Number(base.price), Number(base.qty)].join('|')
-          const duplicate = !!(base.name && existingKeys.get(base.name) && existingKeys.get(base.name).has(key))
+          const key = [
+            String(base.date), timeKeyOf(base.time), String(base.side),
+            Number(base.price) || 0, Number(base.qty) || 0, Number(base.amount) || 0
+          ].join('|')
+          let duplicate = false
+          if (base.name) {
+            const exist = existingKeys.get(base.name)
+            let batchSet = seenBatch.get(base.name)
+            if (!batchSet) { batchSet = new Set(); seenBatch.set(base.name, batchSet) }
+            duplicate = !!(exist && exist.has(key)) || batchSet.has(key)
+            if (!duplicate) batchSet.add(key)
+          }
           return Object.assign({}, base, { duplicate })
         })
         const autoCount = parsed.filter((r) => r.auto).length
@@ -2117,7 +2361,7 @@ window.__ModuleLoader__.load({
           setNote('解析到 ' + parsed.length + ' 条'
             + (autoCount ? '，' + autoCount + ' 条没写股票名、已按价格匹配' : '')
             + (newCount ? '，' + newCount + ' 条是新股票（导入后自动新建，归入「未分组」）' : '')
-            + (dupCount ? '，' + dupCount + ' 条与已有记录重复（日期+方向+价格+数量一致），导入时会跳过' : '')
+            + (dupCount ? '，' + dupCount + ' 条重复（日期+时间+方向+价格/金额+数量完全一致，含同批次内重复），导入时会跳过' : '')
             + (invalidCount ? '，' + invalidCount + ' 条无法解析（见红色行，导入时会跳过）' : '')
             + '，请核对后再导入')
           if (allDup) setError('这一批和已有记录完全重复，可能是重复导入同一个文件，请确认后再操作。')
@@ -2203,34 +2447,61 @@ window.__ModuleLoader__.load({
         reader.readAsText(file, 'utf-8')
       })
 
-      const recognize = async (file) => {
+      const recognizeRows = async (file) => {
         if (!enabled) {
-          setError('截图识别需要联网：请先打开上面的「联网智能识别」开关' + (configured ? '' : '（默认用当前 Harness 模型，识别失败可在下方指定接口）'))
+          throw new Error('截图识别需要联网：请先打开上面的「联网智能识别」开关' + (configured ? '' : '（默认用当前 Harness 模型，识别失败可在下方指定接口）'))
+        }
+        const dataUrl = (await shrinkImage(file)) || (await fileToDataUrl(file))
+        const res = await fetch(API + '/recognize', {
+          method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ image: dataUrl })
+        })
+        const json = await res.json()
+        if (!json.ok) throw new Error(json.error || '识别失败')
+        return Array.isArray(json.rows) ? json.rows : []
+      }
+      const rowsToRaw = (list) => list.map((r) => {
+        const when = r.time ? ((r.date || today()) + ' ' + r.time) : (r.date || '')
+        return [when, r.side || '', r.price || '', r.qty || '', '', r.name || '', r.amount || ''].join(',')
+      }).join('\n')
+      const recognizeMany = async (files) => {
+        const images = files.filter(Boolean)
+        if (!images.length) return
+        if (!enabled) {
+          setError('截图识别需要联网：请先打开上面的「联网智能识别」开关')
           return
         }
         setBusy(true); setError('')
+        const chunks = []
+        const errs = []
+        let okCount = 0
         try {
-          const dataUrl = (await shrinkImage(file)) || (await fileToDataUrl(file))
-          const res = await fetch(API + '/recognize', {
-            method: 'POST', headers: { 'content-type': 'application/json' }, body: JSON.stringify({ image: dataUrl })
-          })
-          const json = await res.json()
-          if (!json.ok) throw new Error(json.error || '识别失败')
-          const list = Array.isArray(json.rows) ? json.rows : []
-          if (!list.length) { setNote('没有从图片里识别出成交记录，换一张更清晰的截图试试'); return }
-          const raw = list.map((r) => {
-            const when = r.time ? ((r.date || today()) + ' ' + r.time) : (r.date || '')
-            return [when, r.side || '', r.price || '', r.qty || '', '', r.name || ''].join(',')
-          }).join('\n')
-          setText(raw)
-          parse(raw)
-          setNote('图片识别出 ' + list.length + ' 行，已放进预览，请核对（识别可能有误差）')
-        } catch (err) {
-          setError(String(err.message || err))
+          for (let idx = 0; idx < images.length; idx++) {
+            if (images.length > 1) setNote('正在识别第 ' + (idx + 1) + ' / ' + images.length + ' 张…')
+            try {
+              const list = await recognizeRows(images[idx])
+              if (!list.length) { errs.push('第 ' + (idx + 1) + ' 张没有识别出记录'); continue }
+              chunks.push(rowsToRaw(list))
+              okCount++
+            } catch (err) {
+              errs.push('第 ' + (idx + 1) + ' 张：' + String(err.message || err))
+            }
+          }
+          const raw = chunks.join('\n')
+          if (!raw) {
+            setNote('都没有识别出成交记录。' + errs.join('；'))
+            return
+          }
+          const baseText = String(textRef.current || '').trim()
+          const combined = baseText ? baseText + '\n' + raw : raw
+          setText(combined)
+          parse(combined)
+          setNote('共 ' + images.length + ' 张图片：成功 ' + okCount + ' 张，已追加到预览（上方文本与下方行会一起重新解析）'
+            + (errs.length ? '（' + errs.join('；') + '）' : ''))
         } finally {
           setBusy(false)
         }
       }
+      const recognize = async (file) => recognizeMany([file])
 
       const readXlsx = async (file) => {
         setBusy(true); setError('')
@@ -2253,6 +2524,14 @@ window.__ModuleLoader__.load({
         }
       }
 
+      const ingestMany = async (files) => {
+        const arr = Array.from(files || []).filter(Boolean)
+        if (!arr.length) return
+        setError('')
+        const images = arr.filter((f) => String(f.type || '').startsWith('image/') || /\.(png|jpe?g|webp|bmp|gif)$/i.test(String(f.name || '')))
+        if (images.length) return recognizeMany(images)
+        return ingest(arr[0])
+      }
       const ingest = async (file) => {
         if (!file) return
         setError('')
@@ -2277,10 +2556,10 @@ window.__ModuleLoader__.load({
       useEffect(() => {
         const onPaste = (e) => {
           const items = Array.from((e.clipboardData && e.clipboardData.items) || [])
-          const img = items.find((i) => i.type && i.type.startsWith('image/'))
-          if (!img) return
+          const imgs = items.filter((i) => i.type && i.type.startsWith('image/')).map((i) => i.getAsFile()).filter(Boolean)
+          if (!imgs.length) return
           e.preventDefault()
-          ingest(img.getAsFile())
+          ingestMany(imgs)
         }
         window.addEventListener('paste', onPaste)
         return () => window.removeEventListener('paste', onPaste)
@@ -2288,6 +2567,39 @@ window.__ModuleLoader__.load({
 
       const setRow = (i, patch) => setRows((prev) => prev.map((r, idx) => (idx === i ? Object.assign({}, r, patch) : r)))
       const unmatched = rows.filter((r) => !r.invalid && !r.name).length
+      const [batchOnlyUnmatched, setBatchOnlyUnmatched] = useState(true)
+      const knownNames = new Set(stocks.map((s) => s.name))
+      const [newStock, setNewStock] = useState(null)
+      const [newStockName, setNewStockName] = useState('')
+      const applyBatchName = (name) => {
+        setRows((prev) => prev.map((r) => (
+          batchOnlyUnmatched && r.name ? r : Object.assign({}, r, { name, isNew: !knownNames.has(name), auto: false })
+        )))
+      }
+      const assignRow = (i, value) => {
+        if (value === '__new__' || value === '__new2__') {
+          setNewStock({ mode: 'row', index: i })
+          setNewStockName('')
+          return
+        }
+        setRow(i, { name: value, isNew: !knownNames.has(value), auto: false })
+      }
+      const batchAssign = (value) => {
+        if (value === '__new__' || value === '__new2__') {
+          setNewStock({ mode: 'batch' })
+          setNewStockName('')
+          return
+        }
+        applyBatchName(value)
+      }
+      const confirmNewStock = () => {
+        const name = newStockName.trim()
+        if (!name) return
+        if (newStock && newStock.mode === 'batch') applyBatchName(name)
+        else if (newStock) setRow(newStock.index, { name, isNew: !knownNames.has(name), auto: false })
+        setNewStock(null)
+        setNewStockName('')
+      }
 
       const [tab, setTab] = useState('input')
       const todayStr = today()
@@ -2346,12 +2658,12 @@ window.__ModuleLoader__.load({
           className: 'pos-drop' + (hot ? ' hot' : ''),
           onDragOver: (e) => { e.preventDefault(); setHot(true) },
           onDragLeave: () => setHot(false),
-          onDrop: (e) => { e.preventDefault(); setHot(false); ingest((e.dataTransfer.files || [])[0]) }
+          onDrop: (e) => { e.preventDefault(); setHot(false); ingestMany(Array.from(e.dataTransfer.files || [])) }
         },
           h('strong', null, '粘贴截图 / 拖入文件'),
           h('div', null, '按 Ctrl+V 粘贴截图，或把截图、CSV、Excel 拖到这里'),
           h('div', { style: { marginTop: 10 } },
-            h('input', { type: 'file', accept: 'image/*,.csv,.txt,.xlsx', onChange: (e) => ingest((e.target.files || [])[0]) })
+            h('input', { type: 'file', accept: 'image/*,.csv,.txt,.xlsx', multiple: true, onChange: (e) => ingestMany(Array.from(e.target.files || [])) })
           )
         ),
 
@@ -2406,7 +2718,7 @@ window.__ModuleLoader__.load({
                 }, '用模型识别列') : null
               ),
               h('div', { className: 'pos-fee-grid' },
-                ['date', 'time', 'side', 'price', 'qty', 'fee', 'name'].map((key) => h('div', { key, className: 'pos-fee-field' },
+                ['date', 'time', 'side', 'price', 'qty', 'fee', 'amount', 'name'].map((key) => h('div', { key, className: 'pos-fee-field' },
                   h('label', null, COLUMN_LABELS[key]),
                   h('select', {
                     className: 'pos-import-select', style: { maxWidth: '100%' },
@@ -2440,29 +2752,66 @@ window.__ModuleLoader__.load({
 
         error ? h('p', { className: 'pos-error' }, error) : null,
         note ? h('p', { className: 'pos-note' }, note) : null,
+        newStock ? h('div', { className: 'pos-quick', style: { display: 'flex', gap: 6, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+          h('span', { style: { fontSize: 12 } }, newStock.mode === 'batch' ? '新股票名称（应用到待处理行）' : '新股票名称'),
+          h('input', {
+            className: 'pos-input', autoFocus: true, placeholder: '如 三花智控', value: newStockName,
+            onChange: (e) => setNewStockName(e.target.value),
+            onKeyDown: (e) => { if (e.key === 'Enter') confirmNewStock(); if (e.key === 'Escape') setNewStock(null) }
+          }),
+          h('button', { className: 'pos-btn primary', onClick: confirmNewStock }, '确定'),
+          h('button', { className: 'pos-btn', onClick: () => setNewStock(null) }, '取消')
+        ) : null,
 
         rows.length === 1
           ? h('div', { className: 'pos-quick' },
               h('span', null, '单条：'),
-              h('select', { className: 'pos-import-select', value: rows[0].name, onChange: (e) => setRow(0, { name: e.target.value }) },
+              h('select', { className: 'pos-import-select', value: rows[0].name, onChange: (e) => assignRow(0, e.target.value) },
                 h('option', { value: '' }, '— 选股票 —'),
                 rows[0].isNew ? h('option', { key: '__new', value: rows[0].name }, '新建：' + rows[0].name) : null,
-                stocks.map((s) => h('option', { key: s.name, value: s.name }, s.name))
+                stocks.map((s) => h('option', { key: s.name, value: s.name }, s.name)),
+                h('option', { value: '__new2__' }, '＋ 新建股票…')
               ),
               h('input', { type: 'date', className: 'pos-cell-input', style: { width: 120 }, value: rows[0].date, onChange: (e) => setRow(0, { date: e.target.value }) }),
-              h('select', { className: 'pos-import-select', value: rows[0].side, onChange: (e) => setRow(0, { side: e.target.value }) },
+              h('select', { className: 'pos-import-select', value: rows[0].side, onChange: (e) => {
+                const side = e.target.value
+                if (side === '分红' || side === '红利税') {
+                  const hasAmount = rows[0].amount != null && rows[0].amount !== ''
+                  const p = Number(rows[0].price), q = Number(rows[0].qty)
+                  const auto = !hasAmount && p > 0 && q > 0 ? Math.round(p * q * 100) / 100 : ''
+                  setRow(0, auto !== '' ? { side, amount: auto } : { side })
+                } else {
+                  setRow(0, { side })
+                }
+              } },
                 h('option', { value: '买入' }, '买入'), h('option', { value: '卖出' }, '卖出'),
                 h('option', { value: '分红' }, '分红'), h('option', { value: '红利税' }, '红利税')),
-              h('input', { type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: rows[0].price, onChange: (e) => setRow(0, { price: e.target.value }) }),
-              h('span', null, '×'),
-              h('input', { type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: rows[0].qty, onChange: (e) => setRow(0, { qty: e.target.value }) }),
+              (rows[0].side === '分红' || rows[0].side === '红利税')
+                ? h('input', { type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 90 }, title: '分红 / 红利税金额（元）', value: rows[0].amount != null ? rows[0].amount : '', onChange: (e) => setRow(0, { amount: e.target.value }) })
+                : [
+                    h('input', { key: 'p', type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: rows[0].price, onChange: (e) => setRow(0, { price: e.target.value }) }),
+                    h('span', { key: 'x' }, '×'),
+                    h('input', { key: 'q', type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: rows[0].qty, onChange: (e) => setRow(0, { qty: e.target.value }) })
+                  ],
               h('button', { className: 'pos-btn primary', disabled: !rows[0].name || busy, onClick: () => onImport(rows) }, '直接入账')
             )
           : null,
 
         rows.length > 1
+          ? h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' } },
+              h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '批量设股票'),
+              h('select', { className: 'pos-import-select', value: '', onChange: (e) => { const v = e.target.value; if (v) batchAssign(v); e.target.value = '' } },
+                h('option', { value: '' }, '— 选择股票 —'),
+                stocks.map((s) => h('option', { key: s.name, value: s.name }, s.name)),
+                h('option', { value: '__new__' }, '＋ 新建股票…')),
+              h('label', { style: { fontSize: 12, display: 'inline-flex', alignItems: 'center', gap: 4 } },
+                h('input', { type: 'checkbox', checked: batchOnlyUnmatched, onChange: (e) => setBatchOnlyUnmatched(e.target.checked) }),
+                '只改未匹配的行'))
+          : null,
+
+        rows.length > 1
           ? h('table', { className: 'pos-import-table' },
-              h('thead', null, h('tr', null, ['日期', '方向', '价格', '数量', '费用', '匹配股票', ''].map((t, i) => h('th', { key: i }, t)))),
+              h('thead', null, h('tr', null, ['日期', '方向', '价格/金额', '数量', '费用', '匹配股票', ''].map((t, i) => h('th', { key: i }, t)))),
               h('tbody', null, (() => {
                 const blocks = []
                 rows.forEach((r, index) => {
@@ -2489,31 +2838,51 @@ window.__ModuleLoader__.load({
                 })),
                 h('td', null, h('select', {
                   className: 'pos-import-select', value: r.side,
-                  onChange: (e) => setRow(i, { side: e.target.value })
+                  onChange: (e) => {
+                    const side = e.target.value
+                    if (side === '分红' || side === '红利税') {
+                      const hasAmount = r.amount != null && r.amount !== ''
+                      const p = Number(r.price), q = Number(r.qty)
+                      const auto = !hasAmount && p > 0 && q > 0 ? Math.round(p * q * 100) / 100 : ''
+                      setRow(i, auto !== '' ? { side, amount: auto } : { side })
+                    } else {
+                      setRow(i, { side })
+                    }
+                  }
                 },
                   h('option', { value: '买入' }, '买入'),
                   h('option', { value: '卖出' }, '卖出'),
                   h('option', { value: '分红' }, '分红'),
                   h('option', { value: '红利税' }, '红利税')
                 )),
-                h('td', null, h('input', {
-                  type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: r.price,
-                  onChange: (e) => setRow(i, { price: e.target.value })
-                })),
-                h('td', null, h('input', {
-                  type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: r.qty,
-                  onChange: (e) => setRow(i, { qty: e.target.value })
-                })),
+                h('td', null, (r.side === '分红' || r.side === '红利税')
+                  ? h('input', {
+                      type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 90 },
+                      title: '分红 / 红利税金额（元）',
+                      value: r.amount != null ? r.amount : '',
+                      onChange: (e) => setRow(i, { amount: e.target.value })
+                    })
+                  : h('input', {
+                      type: 'number', step: '0.01', className: 'pos-cell-input', style: { width: 80 }, value: r.price,
+                      onChange: (e) => setRow(i, { price: e.target.value })
+                    })),
+                h('td', null, (r.side === '分红' || r.side === '红利税')
+                  ? h('span', { className: 'pos-muted' }, '—')
+                  : h('input', {
+                      type: 'number', step: '1', className: 'pos-cell-input', style: { width: 80 }, value: r.qty,
+                      onChange: (e) => setRow(i, { qty: e.target.value })
+                    })),
                 h('td', null, r.fee || '—'),
                 h('td', null,
                   r.auto ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#fff7e6', borderColor: '#f3d19e', color: '#b45309' } }, '按价格匹配') : null,
                   r.isNew ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#eef4ff', borderColor: '#c7d2fe', color: '#2457d6' } }, '新建') : null,
                   r.duplicate ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#fef3f2', borderColor: '#fecdca', color: '#b42318' } }, '重复，跳过') : null,
                   r.invalid ? h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10, marginRight: 4, background: '#fef3f2', borderColor: '#fecdca', color: '#b42318' } }, r.invalid) : null,
-                  h('select', { className: 'pos-import-select', value: r.name, onChange: (e) => setRow(i, { name: e.target.value }) },
+                  h('select', { className: 'pos-import-select', value: r.name, onChange: (e) => assignRow(i, e.target.value) },
                     h('option', { value: '' }, '— 请选择 —'),
                     r.isNew ? h('option', { key: '__new', value: r.name }, '新建：' + r.name) : null,
-                    stocks.map((s) => h('option', { key: s.name, value: s.name }, s.name))
+                    stocks.map((s) => h('option', { key: s.name, value: s.name }, s.name)),
+                    h('option', { value: '__new2__' }, '＋ 新建股票…')
                   )),
                 h('td', null, h('button', { className: 'pos-link danger', onClick: () => setRows((prev) => prev.filter((_, idx) => idx !== i)) }, '删除'))
               )))
@@ -2785,6 +3154,1032 @@ window.__ModuleLoader__.load({
       )
     }
 
+    function DivNumField(props) {
+      const [text, setText] = useState(props.text)
+      useEffect(() => { setText(props.text) }, [props.text])
+      return h('input', {
+        className: 'pos-div-plan-input' + (props.manual ? ' manual' : ''),
+        type: 'number',
+        step: props.step || '1',
+        min: props.allowNegative ? undefined : '0',
+        value: text,
+        title: props.title || '',
+        onChange: (e) => setText(e.target.value),
+        onBlur: (e) => {
+          const raw = e.target.value
+          setText(props.text)
+          props.onCommit(raw)
+        },
+        onKeyDown: (e) => { if (e.key === 'Enter') e.target.blur() }
+      })
+    }
+
+    function DividendPage(props) {
+      const [data, setData] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [form, setForm] = useState({ name: '', date: localToday(), side: '买入', price: '', qty: '', fee: '' })
+      const [range, setRange] = useState({ start: '', end: '' })
+      const [collapsed, setCollapsed] = useState({})
+      const [hideZero, setHideZero] = useState(false)
+      const [waveDialog, setWaveDialog] = useState(null)
+      const [selectedUnassigned, setSelectedUnassigned] = useState({})
+      const [openWaveDetails, setOpenWaveDetails] = useState({})
+      const [deleteDialog, setDeleteDialog] = useState(null)
+      const [collapsedSections, setCollapsedSections] = useState({})
+      const actChain = useRef(Promise.resolve())
+      const formAnchorRef = useRef(null)
+      const formNameRef = useRef(null)
+
+      const load = () => {
+        fetch(API + '/state', { cache: 'no-store' })
+          .then((res) => res.json())
+          .then((json) => {
+            if (!json.ok) throw new Error(json.error || '读取失败')
+            setData(json)
+            if (json.state && json.state.dividend) {
+              setRange({ start: String(json.state.dividend.yearStart), end: String(json.state.dividend.yearEnd) })
+            }
+            setError('')
+          })
+          .catch((err) => setError(String(err.message || err)))
+      }
+
+      useEffect(() => { load() }, [])
+
+      useEffect(() => {
+        const onState = (event) => {
+          if (!event || !event.detail) return
+          setData((prev) => (prev ? Object.assign({}, prev, { state: event.detail }) : prev))
+          setSelectedUnassigned({})
+        }
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener(STATE_EVENT, onState)
+        return () => {
+          if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener(STATE_EVENT, onState)
+        }
+      }, [])
+
+      const state = data && data.state
+      useEffect(() => {
+        if (!state || !state.dividend) return
+        setRange((prev) => (prev.start === '' && prev.end === ''
+          ? { start: String(state.dividend.yearStart), end: String(state.dividend.yearEnd) }
+          : prev))
+      }, [state])
+
+      const act = (type, payload) => {
+        const task = async () => {
+          setBusy(true)
+          setError('')
+          try {
+            const res = await fetch(API + '/action', {
+              method: 'POST',
+              headers: { 'content-type': 'application/json' },
+              body: JSON.stringify({ type, payload })
+            })
+            const json = await res.json()
+            if (!json.ok) throw new Error(json.error || '操作失败')
+            setData((prev) => (prev ? Object.assign({}, prev, { state: json.state }) : prev))
+            broadcastState(json.state)
+            return json
+          } catch (err) {
+            setError(String(err.message || err))
+          } finally {
+            setBusy(false)
+          }
+        }
+        const run = actChain.current.then(task, task)
+        actChain.current = run.then(() => undefined, () => undefined)
+        return run
+      }
+
+      if (error && !data) {
+        return h('div', { className: 'pos-root' }, h('style', null, CSS),
+          h('div', { className: 'pos-empty' }, h('p', null, '读取失败：' + error), h('button', { className: 'pos-btn', onClick: load }, '重试')))
+      }
+      if (!data || !state) {
+        return h('div', { className: 'pos-root' }, h('style', null, CSS), h('div', { className: 'pos-empty' }, '加载中…'))
+      }
+
+      const rule = (state.feeRules || []).find((r) => r.id === state.activeFeeRule) || (state.feeRules || [])[0] || DEFAULT_RULE
+      const groupOrder = state.groupOrder || []
+      const isDividendHidden = (s) => Boolean(s.dividend && s.dividend.hidden === true)
+      const stocks = state.stocks
+        .filter((s) => !s.archived && !isDividendHidden(s))
+        .slice()
+        .sort((a, b) => {
+          const ga = a.group || '未分组'
+          const gb = b.group || '未分组'
+          const ia = ga === '未分组' ? 9999 : groupOrder.indexOf(ga)
+          const ib = gb === '未分组' ? 9999 : groupOrder.indexOf(gb)
+          const oa = ia < 0 ? 9999 : ia
+          const ob = ib < 0 ? 9999 : ib
+          return (oa - ob) || ((Number(a.order) || 0) - (Number(b.order) || 0)) || String(a.name).localeCompare(String(b.name))
+        })
+      const hiddenStocks = state.stocks.filter((s) => !s.archived && isDividendHidden(s))
+
+      const divSettings = state.dividend || { yearStart: 2025, yearEnd: 2033 }
+      let yearStart = Number(divSettings.yearStart) || 2025
+      let yearEnd = Number(divSettings.yearEnd) || 2033
+      if (yearStart > yearEnd) {
+        const temp = yearStart
+        yearStart = yearEnd
+        yearEnd = temp
+      }
+      const years = []
+      for (let y = yearStart; y <= yearEnd && years.length < 60; y++) years.push(y)
+
+      const waveResults = {}
+      const waveYears = {}
+      for (const stock of stocks) {
+        const waves = computeWaves(stock, rule)
+        waveResults[stock.name] = waves
+        const map = {}
+        for (const wave of waves) {
+          if (!wave.closed || !wave.year) continue
+          map[wave.year] = (map[wave.year] || 0) + wave.floatQty
+        }
+        waveYears[stock.name] = map
+      }
+
+      const rows = stocks.map((stock) => {
+        const plan = (stock.dividend && stock.dividend.plan) || {}
+        const per10 = Math.max(0, Number(stock.dividend && stock.dividend.per10) || 0)
+        const autoMap = waveYears[stock.name] || {}
+        const cells = {}
+        let total = 0
+        for (const y of years) {
+          const key = String(y)
+          const manual = Object.prototype.hasOwnProperty.call(plan, key)
+          const auto = autoMap[y] || 0
+          const value = manual ? (Number(plan[key]) || 0) : auto
+          cells[y] = { manual, auto, value }
+          total += value
+        }
+        const waves = waveResults[stock.name] || []
+        const hasData = per10 > 0 || Math.abs(total) > 1e-9 || Object.keys(plan).length > 0 || waves.length > 0
+        return { stock, cells, total, per10, income: total * per10 / 10, hasData }
+      })
+      const shownRows = hideZero ? rows.filter((r) => r.hasData) : rows
+      const totalIncome = rows.reduce((sum, r) => sum + r.income, 0)
+      const totalFloat = rows.reduce((sum, r) => sum + r.total, 0)
+      const yearTotals = {}
+      for (const y of years) yearTotals[y] = rows.reduce((sum, r) => sum + r.cells[y].value, 0)
+
+      const annualAll = stocks.map((stock) => {
+        const per10 = Math.max(0, Number(stock.dividend && stock.dividend.per10) || 0)
+        const totals = dividendYearTotals(stock)
+        const manualMap = (stock.dividend && stock.dividend.annual) || {}
+        const cells = {}
+        for (const y of years) {
+          const manual = manualMap[String(y)] || {}
+          const interestManual = Object.prototype.hasOwnProperty.call(manual, 'interest')
+          const taxManual = Object.prototype.hasOwnProperty.call(manual, 'tax')
+          const autoInterest = (totals[y] && totals[y].dividend) || 0
+          const autoTax = (totals[y] && totals[y].tax) || 0
+          cells[y] = {
+            interest: interestManual ? (Number(manual.interest) || 0) : autoInterest,
+            tax: taxManual ? (Number(manual.tax) || 0) : autoTax,
+            autoInterest,
+            autoTax,
+            interestManual,
+            taxManual
+          }
+        }
+        const hasRecords = years.some((y) => cells[y].autoInterest > 0 || cells[y].autoTax > 0)
+        const hasManual = years.some((y) => cells[y].interestManual || cells[y].taxManual)
+        const hasShares = per10 > 0 && years.some((y) => yearEndQty(stock, y) > 0)
+        return { stock, cells, active: hasRecords || hasManual || hasShares }
+      })
+      const annual = annualAll.filter((a) => a.active)
+
+      const selectedStock = state.stocks.find((s) => s.name === form.name.trim())
+      const selectedDiv = selectedStock && selectedStock.dividend ? selectedStock.dividend : {}
+      const selectedOpen = (selectedDiv.waves || []).filter((w) => w.status !== 'closed').slice(-1)[0]
+      const tradeDate = form.date || localToday()
+      const canJoin = selectedOpen && (!selectedOpen.startDate || tradeDate >= selectedOpen.startDate)
+      const selectedUnassignedCount = selectedStock
+        ? dividendTradesOf(selectedStock).filter((r) => !r.waveId).length
+        : 0
+
+      const applyRange = async () => {
+        const a = Math.round(Number(range.start))
+        const b = Math.round(Number(range.end))
+        if (!Number.isFinite(a) || !Number.isFinite(b) || a < 2000 || b > 2100 || a > b) {
+          setError('年份范围不对：2000–2100，并且开始不能大于结束')
+          return
+        }
+        const res = await act('setDividendRange', { yearStart: a, yearEnd: b })
+        if (res && res.state && res.state.dividend) {
+          setRange({ start: String(res.state.dividend.yearStart), end: String(res.state.dividend.yearEnd) })
+        }
+      }
+
+      const addTrade = async () => {
+        const name = form.name.trim()
+        if (!name) return
+        if (selectedStock && selectedStock.archived) {
+          setError('这只股票已归档，请先到持仓成本台取消归档再记。')
+          return
+        }
+        if (selectedStock && isDividendHidden(selectedStock)) {
+          setError('这只股票已从分红账本移除，先在下方恢复再记。')
+          return
+        }
+        if (!(Number(form.price) > 0) || !(Number(form.qty) > 0)) {
+          setError('价格和数量要大于 0')
+          return
+        }
+        const date = tradeDate
+        if (form.side === '卖出') {
+          const held = selectedStock ? heldQtyOn(selectedStock, date) : 0
+          if (Number(form.qty) > held + 1e-9) {
+            setError('卖出数量超过该股截至 ' + date + ' 的累计持股（' + fmtQty(held) + ' 股）')
+            return
+          }
+        }
+        if (form.side === '卖出' && canJoin) {
+          const openResult = (waveResults[name] || []).find((w) => w.id === selectedOpen.id)
+          if (openResult && Number(form.qty) > openResult.remainingQty + 1e-9) {
+            setError('当前轮次可卖 ' + fmtQty(Math.max(0, openResult.remainingQty)) +
+              ' 股，不足；先把对应的历史买入归入本轮，或结束本轮后新开一轮。')
+            return
+          }
+        }
+        const time = date === localToday() ? new Date().toTimeString().slice(0, 8) : ''
+        const payload = { name, date, time, side: form.side, price: Number(form.price), qty: Number(form.qty) }
+        if (form.fee !== '') payload.feeOverride = form.fee
+        if (canJoin) payload.waveId = selectedOpen.id
+        const res = await act('addTrade', payload)
+        if (res) {
+          setCollapsed((prev) => Object.assign({}, prev, { [name]: false }))
+          setForm((prev) => Object.assign({}, prev, { price: '', qty: '', fee: '' }))
+          setSelectedUnassigned({})
+        }
+      }
+
+      const focusTradeForm = (name) => {
+        if (name) setForm((prev) => Object.assign({}, prev, { name }))
+        if (formAnchorRef.current && formAnchorRef.current.scrollIntoView) {
+          formAnchorRef.current.scrollIntoView({ behavior: 'smooth', block: 'center' })
+        }
+        if (formNameRef.current && formNameRef.current.focus) formNameRef.current.focus()
+      }
+
+      const addWave = (name) => {
+        setError('')
+        let boundary = ''
+        for (const wave of waveResults[name] || []) {
+          const b = wave.closed ? (wave.endDate || wave.startDate) : wave.startDate
+          if (b && b > boundary) boundary = b
+        }
+        setWaveDialog({ kind: 'add', name, date: boundary && localToday() < boundary ? boundary : localToday(), minDate: boundary })
+      }
+      const closeWave = (name, id) => {
+        const wave = (waveResults[name] || []).find((w) => w.id === id)
+        if (!wave) return
+        const lastRecord = wave.records.length ? wave.records[wave.records.length - 1] : null
+        const startDate = wave.startDate || ''
+        const lastDate = (lastRecord && lastRecord.date) || ''
+        const minDate = startDate && lastDate ? (startDate > lastDate ? startDate : lastDate) : (startDate || lastDate)
+        let date = lastDate || localToday()
+        if (minDate && date < minDate) date = minDate
+        setError('')
+        setWaveDialog({ kind: 'close', name, id, date, minDate, wave })
+      }
+      const reopenWave = async (name, id) => { await act('reopenWave', { name, id }) }
+      const deleteWave = async (name, id) => {
+        if (!window.confirm('删除这一轮？成交记录会保留，只是不再归到这一轮。')) return
+        await act('deleteWave', { name, id })
+      }
+      const renameWave = (name, id, label) => {
+        setError('')
+        setWaveDialog({ kind: 'rename', name, id, label: label || '' })
+      }
+      const submitWaveDialog = async () => {
+        const dialog = waveDialog
+        if (!dialog) return
+        if (dialog.kind === 'add') {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dialog.date || ''))) {
+            setError('开始日期格式应为 YYYY-MM-DD')
+            return
+          }
+          if (dialog.minDate && dialog.date < dialog.minDate) {
+            setError('开始日期不能早于上一轮的结束日期')
+            return
+          }
+          const res = await act('addWave', { name: dialog.name, date: dialog.date })
+          if (res) {
+            setCollapsed((prev) => Object.assign({}, prev, { [dialog.name]: false }))
+            setWaveDialog(null)
+            focusTradeForm(dialog.name)
+          }
+          return
+        }
+        if (dialog.kind === 'close') {
+          if (!/^\d{4}-\d{2}-\d{2}$/.test(String(dialog.date || ''))) {
+            setError('结束日期格式应为 YYYY-MM-DD')
+            return
+          }
+          if (dialog.minDate && dialog.date < dialog.minDate) {
+            setError('结束日期不能早于开始日期或这一轮最后一笔成交日期')
+            return
+          }
+          const res = await act('closeWave', { name: dialog.name, id: dialog.id, date: dialog.date })
+          if (res) setWaveDialog(null)
+          return
+        }
+        if (dialog.kind === 'rename') {
+          const label = String(dialog.label || '').trim()
+          if (!label) {
+            setError('轮次名称不能为空')
+            return
+          }
+          const res = await act('renameWave', { name: dialog.name, id: dialog.id, label })
+          if (res) setWaveDialog(null)
+        }
+      }
+      const unassignWaveRow = async (name, index) => {
+        if (index === undefined || index < 0) return
+        await act('unassignRecords', { name, indexes: [index] })
+      }
+      const claimUnassigned = async (name) => {
+        const stock = stocks.find((s) => s.name === name)
+        if (!stock) return
+        const list = dividendTradesOf(stock).filter((r) => !r.waveId)
+        if (!list.length) return
+        const dates = list.map((r) => r.date).filter(Boolean).sort()
+        const rangeText = dates.length ? '（' + dates[0] + ' ~ ' + dates[dates.length - 1] + '）' : ''
+        const hasOpen = (waveResults[name] || []).some((w) => !w.closed)
+        if (!window.confirm('把这 ' + list.length + ' 笔买卖' + rangeText + '归入' + (hasOpen ? '本轮' : '新一轮') + '？')) return
+        const res = await act('claimUnassignedRecords', { name })
+        if (res) setSelectedUnassigned((prev) => Object.assign({}, prev, { [name]: [] }))
+      }
+      const toggleUnassigned = (name, index) => {
+        setSelectedUnassigned((prev) => {
+          const list = prev[name] || []
+          const next = list.includes(index) ? list.filter((i) => i !== index) : list.concat([index])
+          return Object.assign({}, prev, { [name]: next })
+        })
+      }
+      const setUnassignedSelection = (name, indexes, selected) => {
+        setSelectedUnassigned((prev) => {
+          const set = new Set(prev[name] || [])
+          for (const index of indexes) {
+            if (selected) set.add(index)
+            else set.delete(index)
+          }
+          return Object.assign({}, prev, { [name]: Array.from(set) })
+        })
+      }
+      const assignSelectedUnassigned = async (name, openWave) => {
+        const indexes = selectedUnassigned[name] || []
+        if (!indexes.length) return
+        const payload = { name, indexes }
+        if (openWave) payload.waveId = openWave.id
+        const res = await act('assignRecordsToWave', payload)
+        if (res) setSelectedUnassigned((prev) => Object.assign({}, prev, { [name]: [] }))
+      }
+
+      const commitPer10 = async (stock, value, current) => {
+        const text = String(value == null ? '' : value).trim()
+        const n = text === '' ? 0 : Number(text)
+        if (!Number.isFinite(n) || n < 0) {
+          setError('每 10 股预计分红要填非负数字')
+          return
+        }
+        if (Math.abs(n - Number(current)) < 1e-9) return
+        await act('setDividendPer10', { name: stock.name, per10: n })
+      }
+
+      const commitPlan = async (stock, year, value, current, manual) => {
+        const text = String(value == null ? '' : value).trim()
+        if (text === '') {
+          if (manual) await act('setDividendPlan', { name: stock.name, year, value: '' })
+          return
+        }
+        const n = Number(text)
+        if (!Number.isFinite(n) || n < 0) {
+          setError('浮盈股数要填非负数字')
+          return
+        }
+        const auto = ((waveYears[stock.name] || {})[year]) || 0
+        if (manual && Math.abs(n - Number(current)) < 1e-9) return
+        if (!manual && Math.abs(n - auto) < 1e-9) return
+        if (Math.abs(n - auto) < 1e-9) {
+          if (manual) await act('setDividendPlan', { name: stock.name, year, value: '' })
+          return
+        }
+        await act('setDividendPlan', { name: stock.name, year, value: n })
+      }
+
+      const commitAnnual = async (stock, year, field, value, cell) => {
+        const text = String(value == null ? '' : value).trim()
+        const manual = field === 'interest' ? cell.interestManual : cell.taxManual
+        const current = field === 'interest' ? cell.interest : cell.tax
+        const auto = field === 'interest' ? cell.autoInterest : cell.autoTax
+        if (text === '') {
+          if (manual) await act('setDividendAnnual', { name: stock.name, year, field, value: '' })
+          return
+        }
+        const parsed = Number(text)
+        if (!Number.isFinite(parsed)) {
+          setError('分红和红利税金额要填数字')
+          return
+        }
+        const n = Math.abs(parsed)
+        if (manual && Math.abs(n - current) < 1e-9) return
+        if (Math.abs(n - auto) < 1e-9) {
+          if (manual) await act('setDividendAnnual', { name: stock.name, year, field, value: '' })
+          return
+        }
+        await act('setDividendAnnual', { name: stock.name, year, field, value: n })
+      }
+
+      const toggleSection = (key) => {
+        setCollapsedSections((prev) => Object.assign({}, prev, { [key]: !prev[key] }))
+      }
+      const removeFromDividend = async (name) => {
+        const res = await act('setDividendHidden', { name, hidden: true })
+        if (!res) return
+        setDeleteDialog(null)
+        setForm((prev) => (prev.name.trim() === name ? Object.assign({}, prev, { name: '' }) : prev))
+        if (waveDialog && waveDialog.name === name) setWaveDialog(null)
+        setSelectedUnassigned((prev) => {
+          const next = Object.assign({}, prev)
+          delete next[name]
+          return next
+        })
+      }
+      const restoreDividendStock = async (name) => {
+        await act('setDividendHidden', { name, hidden: false })
+      }
+      const deleteStockEverywhere = async (name) => {
+        const res = await act('deleteStock', { name })
+        if (!res) return
+        setDeleteDialog(null)
+        setForm((prev) => (prev.name.trim() === name ? Object.assign({}, prev, { name: '' }) : prev))
+        if (waveDialog && waveDialog.name === name) setWaveDialog(null)
+        setSelectedUnassigned((prev) => {
+          const next = Object.assign({}, prev)
+          delete next[name]
+          return next
+        })
+      }
+
+      const waveCard = (stock, wave) => {
+        const expanded = openWaveDetails[wave.id] === true
+        return h('div', { key: wave.id, className: 'pos-div-wave' },
+          h('div', { className: 'pos-div-wave-head' },
+            h('div', { className: 'pos-div-stock-title', style: { flexWrap: 'wrap', rowGap: 4 } },
+              h('strong', null, wave.label),
+              h('span', { className: 'pos-chip ' + (wave.closed ? '' : 'ok'), style: { height: 20, fontSize: 10 } }, wave.closed ? '已结束' : '进行中'),
+              h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+                wave.closed
+                  ? (wave.endDate ? '结束 ' + wave.endDate : '已结束') + (wave.year
+                      ? ' · 计入 ' + wave.year + ' 年浮盈' +
+                        (stock.dividend && stock.dividend.plan && Object.prototype.hasOwnProperty.call(stock.dividend.plan, String(wave.year))
+                          ? '（该年已手填）'
+                          : '')
+                      : '')
+                  : '开始 ' + (wave.startDate || '—')),
+              h('span', { style: { fontSize: 12 }, title: '本轮买入 − 卖出' },
+                '本次股数 ', h('b', null, fmtQty(wave.buyQty - wave.sellQty))),
+              h('span', { style: wave.oversold ? { color: '#b42318', fontSize: 12 } : { fontSize: 12 } },
+                '剩余股数 ', h('b', null, fmtQty(wave.remainingQty)), wave.oversold ? '（卖出超过买入）' : ''),
+              h('span', { style: { fontSize: 12 } }, wave.remainingQty <= 1e-9 && wave.unrecovered > 1e-9 ? '本轮亏损（不结转） ' : '未回本金额 ', h('b', null, money(wave.unrecovered))),
+              h('span', { style: { fontSize: 12 } }, '现金盈利 ', h('b', null, money(wave.cashProfit))),
+              h('span', { style: { fontSize: 12 } }, '买入成本 ', h('b', null, money(wave.totalBuyCost))),
+              h('span', { style: { fontSize: 12 } }, '卖出回款 ', h('b', null, money(wave.sellProceeds)))
+            ),
+            h('div', { className: 'pos-div-wave-actions' },
+              h('button', {
+                className: 'pos-link',
+                title: '是 = 本轮和期初结转的现金盈亏合并计算；否 = 本轮单独算盈亏，期初结转留到后续',
+                onClick: () => act('setWaveOffset', { name: stock.name, id: wave.id, on: wave.offsetOpening === false })
+              }, '盈亏抵扣：' + (wave.offsetOpening !== false ? '是' : '否')),
+              wave.records.length
+                ? h('button', {
+                    className: 'pos-link',
+                    onClick: () => setOpenWaveDetails((prev) => Object.assign({}, prev, { [wave.id]: !prev[wave.id] }))
+                  }, expanded ? '收起明细' : '成交明细 ' + wave.records.length + ' 笔')
+                : null,
+              wave.closed
+                ? h('button', { className: 'pos-link', onClick: () => reopenWave(stock.name, wave.id) }, '重新打开')
+                : h('button', { className: 'pos-link', onClick: () => closeWave(stock.name, wave.id) }, '结束本轮'),
+              h('button', { className: 'pos-link', onClick: () => renameWave(stock.name, wave.id, wave.label) }, '改名'),
+              h('button', { className: 'pos-link danger', onClick: () => deleteWave(stock.name, wave.id) }, '删除')
+            )
+          ),
+          wave.records.length
+            ? (expanded
+                ? h('div', { className: 'pos-table-wrap', style: { marginTop: 8 } },
+                    (wave.openingQty || wave.openingCost || wave.openingProfit)
+                      ? h('div', { className: 'pos-div-opening' },
+                          '期初结转 ' + fmtQty(wave.openingQty) + ' 股 / ' +
+                          (wave.openingProfit > 0 ? '现金盈利 ' + money(wave.openingProfit) : '未回本成本 ' + money(wave.openingCost)))
+                      : null,
+                    h('table', { className: 'pos-list' },
+                      h('thead', null, h('tr', null,
+                        h('th', null, '日期'), h('th', null, '方向'), h('th', null, '价格'),
+                        h('th', null, '数量'), h('th', null, '费用'), h('th', null, '净额'), h('th', null, '操作')
+                      )),
+                      h('tbody', null, wave.records.map((r, idx) => h('tr', { key: idx },
+                        h('td', null, r.date + (r.time ? ' ' + r.time : '')),
+                        h('td', null, h('span', { className: 'pos-side ' + (r.side === '买入' ? 'buy' : 'sell') }, r.side)),
+                        h('td', null, fmtPrice(r.price)),
+                        h('td', null, fmtQty(r.qty)),
+                        h('td', null, fmtAmount(r.fee)),
+                        h('td', null, fmtAmount(r.net)),
+                        h('td', null, h('button', { className: 'pos-link danger', onClick: () => unassignWaveRow(stock.name, r._index) }, '移出本轮'))
+                      )))
+                    )
+                  )
+                : null)
+            : h('div', { className: 'pos-muted', style: { fontSize: 12, padding: '4px 0' } }, '这一轮还没有买入/卖出记录。'),
+          (wave.remainingQty <= 1e-9 && wave.unrecovered > 1e-9 && !wave.oversold)
+            ? h('p', { className: 'pos-div-hint' }, '本轮已经清仓，上面的是本轮亏损，不再结转到下一轮。')
+            : null,
+          wave.oversold
+            ? h('p', { className: 'pos-div-hint', style: { color: '#b42318' } }, '这一轮卖出数量超过了可用股数，请检查成交记录。')
+            : null,
+          wave.closed
+            ? null
+            : h('p', { className: 'pos-div-hint' }, '进行中的结果会跟着新成交变化；点「结束本轮」后才计入年度浮盈。')
+        )
+      }
+
+      const stocksSection = stocks.map((stock) => {
+        const waves = waveResults[stock.name] || []
+        const openWave = waves.filter((w) => !w.closed).slice(-1)[0]
+        const latestWave = waves.length ? waves[waves.length - 1] : null
+        const unassigned = dividendTradesOf(stock).filter((r) => !r.waveId)
+        const selectedList = selectedUnassigned[stock.name] || []
+        const unassignedItems = unassigned.map((r) => ({ r, index: stock.records.indexOf(r) }))
+        const unassignedYears = {}
+        for (const item of unassignedItems) {
+          const year = (item.r.date || '').slice(0, 4) || '未填日期'
+          if (!unassignedYears[year]) unassignedYears[year] = []
+          unassignedYears[year].push(item)
+        }
+        const allUnassignedIndexes = unassignedItems.map((it) => it.index)
+        const isCollapsed = Object.prototype.hasOwnProperty.call(collapsed, stock.name)
+          ? collapsed[stock.name] === true
+          : !(waves.length > 0)
+        return h('div', { key: stock.name, className: 'pos-div-stock' },
+          h('div', { className: 'pos-div-stock-head' },
+            h('div', { className: 'pos-div-stock-title' },
+              h('strong', null, stock.name),
+              stock.code ? h('span', { className: 'pos-muted' }, stock.code) : null,
+              h('span', { className: 'pos-muted' }, '· ' + (stock.group || '未分组')),
+              h('span', { className: 'pos-muted' }, '· 轮次 ' + waves.length + (unassigned.length ? ' · 未分轮次 ' + unassigned.length + ' 笔' : '')),
+              latestWave
+                ? h('span', {
+                    title: '最新一轮：' + latestWave.label,
+                    style: { display: 'inline-flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', padding: '2px 8px', borderRadius: 6, background: '#f8fafc' }
+                  },
+                    h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '最新一轮'),
+                    h('span', { style: { fontSize: 12 }, title: '本轮买入 − 卖出' },
+                      '本次股数 ', h('b', null, fmtQty(latestWave.buyQty - latestWave.sellQty))),
+                    h('span', { style: latestWave.oversold ? { color: '#b42318', fontSize: 12 } : { fontSize: 12 } },
+                      '剩余股数 ', h('b', null, fmtQty(latestWave.remainingQty))),
+                    h('span', { style: { fontSize: 12 } }, '未回本金额 ', h('b', null, money(latestWave.unrecovered))),
+                    h('span', { style: { fontSize: 12 } }, '现金盈利 ', h('b', null, money(latestWave.cashProfit)))
+                  )
+                : null
+            ),
+            h('div', { className: 'pos-div-actions' },
+              h('button', { className: 'pos-mini', onClick: () => focusTradeForm(stock.name) }, '记一笔'),
+              h('button', {
+                className: 'pos-mini',
+                disabled: busy || Boolean(openWave),
+                title: openWave ? '这只股票有一轮在进行中，先结束当前轮次' : '开一轮新的买卖',
+                onClick: () => addWave(stock.name)
+              }, '＋ 开一轮'),
+              h('button', {
+                className: 'pos-mini',
+                onClick: () => setCollapsed((prev) => Object.assign({}, prev, { [stock.name]: !isCollapsed }))
+              }, isCollapsed ? '展开' : '收起'),
+              h('button', {
+                className: 'pos-mini',
+                style: { color: '#b42318', borderColor: '#fecdca' },
+                disabled: busy,
+                onClick: () => setDeleteDialog(stock.name)
+              }, '删除')
+            )
+          ),
+          isCollapsed
+            ? null
+            : h('div', { className: 'pos-div-stock-body' },
+                unassigned.length
+                  ? h('div', { className: 'pos-div-unassigned' },
+                      h('span', null, '有 ' + unassigned.length + ' 笔买卖还没归入轮次'),
+                      h('button', { className: 'pos-mini', disabled: busy, onClick: () => claimUnassigned(stock.name) },
+                        openWave ? '全部归入本轮' : '全部建成一轮'),
+                      h('details', null,
+                        h('summary', { style: { cursor: 'pointer', fontSize: 11 } }, '查看未分轮次成交（可勾选后只归入一部分）'),
+                        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 6, flexWrap: 'wrap' } },
+                          h('button', {
+                            className: 'pos-link', style: { fontSize: 11 },
+                            onClick: () => setUnassignedSelection(stock.name, allUnassignedIndexes, true)
+                          }, '全选'),
+                          h('button', {
+                            className: 'pos-link', style: { fontSize: 11 },
+                            onClick: () => setUnassignedSelection(stock.name, allUnassignedIndexes, false)
+                          }, '清空')
+                        ),
+                        h('div', { style: { marginTop: 6, maxHeight: 180, overflow: 'auto' } },
+                          Object.keys(unassignedYears).sort().map((year) => {
+                            const items = unassignedYears[year]
+                            const yearIndexes = items.map((it) => it.index)
+                            const allYearSelected = yearIndexes.every((i) => selectedList.includes(i))
+                            return h('div', { key: year, style: { marginBottom: 6 } },
+                              h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, fontSize: 11, fontWeight: 600, color: '#475467' } },
+                                year,
+                                h('button', {
+                                  className: 'pos-link', style: { fontSize: 11 },
+                                  onClick: () => setUnassignedSelection(stock.name, yearIndexes, !allYearSelected)
+                                }, allYearSelected ? '取消本年' : '全选本年')
+                              ),
+                              items.map((item) => h('label', { key: item.index, style: { display: 'flex', alignItems: 'center', gap: 6, fontSize: 11, padding: '2px 0' } },
+                                h('input', {
+                                  type: 'checkbox',
+                                  checked: selectedList.includes(item.index),
+                                  onChange: () => toggleUnassigned(stock.name, item.index)
+                                }),
+                                h('span', null, item.r.date + ' ' + item.r.side + ' ' + fmtPrice(item.r.price) + ' × ' + fmtQty(item.r.qty))
+                              ))
+                            )
+                          })
+                        ),
+                        h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 8, flexWrap: 'wrap' } },
+                          h('button', {
+                            className: 'pos-mini',
+                            disabled: busy || !selectedList.length,
+                            onClick: () => assignSelectedUnassigned(stock.name, openWave)
+                          }, openWave ? '把所选归入本轮' : '把所选建成一轮'),
+                          openWave
+                            ? h('button', {
+                                className: 'pos-mini',
+                                disabled: busy || !selectedList.length,
+                                title: '把选中的成交单独建成新的一轮（会同时存在两轮进行中）',
+                                onClick: () => assignSelectedUnassigned(stock.name, null)
+                              }, '把所选新建一轮')
+                            : null,
+                          h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '已选 ' + selectedList.length + ' 笔')
+                        )
+                      )
+                    )
+                  : null,
+                waves.length
+                  ? waves.map((wave) => waveCard(stock, wave))
+                  : h('div', { className: 'pos-muted', style: { fontSize: 12, marginTop: 8 } },
+                      unassigned.length ? '把未分轮次成交建成一轮后，就可以在这里看到轮次结果。' : '还没有轮次。点右上角「＋ 开一轮」，再记买卖。')
+              )
+        )
+      })
+
+      const yearTableRows = shownRows.map((row) => h('tr', { key: row.stock.name },
+        h('td', { className: 'pos-div-sticky' },
+          h('span', null, row.stock.name),
+          row.stock.code ? h('span', { className: 'pos-div-code' }, row.stock.code) : null
+        ),
+        h('td', null,
+          h(DivNumField, {
+            key: 'p10-' + row.stock.name + '-' + row.per10,
+            text: String(row.per10),
+            step: '0.01',
+            title: '每 10 股预计分红（手填）',
+            onCommit: (value) => commitPer10(row.stock, value, row.per10)
+          }),
+          h('span', { className: 'pos-div-price' }, '现价 ' + (Number(row.stock.price) > 0 ? fmtPrice(row.stock.price) : '—'))
+        ),
+        h('td', null, fmtAmount(row.income)),
+        h('td', null, h('b', null, fmtQty(row.total))),
+        years.map((y) => {
+          const cell = row.cells[y]
+          return h('td', { key: y, style: cell.manual ? { background: '#fff7e6' } : undefined },
+            h(DivNumField, {
+              key: 'plan-' + row.stock.name + '-' + y + '-' + fmtQty(cell.value) + (cell.manual ? '-m' : '-a'),
+              text: fmtQty(cell.value),
+              manual: cell.manual,
+              title: cell.manual ? ('手填；自动值 ' + fmtQty(cell.auto)) : '自动取当年结束的轮次浮盈股数；直接改会变成手填',
+              onCommit: (value) => commitPlan(row.stock, y, value, cell.value, cell.manual)
+            })
+          )
+        })
+      ))
+
+      const annualTable = annual.length
+        ? h('div', { className: 'pos-table-wrap' },
+            h('table', {
+              className: 'pos-table pos-div-annual',
+              style: { tableLayout: 'fixed', width: '100%', minWidth: 228 + annual.length * 336 }
+            },
+              h('colgroup', null,
+                h('col', { key: 'year', style: { width: '92px' } }),
+                h('col', { key: 'total', style: { width: '136px' } }),
+                [].concat(...annual.map((a) => [
+                  h('col', { key: a.stock.name + '-dividend' }),
+                  h('col', { key: a.stock.name + '-tax' }),
+                  h('col', { key: a.stock.name + '-pct' })
+                ]))
+              ),
+              h('thead', null,
+                h('tr', null,
+                  h('th', { rowSpan: 2, className: 'pos-div-sticky' }, '年份'),
+                  h('th', { rowSpan: 2 }, '分红合计(元)'),
+                  annual.map((a) => h('th', { key: a.stock.name, colSpan: 3, className: 'pos-div-group pos-div-group-start' }, a.stock.name))
+                ),
+                h('tr', null, [].concat(...annual.map((a) => [
+                  h('th', { key: a.stock.name + '-interest', className: 'pos-div-group-start' }, '分红(元)'),
+                  h('th', { key: a.stock.name + '-tax' }, '红利税(元)'),
+                  h('th', { key: a.stock.name + '-pct' }, '扣税占比')
+                ])))
+              ),
+              h('tbody', null, years.map((y) => {
+                let total = 0
+                const cells = annual.map((a) => {
+                  const cell = a.cells[y]
+                  total += cell.interest
+                  return Object.assign({}, cell, {
+                    pct: cell.interest > 0 ? (cell.tax / cell.interest) * 100 : null
+                  })
+                })
+                return h('tr', { key: y },
+                  h('td', { className: 'pos-div-sticky' }, y + '年'),
+                  h('td', null, fmtAmount(total)),
+                  [].concat(...annual.map((a, i) => {
+                    const cell = cells[i]
+                    return [
+                      h('td', {
+                        key: a.stock.name + '-interest',
+                        className: 'pos-div-group-start',
+                        style: cell.interestManual ? { background: '#fff7e6' } : undefined
+                      }, h(DivNumField, {
+                        key: 'annual-' + a.stock.name + '-' + y + '-interest-' + fmtInputAmount(cell.interest) + (cell.interestManual ? '-m' : '-a'),
+                        text: fmtInputAmount(cell.interest),
+                        manual: cell.interestManual,
+                        step: '0.01',
+                        title: (cell.interestManual ? '手填；默认 ' : '默认（分红记录合计） ') + fmtAmount(cell.autoInterest) +
+                          (cell.interestManual ? '；清空恢复默认' : '；直接改会保存为手填'),
+                        onCommit: (value) => commitAnnual(a.stock, y, 'interest', value, cell)
+                      })),
+                      h('td', {
+                        key: a.stock.name + '-tax',
+                        style: cell.taxManual ? { background: '#fff7e6' } : undefined
+                      }, h(DivNumField, {
+                        key: 'annual-' + a.stock.name + '-' + y + '-tax-' + fmtInputTax(cell.tax) + (cell.taxManual ? '-m' : '-a'),
+                        text: fmtInputTax(cell.tax),
+                        manual: cell.taxManual,
+                        step: '0.01',
+                        allowNegative: true,
+                        title: (cell.taxManual ? '手填；默认 ' : '默认（红利税记录合计） ') + fmtTax(cell.autoTax) +
+                          (cell.taxManual ? '；清空恢复默认' : '；直接改会保存为手填'),
+                        onCommit: (value) => commitAnnual(a.stock, y, 'tax', value, cell)
+                      })),
+                      h('td', { key: a.stock.name + '-pct' }, cell.pct === null ? '—' : fmtPctValue(cell.pct))
+                    ]
+                  }))
+                )
+              }))
+            )
+          )
+        : h('div', { className: 'pos-muted', style: { fontSize: 12 } }, '还没有可汇总的股票；录入分红/红利税，或在实时持有表里填上每10股预计分红并持有股份后，这里会出现年度汇总。')
+
+      const waveModal = waveDialog
+        ? h(Modal, {
+            title: waveDialog.kind === 'add' ? '开一轮' : waveDialog.kind === 'close' ? '结束本轮' : '轮次改名',
+            onClose: () => setWaveDialog(null),
+            maxWidth: 560
+          },
+          waveDialog.kind === 'add'
+            ? h('div', null,
+                h('p', { style: { marginTop: 0 } }, '给「' + waveDialog.name + '」开新一轮。'),
+                h('label', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                  '开始日期 ', h('input', {
+                    type: 'date', className: 'pos-input', value: waveDialog.date, min: waveDialog.minDate || undefined,
+                    onChange: (e) => setWaveDialog(Object.assign({}, waveDialog, { date: e.target.value }))
+                  })
+                ),
+                h('p', { className: 'pos-note' },
+                  '开始日期之后的买入/卖出会自动归入这一轮；要收拢更早的未分轮次成交，请用股票卡片上的「新建一轮并归入」。' +
+                  (waveDialog.minDate ? '最早只能选上一轮的结束日期 ' + waveDialog.minDate + '。' : ''))
+              )
+            : waveDialog.kind === 'close'
+              ? h('div', null,
+                  h('p', { style: { marginTop: 0 } }, '结束「' + waveDialog.wave.label + '」？这一轮之后的成交不再归入。'),
+                  h('div', { className: 'pos-div-summary', style: { background: '#f8fafc' } },
+                    h('span', null, '剩余股数 ', h('b', null, fmtQty(waveDialog.wave.remainingQty))),
+                    h('span', null, '浮盈数量 ', h('b', null, fmtQty(waveDialog.wave.floatQty))),
+                    h('span', null, (waveDialog.wave.remainingQty <= 1e-9 && waveDialog.wave.unrecovered > 1e-9 ? '本轮亏损（不结转） ' : '未回本金额 '), h('b', null, money(waveDialog.wave.unrecovered))),
+                    h('span', null, '现金盈利 ', h('b', null, money(waveDialog.wave.cashProfit)))
+                  ),
+                  h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, marginTop: 12 } },
+                    '结束日期 ', h('input', {
+                      type: 'date', className: 'pos-input', value: waveDialog.date, min: waveDialog.minDate || undefined,
+                      onChange: (e) => setWaveDialog(Object.assign({}, waveDialog, { date: e.target.value }))
+                    })
+                  ),
+                  h('p', { className: 'pos-note' },
+                    '计入 ' + (/^\d{4}/.test(String(waveDialog.date || '')) ? String(waveDialog.date).slice(0, 4) : '—') +
+                    ' 年浮盈；默认取最后一笔成交日，修改这里只决定计入哪一年，不会截断成交记录（年度表里也可手填覆盖）。')
+                )
+              : h('label', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+                  '轮次名称 ', h('input', {
+                    className: 'pos-input', value: waveDialog.label, maxLength: 20,
+                    onChange: (e) => setWaveDialog(Object.assign({}, waveDialog, { label: e.target.value }))
+                  })
+                ),
+          error ? h('div', { className: 'pos-error', style: { marginTop: 10 } }, error) : null,
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 14 } },
+            h('button', { className: 'pos-btn', onClick: () => setWaveDialog(null) }, '取消'),
+            h('button', { className: 'pos-btn primary', disabled: busy, onClick: submitWaveDialog },
+              waveDialog.kind === 'add' ? '开一轮' : waveDialog.kind === 'close' ? '结束本轮' : '保存名称')
+          )
+        )
+        : null
+
+      const stockDeleteModal = deleteDialog
+        ? h(Modal, { title: '移除 / 删除股票', onClose: () => setDeleteDialog(null), maxWidth: 560 },
+            h('p', { style: { marginTop: 0 } }, '「' + deleteDialog + '」'),
+            h('p', { className: 'pos-note' },
+              '可以只把它从分红账本移除（持仓成本台的股票和成交保留，可恢复）；也可以连同持仓成本台的股票和全部成交一起删除，不可恢复。'),
+            error ? h('div', { className: 'pos-error', style: { marginTop: 10 } }, error) : null,
+            h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, flexWrap: 'wrap', marginTop: 14 } },
+              h('button', { className: 'pos-btn', onClick: () => setDeleteDialog(null) }, '取消'),
+              h('button', { className: 'pos-btn', disabled: busy, onClick: () => removeFromDividend(deleteDialog) }, '仅从本页移除'),
+              h('button', {
+                className: 'pos-btn',
+                style: { color: '#b42318', borderColor: '#fecdca' },
+                disabled: busy,
+                onClick: () => deleteStockEverywhere(deleteDialog)
+              }, '连同持仓一起删除')
+            )
+          )
+        : null
+
+      return h('div', { className: 'pos-root' },
+        h('style', null, CSS),
+        h('div', { className: 'pos-wrap' },
+          h('div', { className: 'pos-head' },
+            h('div', null,
+              h(PageTabs, { tab: 'dividend', onChange: props && props.onTab }),
+              h('p', { className: 'pos-sub' }, '分红账本：买卖沿用持仓成本台同一份成交；按「轮次」结算投入、现金盈利和浮盈股数，再预测每年的分红。')
+            ),
+            h('div', { className: 'pos-head-actions' },
+              h('button', { className: 'pos-btn', onClick: load, disabled: busy }, '重新读取')
+            )
+          ),
+          error ? h('div', {
+            className: 'pos-error',
+            style: { position: 'sticky', top: 0, zIndex: 10, background: '#fef3f2', border: '1px solid #fecdca', borderRadius: 8, padding: '8px 12px' }
+          }, error) : null,
+
+          h('div', { className: 'pos-card pos-div-section' },
+            h('div', { className: 'pos-div-section-head' },
+              h('div', null,
+                h('h3', { className: 'pos-div-h3' }, '① 轮次账本'),
+                h('p', { className: 'pos-note', style: { margin: '2px 0 0' } },
+                  '每只股票可以分多轮；「结束本轮」后这一轮截止，只有还有剩余股数时才把剩余股数和未回本成本结转到下一轮，整轮清仓后的结果留在本轮。归档股票不参与本页。')
+              ),
+              h('div', { className: 'pos-div-actions' },
+                h('button', { className: 'pos-mini', onClick: () => toggleSection('wave') }, collapsedSections.wave ? '展开' : '收起')
+              )
+            ),
+            h('div', { className: 'pos-form pos-div-form', ref: formAnchorRef, style: collapsedSections.wave ? { display: 'none' } : undefined },
+              h('span', { className: 'pos-muted' }, '记一笔'),
+              h('input', {
+                className: 'pos-input', list: 'pos-div-names', placeholder: '股票名称', value: form.name, ref: formNameRef,
+                onChange: (e) => setForm(Object.assign({}, form, { name: e.target.value }))
+              }),
+              h('datalist', { id: 'pos-div-names' }, state.stocks.filter((s) => !s.archived && !isDividendHidden(s)).map((s) => h('option', { key: s.name, value: s.name }))),
+              h('input', {
+                type: 'date', className: 'pos-input', value: form.date,
+                onChange: (e) => setForm(Object.assign({}, form, { date: e.target.value }))
+              }),
+              h('select', {
+                className: 'pos-input', style: { width: 78 }, value: form.side,
+                onChange: (e) => setForm(Object.assign({}, form, { side: e.target.value }))
+              }, h('option', { value: '买入' }, '买入'), h('option', { value: '卖出' }, '卖出')),
+              h('input', {
+                className: 'pos-input num', type: 'number', step: '0.01', placeholder: '价格', value: form.price,
+                onChange: (e) => setForm(Object.assign({}, form, { price: e.target.value }))
+              }),
+              h('input', {
+                className: 'pos-input num', type: 'number', step: '1', placeholder: '数量', value: form.qty,
+                onChange: (e) => setForm(Object.assign({}, form, { qty: e.target.value }))
+              }),
+              h('input', {
+                className: 'pos-input num', type: 'number', step: '0.01', placeholder: '费用(可空)', value: form.fee,
+                onChange: (e) => setForm(Object.assign({}, form, { fee: e.target.value }))
+              }),
+              h('button', { className: 'pos-btn primary', onClick: addTrade, disabled: busy }, '新增')
+            ),
+            h('p', { className: 'pos-note', style: collapsedSections.wave ? { display: 'none' } : undefined },
+              !selectedStock
+                ? (form.name.trim()
+                    ? '新股票会按你输入的名字创建；第一笔先记为未分轮次，之后可以在下方卡片建成一轮。'
+                    : '从持仓成本台已有的股票里选；没有的股票会按你输入的名字新建，先是未分轮次。')
+                : selectedStock.archived
+                  ? '这只股票已归档，请先到持仓成本台取消归档再记。'
+                  : isDividendHidden(selectedStock)
+                    ? '这只股票已从分红账本移除，先在下方恢复再记。'
+                    : canJoin
+                      ? '这笔会归入「' + selectedOpen.label + '」（进行中），并同步到持仓成本台。'
+                      : selectedOpen
+                        ? '成交日期早于本轮开始日，这笔会记为未分轮次。'
+                        : selectedUnassignedCount > 0
+                          ? '这只股票有 ' + selectedUnassignedCount + ' 笔未分轮次成交：在下方卡片点「新建一轮并归入」把历史成交收成一轮；或者点「＋ 开一轮」从现在开始新一轮。'
+                          : '这只股票当前没有进行中的轮次：在下方卡片点「＋ 开一轮」；或者这笔先记为未分轮次。'),
+            hiddenStocks.length
+              ? h('details', { style: collapsedSections.wave ? { display: 'none' } : { marginTop: 10 } },
+                  h('summary', { style: { cursor: 'pointer', fontSize: 12, color: '#667085' } }, '已从本页移除 ' + hiddenStocks.length + ' 只（点击展开恢复）'),
+                  h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', marginTop: 8 } },
+                    hiddenStocks.map((s) => h('button', {
+                      key: s.name,
+                      className: 'pos-mini',
+                      disabled: busy,
+                      onClick: () => restoreDividendStock(s.name)
+                    }, '恢复 ' + s.name))
+                  )
+                )
+              : null,
+            h('div', { style: collapsedSections.wave ? { display: 'none' } : { marginTop: 12 } }, stocksSection.length ? stocksSection : h('div', { className: 'pos-muted' }, '还没有股票。可以在上方输入股票名称直接记一笔，或去持仓成本台新增。'))
+          ),
+
+          h('div', { className: 'pos-card pos-div-section' },
+            h('div', { className: 'pos-div-section-head' },
+              h('div', null,
+                h('h3', { className: 'pos-div-h3' }, '② 实时持有表'),
+                h('p', { className: 'pos-note', style: { margin: '2px 0 0' } },
+                  '年份列 = 当年结束的轮次赚出的浮盈数量（直接改会变成手填）；黄底 = 手填，清空或填回自动值可恢复自动；预计分红收入 = 浮盈数量合计 × 每10股预计分红 ÷ 10。')
+              ),
+              h('div', { className: 'pos-div-actions' },
+                h('label', { className: 'pos-div-check', style: collapsedSections.year ? { display: 'none' } : undefined },
+                  h('input', { type: 'checkbox', checked: hideZero, onChange: (e) => setHideZero(e.target.checked) }),
+                  '隐藏没有数据的股票'
+                ),
+                h('div', { className: 'pos-div-range', style: collapsedSections.year ? { display: 'none' } : undefined },
+                  h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '年份'),
+                  h('input', {
+                    className: 'pos-input', type: 'number', value: range.start,
+                    onChange: (e) => setRange(Object.assign({}, range, { start: e.target.value }))
+                  }),
+                  h('span', { className: 'pos-muted' }, '—'),
+                  h('input', {
+                    className: 'pos-input', type: 'number', value: range.end,
+                    onChange: (e) => setRange(Object.assign({}, range, { end: e.target.value }))
+                  }),
+                  h('button', { className: 'pos-mini', onClick: applyRange, disabled: busy }, '应用')
+                ),
+                h('button', { className: 'pos-mini', onClick: () => toggleSection('year') }, collapsedSections.year ? '展开' : '收起')
+              )
+            ),
+            h('div', { className: 'pos-table-wrap', style: collapsedSections.year ? { display: 'none' } : undefined },
+              h('table', { className: 'pos-table pos-div-table' },
+                h('thead', null, h('tr', null,
+                  h('th', { className: 'pos-div-sticky' }, '名称'),
+                  h('th', null, '每10股预计分红'), h('th', null, '预计分红收入'), h('th', null, '浮盈数量合计'),
+                  years.map((y) => h('th', { key: y }, y + '年'))
+                )),
+                h('tbody', null,
+                  yearTableRows.length
+                    ? yearTableRows.concat([h('tr', { key: '__total', className: 'pos-div-total', style: { background: '#f8fafc', fontWeight: 600 } },
+                        h('td', { className: 'pos-div-sticky' }, '合计'),
+                        h('td', null, ''),
+                        h('td', null, fmtAmount(totalIncome)),
+                        h('td', null, fmtQty(totalFloat)),
+                        years.map((y) => h('td', { key: y }, fmtQty(yearTotals[y])))
+                      )])
+                    : [h('tr', { key: '__empty' }, h('td', { colSpan: 5 + years.length, className: 'pos-muted' }, '没有可显示的股票'))]
+                )
+              )
+            )
+          ),
+
+          h('div', { className: 'pos-card pos-div-section' },
+            h('div', { className: 'pos-div-section-head' },
+              h('div', null,
+                h('h3', { className: 'pos-div-h3' }, '③ 年度汇总表'),
+                h('p', { className: 'pos-note', style: { margin: '2px 0 0' } },
+                  '默认分红 = 当年「分红」记录的入账金额合计；默认红利税 = 当年「红利税」记录合计（股息红利差异扣税）。只列出有分红/红利税记录、有手填值，或填了每10股预计分红且有年末持股的股票。分红、红利税可直接改：黄底 = 已保存的手填值，清空或改回默认值恢复默认。扣税占比 = 该股当年红利税 ÷ 该股当年分红。')
+              ),
+              h('div', { className: 'pos-div-actions' },
+                h('button', { className: 'pos-mini', onClick: () => toggleSection('annual') }, collapsedSections.annual ? '展开' : '收起')
+              )
+            ),
+            h('div', { style: collapsedSections.annual ? { display: 'none' } : undefined }, annualTable)
+          ),
+
+          h('p', { className: 'pos-note' },
+            '浮盈数量口径：剩余股数 − 未回本金额 ÷ 买入均价；现金盈利和未回本金额按同一个现金净额的正负拆分，期初结转的现金盈利或未回本都会继续参与后面的轮次；「盈亏抵扣：否」时本轮只按本轮买入/卖出单独算，期初结转留到后续。只有归到轮次的买入/卖出参与计算，未分轮次成交和分红、红利税记录不进入轮次；年份范围外的轮次/手填不计入表格。年度汇总表按当年「分红」「红利税」记录汇总；手填值会保存，清空或改回默认值后继续用记录合计。')
+        ),
+        waveModal,
+        stockDeleteModal
+      )
+    }
+
     function Page(props) {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
@@ -2828,6 +4223,17 @@ window.__ModuleLoader__.load({
       useEffect(() => { load() }, [])
 
       useEffect(() => {
+        const onState = (event) => {
+          if (!event || !event.detail) return
+          setData((prev) => (prev ? Object.assign({}, prev, { state: event.detail }) : prev))
+        }
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener(STATE_EVENT, onState)
+        return () => {
+          if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener(STATE_EVENT, onState)
+        }
+      }, [])
+
+      useEffect(() => {
         const onPaste = (e) => {
           if (entryOpen) return
           const items = Array.from((e.clipboardData && e.clipboardData.items) || [])
@@ -2867,6 +4273,7 @@ window.__ModuleLoader__.load({
           const json = await res.json()
           if (!json.ok) throw new Error(json.error || '操作失败')
           setData((prev) => Object.assign({}, prev, { state: json.state }))
+          broadcastState(json.state)
           return json
         } catch (err) {
           setError(String(err.message || err))
@@ -3016,7 +4423,7 @@ window.__ModuleLoader__.load({
         onClearGroup: (name, indexes) => act('clearRecordsGroup', { name, indexes }),
         onSetLedgerLimit: (n) => act('setUi', { ledgerLimit: n }),
         onSave: (rows) => act('saveCalc', { name: s.name, rows }),
-        onDeleteRecord: (name, row) => act('deleteRecord', { name, index: rawIndexOf(state, name, row), match: { date: row.date, side: row.side, price: row.price, qty: row.qty } })
+        onDeleteRecord: (name, row, index) => act('deleteRecord', { name, index: typeof index === 'number' ? index : rawIndexOf(state, name, row), match: { date: row.date, time: row.time || '', side: row.side, price: row.price, qty: row.qty, amount: row.amount } })
       })
 
       const opsCell = (s) => h('td', null,
@@ -3213,7 +4620,7 @@ window.__ModuleLoader__.load({
           view.visible.length === 0 ? h('div', { className: 'pos-empty' }, '还没有持仓，用上方的「记一笔」开始。') : null,
 
           h('p', { className: 'pos-note' },
-            '费用按「费率」里的规则计算（默认东方财富：佣金万 2.5、最低 5 元；卖出印花税 0.05%；过户费 0.001%）。历史里写了费用就优先用记录值（* 号标注）。')
+            '费用按「费率」里的规则计算（默认东方财富：佣金万 2.5、最低 5 元；卖出印花税 0.05%；过户费 0.001%）。历史里写了费用就优先用记录值（* 号标注）。分红账本里有进行中的轮次时，新成交会自动归入该波。')
         ),
 
         noteFor ? h(NoteModal, {
@@ -3242,8 +4649,11 @@ window.__ModuleLoader__.load({
             const okRows = rows.filter((row) => !row.duplicate && !row.invalid)
             for (const r of okRows) {
               const dividend = r.side === '分红' || r.side === '红利税'
+              const amountFallback = r.amount != null && r.amount !== ''
+                ? r.amount
+                : (Number(r.price) > 0 && Number(r.qty) > 0 ? Number(r.price) * Number(r.qty) : r.amount)
               const payload = dividend
-                ? { name: r.name, date: r.date, time: r.time || '', side: r.side, amount: r.amount }
+                ? { name: r.name, date: r.date, time: r.time || '', side: r.side, amount: amountFallback }
                 : { name: r.name, date: r.date, time: r.time || '', side: r.side, price: r.price, qty: r.qty }
               if (!dividend && r.fee !== '') payload.feeOverride = r.fee
               await act('addTrade', payload)
@@ -3296,6 +4706,10 @@ window.__ModuleLoader__.load({
           onClick: () => onChange && onChange('positions')
         }, '持仓成本台'),
         h('button', {
+          className: 'pos-tab' + (tab === 'dividend' ? ' active' : ''),
+          onClick: () => onChange && onChange('dividend')
+        }, '分红账本'),
+        h('button', {
           className: 'pos-tab' + (tab === 'theory' ? ' active' : ''),
           onClick: () => onChange && onChange('theory')
         }, '策略卡'),
@@ -3315,7 +4729,7 @@ window.__ModuleLoader__.load({
     const CALC_COLS = [
       { group: 'common', label: '量均20', hint: '过去 20 根总手均量', params: { op: 'volavg', source: '总手', period: 20, out: '量均20' } },
       { group: 'common', label: '量比', hint: '当前分钟量 ÷ 前 5 日同一分钟均量', params: { op: 'volratio', source: '总手', mode: 'sameMinute', days: 5, out: '量比' } },
-      { group: 'common', label: 'RSI6', hint: '按收盘价算 Wilder RSI（周期 6）', params: { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' } },
+      { group: 'common', label: 'RSI6', hint: '按收盘价算 RSI（周期 6；分时口径：每日重置、09:32 起出值）', params: { op: 'rsi', source: '收盘', period: 6, out: 'RSI6' } },
       { group: 'common', label: '均价线', hint: '当日累计成交额 ÷ 累计成交量', params: { op: 'vwap', amount: '金额', volume: '总手', unit: '手', out: '均价线' } },
       { group: 'common', label: '前低', hint: '当天此前的最低价', params: { op: 'lowest', source: '最低', mode: 'today', out: '前低' } },
       { group: 'common', label: 'MA5', hint: '收盘价 5 期均线', params: { op: 'ma', source: '收盘', period: 5, out: 'MA5' } },
@@ -3330,7 +4744,7 @@ window.__ModuleLoader__.load({
     const CALC_META = {
       量均20: { desc: '过去 20 根「总手」的平均成交量，用来判断当前这根放量还是缩量', formula: '量均20 = 前 20 根总手的算术平均（不足 20 根留空）' },
       量比: { desc: '当前分钟成交量 ÷ 过去 5 个交易日同一分钟的平均量（分时量比口径）', formula: '量比 = 当前总手 / 同一分钟前 5 日均量；没有同分钟历史时留空' },
-      RSI6: { desc: '按分钟收盘价算的 Wilder RSI，周期 6（东财 / 通达信口径）', formula: 'RSI6 = 100 − 100 / (1 + 平均涨幅 / 平均跌幅)，周期 6' },
+      RSI6: { desc: '分时：每日重置、初始为 0，09:32 起出值；日线：连续计算（东财 / 通达信口径）', formula: 'RSI6 = SMA(MAX(收盘−前收,0),6,1) / SMA(ABS(收盘−前收),6,1) × 100' },
       均价线: { desc: '当日累计成交额 ÷ 累计成交量（总手按「手」×100 变股）；金额是万元时会用收盘价自动校准', formula: '均价线 = Σ金额 / Σ(总手×100)，每天开盘重置' },
       前低: { desc: '当天此前出现过的最低价（当天第一根用昨天的低点）', formula: '前低 = min(最低)，逐日重置' },
       MA5: { desc: '收盘价 5 期简单均线（分钟表就是 5 分钟）', formula: 'MA5 = 前 5 根收盘的算术平均' },
@@ -3735,6 +5149,8 @@ window.__ModuleLoader__.load({
 
     // 一笔回测附近的 K 线（买 / 卖 / 条件命中），纯 SVG，不依赖图表库
     function TradeChart(props) {
+      const [pickIdx, setPickIdx] = useState(-1)
+      const [hoverIdx, setHoverIdx] = useState(-1)
       const win = props && props.win
       if (!win || !Array.isArray(win.bars) || !win.bars.length) return null
       const bars = win.bars
@@ -3844,6 +5260,83 @@ window.__ModuleLoader__.load({
       nodes.push(h('text', { x: W - padR + 4, y: yOf(min) + 4, fontSize: 9, fill: '#98a2b3' }, min.toFixed(2)))
       const first = bars[0] ? fmtWhen(bars[0].t) : ''
       const last = bars[bars.length - 1] ? fmtWhen(bars[bars.length - 1].t) : ''
+      const idxAt = (e) => {
+        const rect = e.currentTarget.getBoundingClientRect()
+        const ratio = rect.width ? (e.clientX - rect.left) / rect.width : 0
+        const raw = (ratio * W - padL - step / 2) / step
+        return Math.max(0, Math.min(bars.length - 1, Math.round(raw)))
+      }
+      const showIdx = pickIdx >= 0 && pickIdx < bars.length ? pickIdx : (hoverIdx >= 0 && hoverIdx < bars.length ? hoverIdx : -1)
+      const showBar = showIdx >= 0 ? bars[showIdx] : null
+      if (showIdx >= 0) {
+        nodes.push(h('line', { key: 'cross', x1: xOf(showIdx), x2: xOf(showIdx), y1: padT, y2: H - padB, stroke: '#94a3b8', strokeWidth: 1, strokeDasharray: '4 3' }))
+        nodes.push(h('circle', { key: 'crossc', cx: xOf(showIdx), cy: yOf(Number(showBar.c)), r: 3, fill: '#2457d6' }))
+      }
+      const infoText = showBar
+        ? String(showBar.t || '').slice(0, 16) +
+          '  开 ' + Number(showBar.o).toFixed(2) + ' 高 ' + Number(showBar.h).toFixed(2) + ' 低 ' + Number(showBar.l).toFixed(2) + ' 收 ' + Number(showBar.c).toFixed(2) +
+          (showBar.v != null ? '  量 ' + Number(showBar.v).toFixed(0) : '') +
+          (showBar.rsi6 != null ? '  RSI6 ' + Number(showBar.rsi6).toFixed(2) : '') +
+          (showBar.rsi12 != null ? ' / ' + Number(showBar.rsi12).toFixed(2) : '')
+        : '点击 K 线查看该根的时间 / 价格'
+
+      // 成交量副图
+      const vMax = Math.max.apply(null, bars.map((b) => Number(b.v) || 0).concat([0])) || 1
+      const volH = 72
+      const volNodes = [h('text', { key: 'vl', x: padL, y: 11, fontSize: 10, fill: '#667085' }, '成交量')]
+      bars.forEach((b, i) => {
+        const v = Number(b.v)
+        if (!Number.isFinite(v)) return
+        const hh = Math.max(1, (v / vMax) * (volH - 22))
+        const up = Number(b.c) >= Number(b.o)
+        volNodes.push(h('rect', { key: 'v' + i, x: xOf(i) - 4, y: volH - 4 - hh, width: 8, height: hh, fill: up ? '#b42318' : '#047857', opacity: 0.72 }))
+      })
+
+      // RSI 副图
+      const rsiH = 92
+      const rsiTop = 16
+      const rsiBot = rsiH - 8
+      const ry = (v) => rsiBot - (Number(v) / 100) * (rsiBot - rsiTop)
+      const rsiNodes = [
+        h('text', { key: 'rl', x: padL, y: 12, fontSize: 10, fill: '#667085' }, 'RSI6 / RSI12'),
+        h('line', { key: 'r30', x1: padL, x2: W - padR, y1: ry(30), y2: ry(30), stroke: '#e5e7eb', strokeDasharray: '3 3' }),
+        h('line', { key: 'r70', x1: padL, x2: W - padR, y1: ry(70), y2: ry(70), stroke: '#e5e7eb', strokeDasharray: '3 3' })
+      ]
+      const rsiLine = (key, color) => {
+        const pts = bars.map((b, i) => (Number.isFinite(Number(b[key])) ? [xOf(i), ry(Number(b[key]))] : null)).filter(Boolean)
+        if (pts.length < 2) return null
+        return h('polyline', { key: key + 'line', points: pts.map((pt) => pt[0] + ',' + pt[1]).join(' '), fill: 'none', stroke: color, strokeWidth: 1.4 })
+      }
+      rsiNodes.push(rsiLine('rsi6', '#2457d6'))
+      rsiNodes.push(rsiLine('rsi12', '#b45309'))
+
+      // MACD 副图
+      const macdH = 96
+      const macdTop = 16
+      const macdBot = macdH - 10
+      const mvals = bars.map((b) => [b.dif, b.dea, b.hist]).flat().map(Number).filter(Number.isFinite)
+      const mMax = Math.max.apply(null, mvals.concat([0])) || 1
+      const mMin = Math.min.apply(null, mvals.concat([0])) || -1
+      const my = (v) => macdBot - ((Number(v) - mMin) / (mMax - mMin)) * (macdBot - macdTop)
+      const macdNodes = [
+        h('text', { key: 'ml', x: padL, y: 12, fontSize: 10, fill: '#667085' }, 'MACD(12,26,9)'),
+        h('line', { key: 'm0', x1: padL, x2: W - padR, y1: my(0), y2: my(0), stroke: '#e5e7eb' })
+      ]
+      bars.forEach((b, i) => {
+        const hv = Number(b.hist)
+        if (!Number.isFinite(hv)) return
+        const y0 = my(0)
+        const y1 = my(hv)
+        macdNodes.push(h('rect', { key: 'mh' + i, x: xOf(i) - 3, y: Math.min(y0, y1), width: 6, height: Math.max(1, Math.abs(y1 - y0)), fill: hv >= 0 ? '#b42318' : '#047857', opacity: 0.6 }))
+      })
+      const macdLine = (key, color) => {
+        const pts = bars.map((b, i) => (Number.isFinite(Number(b[key])) ? [xOf(i), my(Number(b[key]))] : null)).filter(Boolean)
+        if (pts.length < 2) return null
+        return h('polyline', { key: key + 'line', points: pts.map((pt) => pt[0] + ',' + pt[1]).join(' '), fill: 'none', stroke: color, strokeWidth: 1.3 })
+      }
+      macdNodes.push(macdLine('dif', '#2457d6'))
+      macdNodes.push(macdLine('dea', '#b45309'))
+
       return h('div', { style: { marginTop: 10, border: '1px solid #eef1f6', borderRadius: 10, padding: 8 } },
         h('div', { style: { display: 'flex', alignItems: 'center', gap: 10, flexWrap: 'wrap', marginBottom: 4 } },
           h('strong', { style: { fontSize: 12 } }, 'K 线 · 第 ' + (win.index + 1) + ' 笔'),
@@ -3851,8 +5344,17 @@ window.__ModuleLoader__.load({
             '▲ 买  ▼ 卖  ·  浅蓝底 = 入场条件命中  ·  ' + (hasVwap ? '黄线 = 均价线  ·  ' : '') + first + ' → ' + last +
             (entryBar && exitBar ? '  ·  买 ' + Number(entryBar.c).toFixed(2) + ' → 卖 ' + Number(exitBar.c).toFixed(2) : '')),
           h('button', { className: 'pos-link', style: { marginLeft: 'auto', fontSize: 11 }, onClick: props.onClose }, '收起')),
+        h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 4, minHeight: 16 } }, infoText),
         h('div', { style: { overflowX: 'auto' } },
-          h('svg', { width: W, height: H, viewBox: '0 0 ' + W + ' ' + H }, nodes)),
+          h('svg', {
+            width: W, height: H, viewBox: '0 0 ' + W + ' ' + H, style: { display: 'block', cursor: 'crosshair' },
+            onClick: (e) => setPickIdx(idxAt(e)),
+            onMouseMove: (e) => setHoverIdx(idxAt(e)),
+            onMouseLeave: () => setHoverIdx(-1)
+          }, nodes),
+          h('svg', { width: W, height: volH, viewBox: '0 0 ' + W + ' ' + volH, style: { display: 'block', marginTop: 2 } }, volNodes),
+          h('svg', { width: W, height: rsiH, viewBox: '0 0 ' + W + ' ' + rsiH, style: { display: 'block', marginTop: 2 } }, rsiNodes),
+          h('svg', { width: W, height: macdH, viewBox: '0 0 ' + W + ' ' + macdH, style: { display: 'block', marginTop: 2 } }, macdNodes)),
         hasVwap ? null : h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 4 } },
           '均价线没取到：要么插件还没重启（服务端是旧版），要么这张表没有「均价线」列 —— 可以先到数据库 → 该表 → 处理规则 →「重算所有加工列」'))
     }
@@ -10498,7 +12000,7 @@ window.__ModuleLoader__.load({
       const readTab = () => {
         try {
           const v = sessionStorage.getItem('pos.workbench.tab')
-          return v === 'theory' || v === 'ai' || v === 'positions' ? v : 'positions'
+          return v === 'theory' || v === 'ai' || v === 'positions' || v === 'dividend' ? v : 'positions'
         } catch { return 'positions' }
       }
       const [tab, setTab0] = useState(readTab)
@@ -10509,6 +12011,7 @@ window.__ModuleLoader__.load({
       // 各页面各自挂载一次、用 display 切换：来回切页签不再重新拉数据
       return h('div', { style: { position: 'relative', height: '100%', minHeight: 0 } },
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'positions' ? 'block' : 'none' } }, h(Page, { onTab: setTab })),
+        h('div', { style: { position: 'absolute', inset: 0, display: tab === 'dividend' ? 'block' : 'none' } }, h(DividendPage, { onTab: setTab })),
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'theory' ? 'block' : 'none' } }, h(TheoryPage, { onTab: setTab })),
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'ai' ? 'block' : 'none' } }, h(AiPage, { onTab: setTab })))
     }
@@ -10522,6 +12025,6 @@ window.__ModuleLoader__.load({
       )
     }
 
-    return { inject: ['slots'], apply, __test: { TheoryPage, Page, AiPage, AiChart, cardStats } }
+    return { inject: ['slots'], apply, __test: { TheoryPage, Page, AiPage, AiChart, DividendPage, computeWaves, waveYearMap, yearEndQty, dividendTaxByYear, cardStats } }
   }
 })
