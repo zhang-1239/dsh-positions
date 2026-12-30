@@ -53,6 +53,7 @@ export const __test = {
   normalizeOutputSections,
   tradeTimeOf,
   evalStockExpr,
+  evalConditionExpr,
   stockCalcVars,
   metricsFromReturns,
   setAiFetch: (fn) => { aiFetchOverride = typeof fn === 'function' ? fn : null }
@@ -631,6 +632,66 @@ function evalStockExpr(expr, vars) {
   const out = parseExpr()
   if (pos !== tokens.length) return null
   return Number.isFinite(out) ? Math.round(out * 10000) / 10000 : null
+}
+
+// 策略卡条件「计算类」右侧值：仅支持 + - * /、括号、数字、字段名（中文/带 % 的字段名也可）
+// 变量表 vars 里给的是字段名/字段key → 数值；未知字段或算不出来返回 null
+function evalConditionExpr(expr, vars) {
+  const src = String(expr || '').replace(/×/g, '*').replace(/÷/g, '/')
+  if (!src.trim()) return null
+  const names = Object.keys(vars || {}).filter((k) => k).sort((a, b) => b.length - a.length)
+  const tokens = []
+  let i = 0
+  while (i < src.length) {
+    const ch = src[i]
+    if (/\s/.test(ch)) { i += 1; continue }
+    if ('+-*/()'.includes(ch)) { tokens.push(ch); i += 1; continue }
+    const numMatch = src.slice(i).match(/^\d+(?:\.\d+)?/)
+    if (numMatch) { tokens.push(numMatch[0]); i += numMatch[0].length; continue }
+    const nameHit = names.find((name) => src.startsWith(name, i))
+    if (nameHit) { tokens.push(nameHit); i += nameHit.length; continue }
+    return null
+  }
+  if (!tokens.length) return null
+  let pos = 0
+  const peek = () => tokens[pos]
+  const take = () => tokens[pos++]
+  const parseExpr = () => {
+    let v = parseTerm()
+    while (peek() === '+' || peek() === '-') {
+      const op = take()
+      const r = parseTerm()
+      v = op === '+' ? v + r : v - r
+    }
+    return v
+  }
+  const parseTerm = () => {
+    let v = parseFactor()
+    while (peek() === '*' || peek() === '/') {
+      const op = take()
+      const r = parseFactor()
+      v = op === '*' ? v * r : (r === 0 ? NaN : v / r)
+    }
+    return v
+  }
+  const parseFactor = () => {
+    const t = take()
+    if (t === undefined) return NaN
+    if (t === '(') {
+      const v = parseExpr()
+      if (take() !== ')') return NaN
+      return v
+    }
+    if (t === '-') return -parseFactor()
+    if (t === '+') return parseFactor()
+    if (/^\d/.test(t)) return Number(t)
+    if (!vars || !Object.prototype.hasOwnProperty.call(vars, t)) return NaN
+    const v = Number(vars[t])
+    return Number.isFinite(v) ? v : NaN
+  }
+  const out = parseExpr()
+  if (pos !== tokens.length) return null
+  return Number.isFinite(out) ? out : null
 }
 
 // 每只股票能用的变量（按全部成交重放出最新累计）
@@ -2502,11 +2563,15 @@ function normalizeConditionList(list, limit) {
     ? list.filter(isObject).map((c) => {
         const field = str(c.field).trim().slice(0, 40)
         const refField = str(c.refField).trim().slice(0, 40)
+        const calcExpr = str(c.calcExpr).trim().slice(0, 200)
         const refFactorRaw = Number(c.refFactor)
         const refFactor = refField && Number.isFinite(refFactorRaw) && refFactorRaw !== 0 ? refFactorRaw : 1
         const refOffset = refField ? Math.max(0, Math.min(1000, Math.round(num(c.refOffset, 0)))) : 0
         const hasUnit = Object.prototype.hasOwnProperty.call(c, 'valueUnit')
         const valueUnit = hasUnit ? str(c.valueUnit).trim().slice(0, 10) : defaultConditionUnit(field)
+        const valueMode = ['fixed', 'ref', 'calc'].includes(str(c.valueMode))
+          ? str(c.valueMode)
+          : (calcExpr ? 'calc' : (refField ? 'ref' : 'fixed'))
         return {
           field,
           op: ['>', '<', '>=', '<=', '==', '!='].includes(str(c.op)) ? str(c.op) : '>',
@@ -2515,7 +2580,10 @@ function normalizeConditionList(list, limit) {
           refField,
           refFactor,
           fieldOffset: Math.max(0, Math.min(1000, Math.round(num(c.fieldOffset, 0)))),
-          refOffset
+          refOffset,
+          calcExpr,
+          valueMode,
+          enabled: c.enabled !== false
         }
       }).filter((c) => c.field).slice(0, limit || 20)
     : []
@@ -2687,7 +2755,10 @@ function ruleCondSignature(c) {
     fieldOffset: Math.max(0, Math.round(num(c && c.fieldOffset, 0))),
     refField: str(c && c.refField),
     refOffset: Math.max(0, Math.round(num(c && c.refOffset, 0))),
-    refFactor: Number.isFinite(Number(c && c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1
+    refFactor: Number.isFinite(Number(c && c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1,
+    calcExpr: str(c && c.calcExpr).trim(),
+    valueMode: ['fixed', 'ref', 'calc'].includes(str(c && c.valueMode)) ? str(c.valueMode) : '',
+    enabled: !(c && c.enabled === false)
   })
 }
 
@@ -5687,13 +5758,24 @@ export function apply(ctx, config) {
     const fields = Array.isArray(ds.fields) ? ds.fields : []
     const fieldKeys = new Set(fields.map((f) => f.key))
     const labelToKey = new Map(fields.map((f) => [f.label, f.key]))
-    const resolveConds = (list) => (Array.isArray(list) ? list.filter(isObject) : []).map((c) => {
+    const activeConds = (list) => (Array.isArray(list) ? list.filter(isObject).filter((c) => c.enabled !== false) : [])
+    const resolveConds = (list) => activeConds(list).map((c) => {
       const field = str(c.field)
       const refField = str(c.refField)
-      return Object.assign({}, c, {
+      const calcExpr = str(c.calcExpr).trim().slice(0, 200)
+      const resolved = Object.assign({}, c, {
         field: labelToKey.get(field) || field,
-        refField: refField ? (labelToKey.get(refField) || refField) : ''
+        refField: refField ? (labelToKey.get(refField) || refField) : '',
+        calcExpr
       })
+      if (calcExpr) {
+        const allowed = { ...Object.fromEntries(fields.map((f) => [f.key, 1])), ...Object.fromEntries(fields.filter((f) => f.label).map((f) => [f.label, 1])) }
+        if (evalConditionExpr(calcExpr, allowed) === null) throw bad('条件「计算类」表达式写错了（只支持字段名、数字和 + - * / 括号）：' + calcExpr)
+        resolved.refField = ''
+        resolved.value = ''
+        resolved.valueUnit = ''
+      }
+      return resolved
     }).filter((c) => fieldKeys.has(c.field) && (!c.refField || fieldKeys.has(c.refField)))
     const openRawGroups = Array.isArray(openCard.entryGroups) && openCard.entryGroups.length
       ? openCard.entryGroups
@@ -5706,7 +5788,7 @@ export function apply(ctx, config) {
     }
     const openGroups = openRawGroups.map((g) => ({
       logic: g.logic === 'or' ? 'or' : 'and',
-      rawCount: (g.conditions || []).length,
+      rawCount: activeConds(g.conditions).length,
       conditions: resolveConds(g.conditions || [])
     }))
     const openConds = openGroups.length ? openGroups[0].conditions : []
@@ -5714,7 +5796,7 @@ export function apply(ctx, config) {
     if (!openGroups.some((g) => g.conditions.length)) throw bad('开仓卡没有结构化条件')
     if (!closeConds.length) throw bad('平仓卡没有结构化条件')
     if (openGroups.some((g) => g.conditions.length !== g.rawCount)) throw bad('开仓卡有条件列不在表里')
-    if (closeConds.length !== (closeCard.conditions || []).length) throw bad('平仓卡有条件列不在表里')
+    if (closeConds.length !== activeConds(closeCard.conditions).length) throw bad('平仓卡有条件列不在表里')
     if (openGroups.some((g) => g.conditions.some((c) => Number(c.fieldOffset) > 0 || Number(c.refOffset) > 0))
       || closeConds.some((c) => Number(c.fieldOffset) > 0 || Number(c.refOffset) > 0)) {
       throw bad('配对模式暂不支持条件里的「前N根」引用；请用单卡回测')
@@ -5764,7 +5846,18 @@ export function apply(ctx, config) {
     const match = (row, conds) => conds.every((c) => {
       const left = Number(row.values[c.field])
       let right
-      if (c.refField) {
+      if (c.calcExpr) {
+        const vars = {}
+        for (const f of fields) {
+          const n = Number(row.values[f.key])
+          if (Number.isFinite(n)) {
+            vars[f.key] = n
+            if (f.label) vars[f.label] = n
+          }
+        }
+        right = evalConditionExpr(c.calcExpr, vars)
+        if (right === null) right = NaN
+      } else if (c.refField) {
         const factor = Number(c.refFactor)
         right = Number(row.values[c.refField]) * (Number.isFinite(factor) && factor !== 0 ? factor : 1)
       } else {
@@ -5822,9 +5915,11 @@ export function apply(ctx, config) {
       const condLabelP = (c) => {
         const left = keyToLabelP.get(c.field) || c.field
         const unit = c.valueUnit || defaultConditionUnit(left)
-        const right = c.refField
-          ? (keyToLabelP.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
-          : String(c.value) + (unit && String(c.value).trim() !== '' ? unit : '')
+        const right = c.calcExpr
+          ? '计算类（' + c.calcExpr + '）'
+          : (c.refField
+              ? (keyToLabelP.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
+              : String(c.value) + (unit && String(c.value).trim() !== '' ? unit : ''))
         return left + ' ' + c.op + ' ' + right
       }
       for (let j = entryIdx + 1; j <= limit; j += 1) {
@@ -5984,6 +6079,24 @@ export function apply(ctx, config) {
         refField: refField ? (labelToKey.get(refField) || refField) : '',
         value
       })
+      const calcExpr = str(resolved.calcExpr).trim().slice(0, 200)
+      if (calcExpr) {
+        const allowed = {}
+        for (const f of fields) {
+          if (f.key) allowed[f.key] = 1
+          if (f.label) allowed[f.label] = 1
+        }
+        for (const name of DYN_FIELDS) allowed[name] = 1
+        if (evalConditionExpr(calcExpr, allowed) === null) {
+          throw bad('条件「计算类」表达式写错了（只支持字段名、数字和 + - * / 括号）：' + calcExpr)
+        }
+        resolved.calcExpr = calcExpr
+        resolved.refField = ''
+        resolved.refOffset = 0
+        resolved.refFactor = 1
+        resolved.value = ''
+        resolved.valueUnit = ''
+      }
       if (resolved.fieldOffset > 0 && DYN_FIELDS.includes(resolved.field)) throw bad('持仓计算类字段不支持取前N根：' + resolved.field)
       if (resolved.refField && resolved.refOffset > 0 && DYN_FIELDS.includes(resolved.refField)) throw bad('持仓计算类字段不支持取前N根：' + resolved.refField)
       return resolved
@@ -6128,7 +6241,23 @@ export function apply(ctx, config) {
       }
       let right
       let rightRaw
-      if (c.refField) {
+      if (c.calcExpr) {
+        const vars = {}
+        for (const f of fields) {
+          const n = Number(row.values[f.key])
+          if (Number.isFinite(n)) {
+            vars[f.key] = n
+            if (f.label) vars[f.label] = n
+          }
+        }
+        for (const name of DYN_FIELDS) {
+          const dv = dynValue(name)
+          if (dv !== undefined && Number.isFinite(dv)) vars[name] = dv
+        }
+        right = evalConditionExpr(c.calcExpr, vars)
+        if (right === null) right = NaN
+        rightRaw = c.calcExpr
+      } else if (c.refField) {
         const factor = Number(c.refFactor)
         const factorUse = Number.isFinite(factor) && factor !== 0 ? factor : 1
         if (refLag > 0) {
@@ -6160,12 +6289,13 @@ export function apply(ctx, config) {
       if (c.op === '==') return left === right
       return left !== right
     }
-    const passFilterAt = (idx) => filters.every((c) => matchCond(scoped[idx], c, undefined, idx))
+    const passFilterAt = (idx) => filters.every((c) => !c || c.enabled === false || matchCond(scoped[idx], c, undefined, idx))
     const condsMatch = (row, conds, logic, ctx, rowIndex) => {
-      if (!conds.length) return false
+      const active = (conds || []).filter((c) => c && c.enabled !== false)
+      if (!active.length) return false
       return logic === 'or'
-        ? conds.some((c) => matchCond(row, c, ctx, rowIndex))
-        : conds.every((c) => matchCond(row, c, ctx, rowIndex))
+        ? active.some((c) => matchCond(row, c, ctx, rowIndex))
+        : active.every((c) => matchCond(row, c, ctx, rowIndex))
     }
     // 时序情景在 idx 这根核对完时是否成立：锚点在 idx - 最大偏移，各 step 在锚点 + offset 那一根核对
     const groupHitAt = (g, idx, ctxGetter, minAnchorIdx) => {
@@ -6194,21 +6324,25 @@ export function apply(ctx, config) {
         const lagPrefix = (n) => (Number(n) > 0 ? '前' + Number(n) + '根' : '')
         const left = lagPrefix(c.fieldOffset) + (keyToLabel.get(c.field) || c.field)
         const unit = c.valueUnit || defaultConditionUnit(keyToLabel.get(c.field) || c.field)
-        const right = c.refField
-          ? lagPrefix(c.refOffset) + (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
-          : String(c.value) + (unit && String(c.value).trim() !== '' ? unit : '')
+        const right = c.calcExpr
+          ? '计算类（' + c.calcExpr + '）'
+          : (c.refField
+              ? lagPrefix(c.refOffset) + (keyToLabel.get(c.refField) || c.refField) + ' × ' + (Number.isFinite(Number(c.refFactor)) && Number(c.refFactor) !== 0 ? Number(c.refFactor) : 1)
+              : String(c.value) + (unit && String(c.value).trim() !== '' ? unit : ''))
         return left + ' ' + c.op + ' ' + right
       }
       const logicText = (logic) => (logic === 'or' ? '或' : '且')
       const stepText = (step) => {
+        const active = (step.conditions || []).filter((c) => c && c.enabled !== false)
         const prefix = step.offset === 0 ? '锚点（+0根，' : '锚点后+' + step.offset + '根（'
-        return prefix + logicText(step.logic) + '）：' + step.conditions.map(condLabel).join(step.logic === 'or' ? ' 或 ' : ' 且 ')
+        return prefix + logicText(step.logic) + '）：' + active.map(condLabel).join(step.logic === 'or' ? ' 或 ' : ' 且 ')
       }
       const groupText = (g, gi, kind) => {
         const prefix = kind === 'entry' ? '入场情景 ' + (gi + 1) : '情景' + (gi + 1)
         if (g.steps.length === 1) {
           const s = g.steps[0]
-          return prefix + '（' + logicText(s.logic) + '）：' + s.conditions.map(condLabel).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
+          const active = (s.conditions || []).filter((c) => c && c.enabled !== false)
+          return prefix + '（' + logicText(s.logic) + '）：' + active.map(condLabel).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
         }
         return prefix + '（时序）：' + g.steps.map(stepText).join('；')
       }
@@ -6267,7 +6401,7 @@ export function apply(ctx, config) {
           lowSeq[j - entryIdx] = runLow
           const ctx = { entry: entryCost, entryPrice, heldBars: j - entryIdx, high: runHigh, low: runLow }
           if (stopC.length) {
-            const stopHit = stopC.find((c) => matchCond(scoped[j], c, ctx, j))
+            const stopHit = stopC.find((c) => c && c.enabled !== false && matchCond(scoped[j], c, ctx, j))
             if (stopHit) {
               exitAtOpen = j + 1 <= limit && j + 1 <= lastIdx
               exitIdx = Math.min(j + 1, lastIdx, limit)

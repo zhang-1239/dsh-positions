@@ -35,6 +35,52 @@ window.__ModuleLoader__.load({
     const writeNet = (next) => {
       try { localStorage.setItem(NET_KEY, JSON.stringify(next)) } catch { /* ignore */ }
     }
+    // 顶部页签展示（本机设置）：持仓/策略/AI 默认展示，分红账本默认不展示
+    const TABS_KEY = 'dsh-positions-tabs'
+    const TABS_EVENT = 'dsh-positions-tabs'
+    const SETTINGS_CLOSE_EVENT = 'dsh-positions-settings-close'
+    const TAB_ITEMS = [
+      { key: 'positions', label: '持仓成本台', fallback: true },
+      { key: 'dividend', label: '分红账本', fallback: false },
+      { key: 'theory', label: '策略卡', fallback: true },
+      { key: 'ai', label: 'AI分析', fallback: true }
+    ]
+    const normalizeTabs = (raw) => {
+      const obj = raw && typeof raw === 'object' ? raw : {}
+      const next = {}
+      for (const item of TAB_ITEMS) {
+        next[item.key] = typeof obj[item.key] === 'boolean' ? obj[item.key] : item.fallback
+      }
+      if (!TAB_ITEMS.some((item) => next[item.key])) next.positions = true
+      return next
+    }
+    const readTabs = () => {
+      try { return normalizeTabs(JSON.parse(localStorage.getItem(TABS_KEY) || 'null')) } catch { return normalizeTabs(null) }
+    }
+    const writeTabs = (next) => {
+      try { localStorage.setItem(TABS_KEY, JSON.stringify(next)) } catch { /* ignore */ }
+    }
+    function useTabs() {
+      const [visible, setVisible] = useState(readTabs)
+      useEffect(() => {
+        const onTabs = (event) => setVisible(normalizeTabs(event && event.detail))
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener(TABS_EVENT, onTabs)
+        return () => {
+          if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener(TABS_EVENT, onTabs)
+        }
+      }, [])
+      const update = (next) => {
+        const normalized = normalizeTabs(next)
+        writeTabs(normalized)
+        setVisible(normalized)
+        try {
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent(TABS_EVENT, { detail: normalized }))
+          }
+        } catch { /* ignore */ }
+      }
+      return [visible, update]
+    }
     const DEFAULT_RULE = {
       commissionRate: 0.00025,
       minCommission: 5,
@@ -410,6 +456,7 @@ window.__ModuleLoader__.load({
   .pos-scenario-step { border:1.5px solid #6a86ba; border-radius:8px; padding:8px; margin-bottom:6px; background:#fff; }
   .pos-cond-row { display:flex; gap:6px; align-items:center; margin-bottom:6px; flex-wrap:wrap; }
   .pos-cond-side { display:flex; align-items:center; gap:6px; flex-wrap:wrap; padding:4px 6px; border:1px solid #b9c8e0; border-radius:8px; background:#f8fafc; }
+  .pos-cond-row.off .pos-cond-side, .pos-cond-row.off > select { opacity:.5; }
   .pos-cond-side-label { font-size:11px; color:#475467; font-weight:600; white-space:nowrap; }
 .pos-input.num { width:84px; text-align:right; }
 .pos-tabs { display:flex; gap:8px; align-items:center; }
@@ -3136,8 +3183,18 @@ window.__ModuleLoader__.load({
 
     function NetModal(props) {
       const { net, onChange, onClose, extra } = props
+      const [tabs, setTabs] = useTabs()
       const toggle = (key, value) => onChange(Object.assign({}, net, { [key]: value }))
-      return h(Modal, { title: '联网设置', onClose, maxWidth: 520 },
+      const checkedCount = TAB_ITEMS.filter((item) => tabs[item.key]).length
+      const close = () => {
+        if (onClose) onClose()
+        try {
+          if (typeof window !== 'undefined' && typeof window.dispatchEvent === 'function' && typeof CustomEvent === 'function') {
+            window.dispatchEvent(new CustomEvent(SETTINGS_CLOSE_EVENT))
+          }
+        } catch { /* ignore */ }
+      }
+      return h(Modal, { title: '联网设置', onClose: close, maxWidth: 520 },
         h('p', { className: 'pos-sub', style: { marginTop: 0 } },
           '控制各页面是否启用联网相关功能。插件进程本身没有出网权限，联网查询仍以「检索提示词 → 外部 AI → 导入」为主。'),
         h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', borderBottom: '1px solid #eef1f6' } },
@@ -3149,8 +3206,28 @@ window.__ModuleLoader__.load({
           h('span', { style: { fontSize: 13 } }, '持仓页允许联网'),
           h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '（默认关；关掉后「联网智能识别」不可开启）')),
         extra ? h('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid #eef1f6' } }, extra) : null,
+        h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid #eef1f6' } },
+          h('div', { style: { fontSize: 13, fontWeight: 600, color: '#344054', marginBottom: 2 } }, '页签展示'),
+          TAB_ITEMS.map((item, index) => h('label', {
+            key: item.key,
+            style: {
+              display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0',
+              borderBottom: index < TAB_ITEMS.length - 1 ? '1px solid #eef1f6' : undefined
+            }
+          },
+            h('input', {
+              type: 'checkbox',
+              checked: tabs[item.key],
+              disabled: tabs[item.key] && checkedCount === 1,
+              onChange: (e) => setTabs(Object.assign({}, tabs, { [item.key]: e.target.checked }))
+            }),
+            h('span', { style: { fontSize: 13 } }, item.label),
+            h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+              '（是否展示，默认为' + (item.fallback ? '是' : '否') + '）')
+          ))
+        ),
         h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 10 } },
-          h('button', { className: 'pos-btn', onClick: onClose }, '关闭'))
+          h('button', { className: 'pos-btn', onClick: close }, '关闭'))
       )
     }
 
@@ -3178,6 +3255,8 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
       const [busy, setBusy] = useState(false)
+      const [net, setNet] = useState(readNet)
+      const [netOpen, setNetOpen] = useState(false)
       const [form, setForm] = useState({ name: '', date: localToday(), side: '买入', price: '', qty: '', fee: '' })
       const [range, setRange] = useState({ start: '', end: '' })
       const [collapsed, setCollapsed] = useState({})
@@ -4021,6 +4100,11 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'pos-root' },
         h('style', null, CSS),
+        netOpen ? h(NetModal, {
+          net,
+          onChange: (next) => { setNet(next); writeNet(next) },
+          onClose: () => setNetOpen(false)
+        }) : null,
         h('div', { className: 'pos-wrap' },
           h('div', { className: 'pos-head' },
             h('div', null,
@@ -4028,6 +4112,7 @@ window.__ModuleLoader__.load({
               h('p', { className: 'pos-sub' }, '分红账本：买卖沿用持仓成本台同一份成交；按「轮次」结算投入、现金盈利和浮盈股数，再预测每年的分红。')
             ),
             h('div', { className: 'pos-head-actions' },
+              h('button', { className: 'pos-icon-btn', title: '联网设置', onClick: () => setNetOpen(true) }, '⚙'),
               h('button', { className: 'pos-btn', onClick: load, disabled: busy }, '重新读取')
             )
           ),
@@ -4700,23 +4785,13 @@ window.__ModuleLoader__.load({
 
     function PageTabs(props) {
       const { tab, onChange } = props
+      const [visibleTabs] = useTabs()
       return h('div', { className: 'pos-tabs' },
-        h('button', {
-          className: 'pos-tab' + (tab === 'positions' ? ' active' : ''),
-          onClick: () => onChange && onChange('positions')
-        }, '持仓成本台'),
-        h('button', {
-          className: 'pos-tab' + (tab === 'dividend' ? ' active' : ''),
-          onClick: () => onChange && onChange('dividend')
-        }, '分红账本'),
-        h('button', {
-          className: 'pos-tab' + (tab === 'theory' ? ' active' : ''),
-          onClick: () => onChange && onChange('theory')
-        }, '策略卡'),
-        h('button', {
-          className: 'pos-tab' + (tab === 'ai' ? ' active' : ''),
-          onClick: () => onChange && onChange('ai')
-        }, 'AI分析')
+        TAB_ITEMS.filter((item) => visibleTabs[item.key]).map((item) => h('button', {
+          key: item.key,
+          className: 'pos-tab' + (tab === item.key ? ' active' : ''),
+          onClick: () => onChange && onChange(item.key)
+        }, item.label))
       )
     }
 
@@ -4922,10 +4997,12 @@ window.__ModuleLoader__.load({
       const unit = !c.refField
         ? (c.valueUnit !== undefined && c.valueUnit !== null ? c.valueUnit : condDefaultUnit(c.field))
         : ''
-      const right = c.refField
-        ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
-        : ((String(c.value === undefined || c.value === null ? '' : c.value) || '—') + (unit && String(c.value === undefined || c.value === null ? '' : c.value).trim() !== '' ? unit : ''))
-      return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right
+      const right = c.calcExpr
+        ? '计算类（' + c.calcExpr + '）'
+        : (c.refField
+            ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
+            : ((String(c.value === undefined || c.value === null ? '' : c.value) || '—') + (unit && String(c.value === undefined || c.value === null ? '' : c.value).trim() !== '' ? unit : '')))
+      return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right + (c.enabled === false ? '（不应用）' : '')
     }
     const stepDisplayText = (s) => (Number(s.offset) === 0 ? '锚点（+0根，' : '锚点后+' + s.offset + '根（') + (s.logic === 'or' ? '或' : '且') + '）：' + (s.conditions || []).map(condDisplayText).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
     const scenarioDisplayText = (g) => {
@@ -6598,9 +6675,9 @@ window.__ModuleLoader__.load({
         })
         return groups
       })()
-      const fieldSelect = (value, onChange, placeholder) => {
+      const fieldSelect = (value, onChange, placeholder, width) => {
         const known = fieldGroups.some((g) => g.options.some((o) => o.value === value))
-        return h('select', { className: 'pos-select', style: { width: 170 }, value: value || '', onChange: (e) => onChange(e.target.value) },
+        return h('select', { className: 'pos-select', style: { width: width || 170 }, value: value || '', onChange: (e) => onChange(e.target.value) },
           h('option', { value: '' }, placeholder || '选列'),
           value && !known ? h('option', { value }, value + '（库里没有）') : null,
           fieldGroups.map((g) => h('optgroup', { key: g.label, label: g.label },
@@ -6623,59 +6700,96 @@ window.__ModuleLoader__.load({
             const autoUnit = !c.valueUnit || c.valueUnit === condDefaultUnit(c.field)
             update(Object.assign({ field: v }, autoUnit ? { valueUnit: condDefaultUnit(v) } : {}))
           }
-          return h('div', { key: ci, className: 'pos-cond-row' },
+          const enabled = c.enabled !== false
+          const mode = ['fixed', 'ref', 'calc'].includes(c.valueMode)
+            ? c.valueMode
+            : (c.calcExpr ? 'calc' : (c.refField ? 'ref' : 'fixed'))
+          const changeMode = (next) => {
+            if (next === 'ref') update({ valueMode: 'ref', value: '', valueUnit: '', calcExpr: '' })
+            else if (next === 'calc') update({ valueMode: 'calc', value: '', valueUnit: '', refField: '', refOffset: 0, refFactor: 1 })
+            else update({ valueMode: 'fixed', refField: '', refOffset: 0, refFactor: 1, calcExpr: '' })
+          }
+          return h('div', { key: ci, className: 'pos-cond-row' + (enabled ? '' : ' off') },
             h('div', { className: 'pos-cond-side' },
-              h('span', { className: 'pos-cond-side-label' }, '左边'),
               fieldSelect(c.field, changeField),
               lagField('字段取前', '字段取前 N 根的值（0/空=本根，1=前1根）；持仓计算类字段不支持取前 N 根',
                 Number(c.fieldOffset) > 0 ? c.fieldOffset : '', (e) => update({ fieldOffset: e.target.value }))),
             h('select', { className: 'pos-select', style: { width: 64 }, value: c.op, onChange: (e) => update({ op: e.target.value }) },
               ['>', '<', '>=', '<=', '==', '!='].map((o) => h('option', { key: o, value: o }, o))),
             h('div', { className: 'pos-cond-side' },
-              h('span', { className: 'pos-cond-side-label' }, '右边'),
-              h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-                h('span', { style: { fontSize: 11, color: '#475467', whiteSpace: 'nowrap' } }, '固定值'),
-                h('input', {
-                  className: 'pos-input', style: { width: 82 }, placeholder: '值',
-                  value: c.value,
-                  onChange: (e) => update({
-                    value: e.target.value,
-                    valueUnit: c.valueUnit || condDefaultUnit(c.field),
-                    refField: '', refOffset: 0, refFactor: 1
-                  })
-                }),
-                h('select', {
-                  className: 'pos-select', style: { width: 76 },
-                  title: '固定值单位（只标明口径，不会自动换算）',
-                  value: unitValue || '',
-                  onChange: (e) => update({ valueUnit: e.target.value })
-                },
-                  unitOptions.map((u) => h('option', { key: u || '-', value: u }, u || '单位')))),
-              h('span', { style: { fontSize: 11, color: '#667085', whiteSpace: 'nowrap' } }, '或'),
-              h('div', { style: { display: 'inline-flex', alignItems: 'center', gap: 6, flexWrap: 'wrap' } },
-                h('span', { style: { fontSize: 11, color: '#475467', whiteSpace: 'nowrap' } }, '比较列'),
-                fieldSelect(c.refField, (v) => {
-                  const patch = { refField: v }
-                  if (v) {
-                    patch.value = ''
-                    patch.valueUnit = ''
-                    if (!c.refField) { patch.refOffset = 0; patch.refFactor = 1 }
-                  }
-                  update(patch)
-                }, '比较列'),
-                lagField('比较列取前', '比较列取前 N 根的值（0/空=本根，1=前1根）；持仓计算类字段不支持取前 N 根',
-                  c.refField && Number(c.refOffset) > 0 ? c.refOffset : '', (e) => update({ refOffset: e.target.value })),
-                h('span', { style: { fontSize: 11, color: '#475467', whiteSpace: 'nowrap' } }, '×倍数'),
-                h('input', {
-                  className: 'pos-input', style: { width: 62 }, type: 'number', step: '0.001', placeholder: '1',
-                  title: '比较列的倍数（可小数，如 0.997）',
-                  value: c.refField ? (c.refFactor === undefined || c.refFactor === null ? '' : c.refFactor) : '',
-                  onChange: (e) => update({ refFactor: e.target.value })
-                }))),
-            h('button', { className: 'pos-mini', style: { marginBottom: 0 }, onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '', valueUnit: '', refField: '' }])) }, '+ 条件'),
+              h('select', {
+                className: 'pos-select', style: { width: 104 },
+                title: '右边取值方式：固定值 / 比较列（可取前N根、×系数） / 计算类',
+                value: mode,
+                onChange: (e) => changeMode(e.target.value)
+              },
+                h('option', { value: 'fixed' }, '固定值'),
+                h('option', { value: 'ref' }, '比较列×系数'),
+                h('option', { value: 'calc' }, '计算类')),
+              mode === 'fixed'
+                ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } },
+                    h('input', {
+                      className: 'pos-input', style: { width: 82 }, placeholder: '值',
+                      value: c.value,
+                      onChange: (e) => update({
+                        value: e.target.value,
+                        valueMode: 'fixed',
+                        valueUnit: c.valueUnit || condDefaultUnit(c.field),
+                        refField: '', refOffset: 0, refFactor: 1,
+                        calcExpr: ''
+                      })
+                    }),
+                    h('select', {
+                      className: 'pos-select', style: { width: 72 },
+                      title: '固定值单位（只标明口径，不会自动换算）',
+                      value: unitValue || '',
+                      onChange: (e) => update({ valueUnit: e.target.value, valueMode: 'fixed' })
+                    },
+                      unitOptions.map((u) => h('option', { key: u || '-', value: u }, u || '单位'))))
+                : mode === 'ref'
+                  ? h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } },
+                      fieldSelect(c.refField, (v) => {
+                        const patch = { valueMode: 'ref', refField: v }
+                        if (v) {
+                          patch.value = ''
+                          patch.valueUnit = ''
+                          patch.calcExpr = ''
+                          if (!c.refField) { patch.refOffset = 0; patch.refFactor = 1 }
+                        }
+                        update(patch)
+                      }, '比较列', 145),
+                      lagField('取前', '比较列取前 N 根的值（0/空=本根，1=前1根）；持仓计算类字段不支持取前 N 根',
+                        c.refField && Number(c.refOffset) > 0 ? c.refOffset : '', (e) => update({ refOffset: e.target.value, valueMode: 'ref' })),
+                      h('span', { style: { fontSize: 11, color: '#475467', whiteSpace: 'nowrap' } }, '×'),
+                      h('input', {
+                        className: 'pos-input', style: { width: 62 }, type: 'number', step: '0.001', placeholder: '1',
+                        title: '比较列的倍数（可小数，如 0.997）',
+                        value: c.refField ? (c.refFactor === undefined || c.refFactor === null ? '' : c.refFactor) : '',
+                        onChange: (e) => update({ refFactor: e.target.value, valueMode: 'ref' })
+                      }))
+                  : h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 6 } },
+                      h('input', {
+                        className: 'pos-input', style: { width: 165, fontFamily: 'Consolas, monospace' }, placeholder: '入场价 + 0.6',
+                        title: '计算类：字段名/数字 + - * / 和括号，例如 入场价 + 0.6（比入场价高 6 毛）、成本价 × 1.05',
+                        value: c.calcExpr || '',
+                        onChange: (e) => update({
+                          valueMode: 'calc',
+                          calcExpr: e.target.value,
+                          value: '',
+                          valueUnit: '',
+                          refField: '', refOffset: 0, refFactor: 1
+                        })
+                      }))),
+            h('button', { className: 'pos-mini', style: { marginBottom: 0 }, onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '', valueMode: 'fixed', enabled: true, valueUnit: '', refField: '', calcExpr: '' }])) }, '+ 条件'),
+            h('label', {
+              title: '取消勾选后保留这条条件，但回测时暂不使用',
+              style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 11, color: '#475467', whiteSpace: 'nowrap' }
+            },
+              h('input', { type: 'checkbox', checked: enabled, onChange: (e) => update({ enabled: e.target.checked }) }),
+              '应用'),
             h('button', { className: 'pos-link danger', onClick: () => apply((list || []).filter((_, i) => i !== ci)) }, '删除'))
         }),
-        (list || []).length ? null : h('button', { className: 'pos-mini', onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '', valueUnit: '', refField: '' }])) }, '+ 条件'))
+        (list || []).length ? null : h('button', { className: 'pos-mini', onClick: () => apply((list || []).concat([{ field: '', op: '>', value: '', valueMode: 'fixed', enabled: true, valueUnit: '', refField: '', calcExpr: '' }])) }, '+ 条件',))
 
       // 一个情景的编辑器：单根（当前根）或时序（锚点 + 偏移根）
       const scenarioEditor = (g, gi, title, groups, setGroups) => {
@@ -6782,7 +6896,9 @@ window.__ModuleLoader__.load({
         h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
           '条件行里的「字段取前 / 比较列取前」：以这条条件所在的那一根为基准，0/空=本根，1=前1根；它只读那个字段/比较列的历史值，不是这一根的序号（序号写在上面的「锚点后第 N 根」）。例：字段[均价线] > 比较列[均价线]、比较列取前=1 → 本根均价线 > 前1根均价线。持仓计算类字段不支持取前N根，跨日/跨午休按上一根有效K线算。'),
         h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
-          '一条条件 = 左边（字段 + 字段取前）比较符 右边。右边固定值和比较列两块一直同时显示：填固定值会清掉比较列，选比较列会清掉固定值；固定值可标单位（% / 元 / 手 / 股 / 根 / 数量 / 次，只标明口径、不自动换算），比较列始终显示取前根数和 ×倍数。百分比条件请选百分比字段（如日内开涨幅）再写固定值。'),
+          '一条条件 = 字段 + 字段取前，比较符，取值。取值用「取值方式」下拉切固定值 / 比较列×系数 / 计算类，只显示当前方式；固定值可标单位（% / 元 / 手 / 股 / 根 / 数量 / 次，只标明口径、不自动换算），比较列可填取前根数和 ×倍数。百分比条件请选百分比字段（如日内开涨幅）再写固定值。取消勾选「应用」后这条条件保留，但回测时暂时跳过。'),
+        h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
+          '「计算类」可直接写字段和数字的算式（+ - * / 和括号），例如 入场价 + 0.6 表示比入场价高 6 毛卖出、成本价 × 1.05 表示比成本高 5%、(最高 + 最低) / 2。持仓计算类字段（现价 / 成本价 / 入场价 / 持仓涨幅 / 持有根数 / 回撤…）和其他表字段都能写进算式；写错字段名回测时会报错。'),
         h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '过滤信号（全部满足才允许开仓；可空）'),
         slotEditor(draft.filters || [], (list) => setDraft(Object.assign({}, draft, { filters: list }))),
         h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '入场情景（任一情景满足就入场；每个情景可选单根或时序）'),
@@ -10457,10 +10573,12 @@ window.__ModuleLoader__.load({
                                 const unit = !c.refField
                                   ? (c.valueUnit !== undefined && c.valueUnit !== null ? c.valueUnit : condDefaultUnit(c.field))
                                   : ''
-                                const right = c.refField
-                                  ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
-                                  : ((String(c.value === undefined || c.value === null ? '' : c.value) || '—') + (unit && String(c.value === undefined || c.value === null ? '' : c.value).trim() !== '' ? unit : ''))
-                                return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right
+                                const right = c.calcExpr
+                                  ? '计算类（' + c.calcExpr + '）'
+                                  : (c.refField
+                                      ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
+                                      : ((String(c.value === undefined || c.value === null ? '' : c.value) || '—') + (unit && String(c.value === undefined || c.value === null ? '' : c.value).trim() !== '' ? unit : '')))
+                                return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right + (c.enabled === false ? '（不应用）' : '')
                               }
                               const condLines = (list) => (list && list.length ? list.map(condText).join('；') : '无')
                               const stepText = (s) => (Number(s.offset) === 0 ? '锚点（+0根，' : '锚点后+' + s.offset + '根（') + (s.logic === 'or' ? '或' : '且') + '）：' + (s.conditions || []).map(condText).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
@@ -11056,6 +11174,8 @@ window.__ModuleLoader__.load({
     function AiPage(props) {
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
+      const [net, setNet] = useState(readNet)
+      const [netOpen, setNetOpen] = useState(false)
       const [selected, setSelected] = useState('')
       const [addOpen, setAddOpen] = useState(false)
       const [addQ, setAddQ] = useState('')
@@ -11852,6 +11972,11 @@ window.__ModuleLoader__.load({
 
       return h('div', { className: 'pos-root pos-ai-root' },
         h('style', null, CSS),
+        netOpen ? h(NetModal, {
+          net,
+          onChange: (next) => { setNet(next); writeNet(next) },
+          onClose: () => setNetOpen(false)
+        }) : null,
         h('div', { className: 'pos-wrap' },
           h('div', { className: 'pos-head' },
             h('div', null,
@@ -11868,7 +11993,8 @@ window.__ModuleLoader__.load({
                   }, '对比'))),
               h('p', { className: 'pos-sub' },
                 '单股逐只对话；对比模式勾选多只股票 × 多个周期，AI 一起出关键字 · 数据来自东方财富公开接口')
-            )
+            ),
+            h('button', { className: 'pos-icon-btn', title: '联网设置', style: { marginLeft: 'auto' }, onClick: () => setNetOpen(true) }, '⚙')
           ),
           error ? h('div', { className: 'pos-error' }, error) : null,
           !data
@@ -11998,16 +12124,31 @@ window.__ModuleLoader__.load({
     function Workbench() {
       // 记住上次停留的顶层页签（存在 sessionStorage：刷新/切走后还在，DSH 重启后恢复默认）
       const readTab = () => {
+        const visible = readTabs()
         try {
           const v = sessionStorage.getItem('pos.workbench.tab')
-          return v === 'theory' || v === 'ai' || v === 'positions' || v === 'dividend' ? v : 'positions'
-        } catch { return 'positions' }
+          if (v && visible[v]) return v
+        } catch { /* ignore */ }
+        const first = TAB_ITEMS.find((item) => visible[item.key])
+        return first ? first.key : 'positions'
       }
       const [tab, setTab0] = useState(readTab)
       const setTab = (next) => {
         setTab0(next)
         try { sessionStorage.setItem('pos.workbench.tab', next) } catch { /* ignore */ }
       }
+      useEffect(() => {
+        const onSettingsClose = () => {
+          const visible = readTabs()
+          if (visible[tab]) return
+          const first = TAB_ITEMS.find((item) => visible[item.key])
+          if (first) setTab(first.key)
+        }
+        if (typeof window !== 'undefined' && window.addEventListener) window.addEventListener(SETTINGS_CLOSE_EVENT, onSettingsClose)
+        return () => {
+          if (typeof window !== 'undefined' && window.removeEventListener) window.removeEventListener(SETTINGS_CLOSE_EVENT, onSettingsClose)
+        }
+      }, [tab])
       // 各页面各自挂载一次、用 display 切换：来回切页签不再重新拉数据
       return h('div', { style: { position: 'relative', height: '100%', minHeight: 0 } },
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'positions' ? 'block' : 'none' } }, h(Page, { onTab: setTab })),

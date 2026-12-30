@@ -1576,6 +1576,52 @@ try {
   assert.ok(Math.abs(metrics.maxDrawdown - (1 - 1.0241 / 1.1)) < 1e-9, '最大回撤按逐笔复利净值计算')
   assert.ok(Math.abs(metrics.cumulativeReturn - (1.1 * 0.95 * 0.98 * 1.03 - 1)) < 1e-9, '累计净收益率按逐笔复利计算')
   assert.ok(Math.abs(metrics.equityMaxDrawdown - (1 - 1.0241 / 1.1)) < 1e-9, '累计最大回撤按逐笔复利净值计算')
+  // 条件「计算类」右侧值：入场价 + 0.06（涨 6 分钱；元/毛只是例子）
+  assert.strictEqual(__test.evalConditionExpr('入场价 + 0.6', { 入场价: 10 }), 10.6, '计算类：字段 + 数字')
+  assert.strictEqual(__test.evalConditionExpr('(最高 + 最低) / 2', { 最高: 11, 最低: 9 }), 10, '计算类：括号与四则运算')
+  assert.strictEqual(__test.evalConditionExpr('换手% + 1', { '换手%': 2 }), 3, '计算类：带 % 的字段名')
+  assert.strictEqual(__test.evalConditionExpr('入场价 + ', { 入场价: 10 }), null, '计算类：语法不完整返回 null')
+  assert.strictEqual(__test.evalConditionExpr('不存在 + 1', { 入场价: 10 }), null, '计算类：未知字段返回 null')
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: 'card-calc', name: '计算类卡', action: 'wait',
+        conditions: [{ field: '现价', op: '>=', value: 1 }],
+        exitConditions: [{ field: '现价', op: '>=', value: '', calcExpr: '入场价 + 0.06' }]
+      }
+    }
+  })
+  const calcRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-calc', datasetId: 'ds-dyn2', priceField: 'd2_close', holdDays: 10 }
+  })
+  assert.strictEqual(calcRun.status, 200, '计算类条件应能回测：' + JSON.stringify(calcRun.body && calcRun.body.error))
+  const calcCardStored = calcRun.body.theory.cards.find((c) => c.id === 'card-calc')
+  assert.strictEqual(calcCardStored.exitConditions[0].calcExpr, '入场价 + 0.06', '计算类表达式应保存')
+  const calcDetail = (await post('/theory/action', { type: 'getBacktest', payload: { id: calcRun.body.theory.backtests[0].id } })).body.theory.lastRunDetail
+  assert.strictEqual(calcDetail.trades.length, 1, '计算类条件应产出 1 笔交易')
+  assert.strictEqual(Number(calcDetail.trades[0].openPrice), 1.02, '计算类卡入场价 = 1.02')
+  assert.strictEqual(Number(calcDetail.trades[0].closePrice), 1.1, '现价 >= 入场价 + 0.06 后下一根离场')
+  assert.ok(String(calcDetail.trades[0].reasonDetail || '').includes('入场价 + 0.06'), '离场原因应显示计算类表达式')
+  await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: 'card-calc-bad', name: '计算类错卡', action: 'wait',
+        conditions: [{ field: '现价', op: '>=', value: 1 }],
+        exitConditions: [{ field: '现价', op: '>=', calcExpr: '入场价 + ' }]
+      }
+    }
+  })
+  const calcBadRun = await post('/theory/action', {
+    type: 'runBacktest',
+    payload: { cardId: 'card-calc-bad', datasetId: 'ds-dyn2', priceField: 'd2_close', holdDays: 10 }
+  })
+  assert.strictEqual(calcBadRun.status, 400, '计算类表达式写错应报错')
+  assert.ok(String(calcBadRun.body && calcBadRun.body.error || '').includes('计算类'), '错误提示应说明计算类表达式')
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-calc', keepLogs: true } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: 'card-calc-bad', keepLogs: true } })
   const dyn2RunId = dyn2Run.body.theory.backtests[0].id
   const renameRes = await post('/theory/action', {
     type: 'updateBacktest', payload: { id: dyn2RunId, stockValue: ' 三花智控 ' }
@@ -1972,8 +2018,32 @@ try {
   assert.strictEqual(entryDetail.trades[0].entryGroup, 2, '交易应记录入场情景 2')
   assert.ok(/入场情景 2/.test(entryDetail.trades[0].entryDetail || ''), 'entryDetail 应写明入场情景：' + entryDetail.trades[0].entryDetail)
   assert.strictEqual(entryDetail.trades[0].exitGroup, 0, '强制离场没有出场情景')
+  const offCard = (await post('/theory/action', {
+    type: 'saveCard',
+    payload: {
+      card: {
+        id: '', name: '不应用条件测试卡', action: 'wait',
+        entryGroups: [{
+          logic: 'and',
+          conditions: [
+            { field: '收盘', op: '>', value: 0 },
+            { field: '收盘', op: '>', value: 999, enabled: false }
+          ]
+        }],
+        exitConditions: [{ field: '收盘', op: '>', value: 999 }],
+        stopConditions: []
+      }
+    }
+  })).body.theory.cards.find((c) => c.name === '不应用条件测试卡')
+  assert.strictEqual(offCard.entryGroups[0].conditions[1].enabled, false, '取消应用的条件应保存 enabled=false')
+  const offRun = await post('/theory/action', { type: 'runBacktest', payload: { cardId: offCard.id, datasetId: 'ds-entry', priceField: 'e2_close', holdDays: 0 } })
+  assert.strictEqual(offRun.status, 200, '不应用的条件应被跳过，回测不应被 false 条件挡住：' + JSON.stringify(offRun.body && offRun.body.error))
+  const offRunRec = offRun.body.theory.backtests[0]
+  assert.ok(offRunRec.summary.trades >= 1, '跳过不应用条件后应能产生交易')
+  assert.strictEqual(offRunRec.ruleSnapshot.entryGroups[0].conditions[1].enabled, false, '回测记录应保留不应用标记')
   await post('/theory/action', { type: 'deleteDataset', payload: { id: 'ds-entry' } })
   await post('/theory/action', { type: 'deleteCard', payload: { id: entryCard.id } })
+  await post('/theory/action', { type: 'deleteCard', payload: { id: offCard.id } })
   console.log('OK 入场情景：情景内 且/或 + 任一情景满足即入场')
 
   // 时序情景：锚点（偏移0）之后第 N 根核对，最大偏移那根触发

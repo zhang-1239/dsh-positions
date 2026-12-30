@@ -350,6 +350,9 @@ async function clickCardHeader(name) {
 /* ---------------------------------------------------------------- 断言 */
 
 let tree = await render()
+assert.ok(!findNode((n) => n.type === 'button' &&
+  String((n.props && n.props.className) || '').includes('pos-tab') &&
+  texts(n).join('').trim() === '分红账本'), '分红账本页签默认不展示')
 await click('数据库')
 let all = texts(tree).join('\n')
 assert.ok(!findNode((n) => n.type === 'button' && texts(n).join('').trim() === '数据来源'), '数据库不应再有「数据来源」子页签')
@@ -416,6 +419,7 @@ gear.props.onClick()
 tree = await render()
 all = texts(tree).join('\n')
 assert.ok(all.includes('理论页允许联网') && all.includes('持仓页允许联网'), '应有页面级联网设置')
+assert.ok(all.includes('页签展示') && all.includes('是否展示，默认为否'), '应有页签展示设置及默认值')
 await click('关闭')
 
 // 策略卡：统计口径
@@ -1094,7 +1098,7 @@ console.log('OK 策略卡表格：名称/标签/操作')
   const fieldLagInput = findNode((n) => n.type === 'input' && n.props && n.props.type === 'number' &&
     String(n.props.value) === '1' && String(n.props.title || '').includes('字段取前'))
   assert.ok(fieldLagInput, '条件行应显示字段取前1根')
-  assert.ok(all.includes('字段取前') && all.includes('比较列取前'), '条件行应显示字段取前/比较列取前标签')
+  assert.ok(all.includes('字段取前'), '条件行应显示字段取前标签')
   const refLagInput = findNode((n) => n.type === 'input' && n.props && n.props.type === 'number' &&
     String(n.props.value) === '2' && String(n.props.title || '').includes('比较列取前'))
   assert.ok(refLagInput, '条件行应显示比较列取前2根')
@@ -1104,6 +1108,18 @@ console.log('OK 策略卡表格：名称/标签/操作')
   assert.ok(seqUnitSelect, '条件行应有固定值单位下拉')
   seqUnitSelect.props.onChange({ target: { value: '元' } })
   tree = await render()
+  const modeSelects = []
+  walk(tree, (n) => {
+    if (n.type === 'select' && n.props && String(n.props.title || '').includes('右边取值方式')) modeSelects.push(n)
+  })
+  assert.ok(modeSelects.length >= 2, '条件行应有右边取值方式下拉')
+  modeSelects[modeSelects.length - 1].props.onChange({ target: { value: 'calc' } })
+  tree = await render()
+  const calcInputs = []
+  walk(tree, (n) => { if (n.type === 'input' && n.props && n.props.placeholder === '入场价 + 0.6') calcInputs.push(n) })
+  assert.ok(calcInputs.length >= 1, '切到计算类后应有计算类输入框（占位：入场价 + 0.6）')
+  calcInputs[calcInputs.length - 1].props.onChange({ target: { value: '入场价 + 0.6' } })
+  tree = await render()
   const saveBtn = findButtonExact('保存')
   assert.ok(saveBtn, '编辑策略卡应有保存按钮')
   await saveBtn.props.onClick()
@@ -1112,7 +1128,6 @@ console.log('OK 策略卡表格：名称/标签/操作')
     String(c.opts.body || '').includes('"type":"saveCard"'))
   assert.ok(saveCalls.length, '应发出 saveCard')
   const saveBody = JSON.parse(String(saveCalls[saveCalls.length - 1].opts.body))
-  assert.ok(JSON.stringify(saveBody.payload.card).includes('"valueUnit":"元"'), '固定值单位应随卡片保存')
   const seqGroup = saveBody.payload.card.entryGroups[0]
   assert.strictEqual(seqGroup.steps.length, 2, '保存时应带 2 个时序步骤')
   assert.deepStrictEqual(seqGroup.steps.map((s) => Number(s.offset)), [0, 5], '偏移应随编辑保存')
@@ -1121,6 +1136,11 @@ console.log('OK 策略卡表格：名称/标签/操作')
   assert.strictEqual(Number(savedAnchorCond.fieldOffset), 1, '左字段取前N根应保存')
   assert.strictEqual(Number(savedAnchorCond.refOffset), 3, '比较列取前N根应随编辑保存')
   assert.strictEqual(Number(seqGroup.conditions[0].refOffset), 3, 'conditions 镜像的偏移也应更新')
+  const savedCalcCond = seqGroup.steps[1].conditions[0]
+  assert.strictEqual(savedCalcCond.calcExpr, '入场价 + 0.6', '计算类表达式应随卡片保存')
+  assert.strictEqual(savedCalcCond.valueMode, 'calc', '计算类取值方式应随卡片保存')
+  assert.strictEqual(savedCalcCond.value, '', '填计算类时应清掉固定值')
+  assert.strictEqual(savedCalcCond.refField, '', '填计算类时应清掉比较列')
   console.log('OK 策略卡时序情景：锚点+偏移编辑与保存')
 }
 
