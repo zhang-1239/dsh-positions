@@ -182,9 +182,108 @@ const theory = {
   ]
 }
 
+/* 大盘页 fixture（0.51.0） */
+const marketDefaultConfig = {
+  version: 'market-v1',
+  updatedAt: '',
+  benchmarks: [
+    { id: 'sz399001', name: '深证成指', code: '399001', market: 'SZ', secid: '0.399001', tencent: 'sz399001', role: 'main', enabled: true, datasetId: 'ds-market-399001' },
+    { id: 'sh000300', name: '沪深300', code: '000300', market: 'SH', secid: '1.000300', tencent: 'sh000300', role: 'aux', enabled: true, datasetId: 'ds-market-000300' },
+    { id: 'sh000852', name: '中证1000', code: '000852', market: 'SH', secid: '1.000852', tencent: 'sh000852', role: 'ref', enabled: true, datasetId: 'ds-market-000852' }
+  ],
+  rules: {
+    maShort: 20, maLong: 60, slopeLookback: 5,
+    crash: { enabled: true, dayDropPct: -2.5, ret5Pct: -5 },
+    auxWeak: { enabled: true },
+    overheat: { enabled: true, ret20Pct: 10, ma20BiasPct: 8 },
+    intraday: { enabled: false, dropPct: -1 }
+  },
+  levels: {
+    3: { name: '进攻', positionCap: 1 },
+    2: { name: '正常', positionCap: 0.6 },
+    1: { name: '轻仓', positionCap: 0.25 },
+    0: { name: '禁止做多', positionCap: 0 }
+  },
+  globalFilter: { enabled: false, levels: [3, 2] }
+}
+const marketChecks = [
+  { key: 'closeAboveMa20', label: '收盘 > MA20', pass: true, actual: 35.71, target: 34.82 },
+  { key: 'closeAboveMa60', label: '收盘 > MA60', pass: true, actual: 35.71, target: 34.1 },
+  { key: 'ma20AboveMa60', label: 'MA20 > MA60', pass: true, actual: 34.82, target: 34.1 },
+  { key: 'ma20Rising', label: 'MA20 向上', pass: true, actual: 34.82, target: 34.41 }
+]
+const marketModifiers = [
+  { key: 'crashGuard', label: '急跌保护', enabled: true, hit: false, delta: 0, detail: '单日 -0.42%' },
+  { key: 'auxWeak', label: '辅基准走弱', enabled: true, hit: false, delta: 0, detail: '收盘 41.00 ≥ MA60 39.00' },
+  { key: 'overheat', label: '过热保护', enabled: true, hit: true, delta: -1, detail: '20 日涨幅 +10.8% ≥ +10%' },
+  { key: 'intradayWeak', label: '分时确认', enabled: false, hit: false, delta: 0, detail: '已关闭' }
+]
+const marketEnvToday = {
+  asOf: '2026-12-31', generatedAt: '2026-12-31T15:05:00+08:00', version: 'market-v1', configHash: 'abc123def456',
+  close: 35.71, changePct: -0.42,
+  level: 2, levelCode: 'L2', levelName: '正常', positionCap: 0.6, baseLevel: 3, score: 4,
+  checks: marketChecks, modifiers: marketModifiers, tags: ['多头排列', '缩量'],
+  reasons: ['基础分 4/4 → L3 进攻', '过热保护命中：20 日涨幅 +10.8% ≥ +10% → 降 1 档', '最终 L2 正常（仓位上限 60%）']
+}
+const marketFixture = {
+  version: 'market-v1',
+  configHash: 'abc123def456',
+  warnings: [],
+  config: JSON.parse(JSON.stringify(marketDefaultConfig)),
+  benchmarks: [
+    Object.assign({}, marketDefaultConfig.benchmarks[0], { status: { rows: 100, latestDate: '2026-12-31', datasetName: '大盘·深证成指·日线', datasetExists: true, hasData: true } }),
+    Object.assign({}, marketDefaultConfig.benchmarks[1], { status: { rows: 100, latestDate: '2026-12-31', datasetName: '大盘·沪深300·日线', datasetExists: true, hasData: true } }),
+    Object.assign({}, marketDefaultConfig.benchmarks[2], { status: { rows: 0, latestDate: '', datasetName: '', datasetExists: false, hasData: false } })
+  ],
+  current: marketEnvToday,
+  history: [
+    Object.assign({}, marketEnvToday, { asOf: '2026-12-30', date: '2026-12-30', level: 3, levelCode: 'L3', levelName: '进攻', positionCap: 1, close: 35.86, changePct: 1.2, tags: ['多头排列'], modifiers: [] }),
+    Object.assign({}, marketEnvToday, { date: '2026-12-31' })
+  ],
+  cards: [
+    { id: 'card-1', name: '缩量反抽', marketFilter: { mode: 'inherit', levels: [3, 2] }, effective: { active: false, levels: [3, 2, 1, 0], mode: 'inherit', source: 'off' }, allowedToday: true }
+  ],
+  datasets: [
+    { id: 'ds-market-399001', name: '大盘·深证成指·日线', rowCount: 100, updatedAt: '' },
+    { id: 'ds-1', name: '板块强度', rowCount: 1, updatedAt: '' }
+  ],
+  hasMain: true,
+  mainBenchmarkId: 'sz399001'
+}
+const marketCalls = []
+
 const calls = []
 globalThis.fetch = async (url, opts = {}) => {
   calls.push({ url, opts })
+  if (String(url).startsWith('/market/')) {
+    if (String(url).startsWith('/market/state')) {
+      return { ok: true, status: 200, json: async () => ({ ok: true, market: marketFixture }) }
+    }
+    const mbody = JSON.parse(opts.body || '{}')
+    marketCalls.push({ type: mbody.type, payload: mbody.payload || {} })
+    if (mbody.type === 'saveMarketConfig') {
+      marketFixture.config = JSON.parse(JSON.stringify(mbody.payload.config))
+      marketFixture.configHash = 'changed-after-save'
+      marketFixture.warnings = []
+    }
+    if (mbody.type === 'resetMarketConfig') {
+      marketFixture.config = JSON.parse(JSON.stringify(marketDefaultConfig))
+      marketFixture.configHash = 'abc123def456'
+    }
+    if (mbody.type === 'updateMarketBars') {
+      const b = marketFixture.benchmarks.find((x) => x.id === mbody.payload.benchmarkId)
+      if (b) b.status = { rows: 120, latestDate: '2027-01-05', datasetName: '大盘·深证成指·日线', datasetExists: true, hasData: true }
+    }
+    return {
+      ok: true,
+      status: 200,
+      json: async () => ({
+        ok: true,
+        market: marketFixture,
+        update: { benchmarkId: mbody.payload.benchmarkId, name: '深证成指', rows: 120, added: 20, updated: 100, latestDate: '2027-01-05', source: '东方财富' }
+      })
+    }
+  }
   if (opts.method === 'POST') {
     const body = JSON.parse(opts.body || '{}')
     if (body.type === 'saveDataset' && body.payload && body.payload.dataset) {
@@ -208,6 +307,17 @@ globalThis.fetch = async (url, opts = {}) => {
     if (body.type === 'updateBacktest' && Array.isArray(theory.backtests)) {
       const run = theory.backtests.find((x) => x.id === body.payload.id)
       if (run) run.stockValue = body.payload.stockValue
+    }
+    if (body.type === 'getTradeWindow') {
+      theory.lastWindow = {
+        runId: body.payload.runId, index: body.payload.index, entry: 1, exit: 2, before: 20, after: 12,
+        vwapLabel: '均价线', labels: {}, at: '',
+        bars: [
+          { t: '2026-12-16 14:30', o: 10, h: 10.1, l: 9.95, c: 10.05, v: 100, rsi6: 50, rsi12: 50, dif: 0.01, dea: 0.02, hist: -0.01, vwap: 10, hit: false },
+          { t: '2026-12-16 14:31', o: 10.05, h: 10.2, l: 10, c: 10.15, v: 120, rsi6: 60, rsi12: 55, dif: 0.02, dea: 0.02, hist: 0.002, vwap: 10.05, hit: true },
+          { t: '2026-12-16 14:32', o: 10.15, h: 10.25, l: 10.05, c: 10.2, v: 130, rsi6: 70, rsi12: 60, dif: 0.03, dea: 0.02, hist: 0.006, vwap: 10.1, hit: false }
+        ]
+      }
     }
     if (body.type === 'previewStandard') {
       theory.lastFieldPreview = { ok: true, rows: 3, computed: 2, counts: { 低: 1, 高: 1 }, samples: [{ date: '2026-01-05', result: { band: '低' } }] }
@@ -422,8 +532,8 @@ assert.ok(all.includes('理论页允许联网') && all.includes('持仓页允许
 assert.ok(all.includes('页签展示') && all.includes('是否展示，默认为否'), '应有页签展示设置及默认值')
 await click('关闭')
 
-// 策略卡：统计口径
-await clickTheoryTab('策略卡')
+// 策略卡已合并到回测页上半部分，原「策略卡」子页签删除
+await clickTheoryTab('回测')
 all = texts(tree).join('\n')
 assert.ok(all.includes('缩量反抽'), '应显示策略卡名')
 // 适用字段/标签已从列表移除（策略直接读数据集字段），不再断言标签展示
@@ -440,8 +550,10 @@ assert.ok(all.includes('卖出'), '策略卡应显示「卖出」状态标签')
 assert.ok(!all.includes('策略卡统计'), '顶部重复的策略卡统计表应已删除（下方主表已有验证/胜率）')
 console.log('FILTER DEBUG', all.split('\n').filter((l) => /全部|实盘策略|买入|卖出|空策略|等待/.test(l)).slice(0, 12).join(' || '))
   assert.ok(all.includes('全部 1') && all.includes('实盘策略 0') && all.includes('买入 0') && all.includes('卖出 1') && all.includes('空策略 0'), '应有按类型的筛选与数量')
-const cardTab = findTheoryTab('策略卡')
+const cardTab = findTheoryTab('回测')
 assert.ok(String(cardTab.props.className).includes('pos-theory-tab'), '理论库页签应使用加大样式')
+assert.ok(!findTheoryTab('策略卡'), '「策略卡」子页签应已删除')
+assert.ok(findTheoryTab('灵感') && findTheoryTab('回测') && findTheoryTab('交易日志') && findTheoryTab('数据库'), '应只剩 4 个子页签')
 console.log('OK 策略卡统计：回测 3 列 + 交易 3 列（回测 66.7% 2/3 / 1.50；交易 100% 1/1 / 2.50）')
 console.log('OK 量化状态：卖出小点标签 + 全部/买入/卖出/等待 筛选')
 
@@ -498,17 +610,43 @@ await clickExact('编辑')
     const input = slotInput(label)
     assert.ok(input && input.props.checked === true, '勾全天应自动勾上：' + label)
   }
+  // 适用时间类别挪到适用时间周期后面同一行；说明小字收进「标题」后面的 ⓘ 弹窗
+  const timeRow = findNode((n) => n.type === 'div' && Array.isArray(n.children) &&
+    n.children.some((c) => c && c.type === 'strong' && texts(c).join('').trim() === '适用时间周期') &&
+    n.children.some((c) => c && c.type === 'label' && texts(c).join('').includes('全天（9:30-15:00）')))
+  assert.ok(timeRow, '适用时间类别应和适用时间周期排在同一行')
+  const timeChildren = timeRow.children
+  const periodIdx = timeChildren.findIndex((c) => c && c.type === 'strong' && texts(c).join('').trim() === '适用时间周期')
+  const slotIdx = timeChildren.findIndex((c) => c && c.type === 'strong' && texts(c).join('').trim() === '适用时间类别')
+  assert.ok(slotIdx > periodIdx, '适用时间类别应在适用时间周期后面')
+  const editorText = texts(tree).join('\n')
+  assert.ok(!editorText.includes('字段下拉里的「持仓计算类」'), '说明小字不应再直接铺在策略卡编辑器里')
+  const helpBtn = findNode((n) => n.type === 'button' && texts(n).join('').trim() === 'ⓘ' &&
+    String((n.props && n.props.title) || '').includes('策略卡填写说明'))
+  assert.ok(helpBtn, '标题后面应有填写说明小图标 ⓘ')
+  await helpBtn.props.onClick({ stopPropagation() {} })
+  tree = await render()
+  const helpText = texts(tree).join('\n')
+  assert.ok(helpText.includes('字段下拉里的「持仓计算类」') && helpText.includes('一条条件 = 字段') && helpText.includes('「计算类」可直接写字段和数字的算式'),
+    '点 ⓘ 应弹窗展示原来的说明文字')
+  await clickExact('知道了')
   console.log('OK 策略卡字段分类：同花顺原字段固定顺序 / 快速补列 / 用户本地字段 / 比较列下拉 / 全天联动')
 }
 await clickExact('取消')
 
 // 回测：选规则 + 选数据 + 流式说明
-await click('回测')
+await clickTheoryTab('回测')
 all = texts(tree).join('\n')
 assert.ok(all.includes('开始回测'), '回测页应有开始回测')
-assert.ok(all.includes('回测指标（行=策略卡，列=股票）'), '顶部矩阵应改成回测指标')
-assert.ok(all.includes('格内顺序：期望值 · 盈利因子 · 最大回撤'), '顶部只写一次指标名')
-assert.ok(all.includes('2.00% · 1.80 · 3.50%'), '顶部矩阵单元格只显示三个值')
+assert.ok(!all.includes('回测指标（行=策略卡，列=股票）'), '回测指标默认应收起')
+const metricsBtn = findNode((n) => n.type === 'button' && texts(n).join('').trim().startsWith('回测指标'))
+assert.ok(metricsBtn, '应有小的「回测指标」展开按钮')
+metricsBtn.props.onClick()
+tree = await render()
+all = texts(tree).join('\n')
+assert.ok(all.includes('回测指标（行=策略卡，列=股票）'), '点开按钮后应展示回测指标矩阵')
+assert.ok(all.includes('格内顺序：期望值 · 盈利因子 · 最大回撤'), '展开后应有指标说明')
+assert.ok(all.includes('2.00% · 1.80 · 3.50%'), '展开后矩阵单元格只显示三个值')
 assert.ok(all.includes('流式读取'), '回测页应说明不会整表加载')
 assert.ok(all.includes('数据范围'), '数据范围应有加粗标题')
 assert.ok(all.includes('持有周期'), '数据范围上面应有加粗的持有周期标题')
@@ -563,11 +701,30 @@ assert.ok(findNode((n) => n.type === 'select' && (n.children || []).some((c) => 
   '价格列后面应有可选字段的下拉框')
 assert.ok(!all.includes('卖信号'), '买信号/卖信号下拉框应已删除')
 {
+  // 费用按钮：在「新增」左边；券商/费率/滑点收进弹窗；股票类型留在表单、排在入场方式之后
+  const feeBtn = findButtonExact('费用')
+  assert.ok(feeBtn, '回测按钮行应有「费用」按钮')
+  const pageText = texts(tree).join('\n')
+  assert.ok(pageText.indexOf('下一根开盘买入') < pageText.indexOf('股票类型'), '股票类型应排在「下一根开盘买入」后面')
+  const btnRow = findNode((n) => n.type === 'div' && Array.isArray(n.children) &&
+    n.children.some((c) => c && c.type === 'button' && texts(c).join('').trim() === '费用') &&
+    n.children.some((c) => c && c.type === 'button' && texts(c).join('').trim() === '新增'))
+  assert.ok(btnRow, '费用按钮应和新增按钮在同一行')
+  const rowLabels = btnRow.children.filter((c) => c && c.type === 'button').map((c) => texts(c).join('').trim())
+  assert.ok(rowLabels.indexOf('费用') >= 0 && rowLabels.indexOf('费用') < rowLabels.indexOf('新增'), '费用按钮应排在「新增」左边')
+  assert.ok(!findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '券商名称（记录用）'),
+    '券商/费率/滑点字段应收进「费用」弹窗，不再直接铺在表单里')
+  await feeBtn.props.onClick()
+  tree = await render()
+  all = texts(tree).join('\n')
+  for (const label of ['券商名称', '佣金率', '印花税(买)', '印花税(卖)', '过户费', '其他费率', '滑点']) {
+    assert.ok(all.includes(label), '费用弹窗应包含：' + label)
+  }
+  assert.ok(findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '券商名称（记录用）'), '费用弹窗应有券商名称字段')
   const feeTypeSelect = findNode((n) => n.type === 'select' &&
     (n.children || []).some((o) => o && o.type === 'option' && texts(o).join('').trim() === 'A股') &&
     (n.children || []).some((o) => o && o.type === 'option' && texts(o).join('').trim() === '港股'))
-  assert.ok(feeTypeSelect, '手续费区应有股票类型 A股/ETF/港股')
-  assert.ok(findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '券商名称（记录用）'), '手续费区应有券商名称字段')
+  assert.ok(feeTypeSelect, '表单里应有股票类型 A股/ETF/港股')
   feeTypeSelect.props.onChange({ target: { value: 'ETF' } })
   tree = await render()
   assert.strictEqual(String(findNode((n) => n.type === 'input' && String((n.props && n.props.title) || '').includes('买卖双边佣金率')).props.value), '0.00601', '切到 ETF 应自动带入 ETF 佣金率')
@@ -576,6 +733,8 @@ assert.ok(!all.includes('卖信号'), '买信号/卖信号下拉框应已删除'
   tree = await render()
   assert.strictEqual(String(findNode((n) => n.type === 'input' && String((n.props && n.props.title) || '').includes('买卖双边佣金率')).props.value), '0.025', '切回 A股应自动带入 A股佣金率')
   assert.strictEqual(String(findNode((n) => n.type === 'input' && String((n.props && n.props.title) || '').includes('卖出印花税率')).props.value), '0.05', 'A股卖出印花税应为 0.05')
+  await clickExact('完成')
+  assert.ok(!findNode((n) => n.type === 'input' && n.props && n.props.placeholder === '券商名称（记录用）'), '点完成后费用弹窗应关闭')
 }
 await click('历史回测')
 all = texts(tree).join('\n')
@@ -729,6 +888,17 @@ assert.ok(findButtonExact('导出表格（CSV）'), '测算详情应有导出表
 }
 assert.ok(!all.includes('配对交易明细') && !all.includes('情景组合统计（入场情景 → 离场）'), '配对明细说明和情景组合统计说明应删除')
 assert.ok(all.includes('笔数（实际成交3笔）'), '组合统计表头应在笔数后显示实际成交笔数')
+{
+  const seeK = findNode((n) => n.type === 'button' && texts(n).join('').trim() === '看K线')
+  assert.ok(seeK, '交易明细行应有「看K线」按钮')
+  await seeK.props.onClick()
+  tree = await render()
+  all = texts(tree).join('\n')
+  assert.ok(all.includes('K 线 · 第 1 笔'), '点「看K线」后应正常渲染K线窗口（不能白屏）')
+  assert.ok(all.includes('成交量') && all.includes('RSI6 / RSI12') && all.includes('MACD(12,26,9)'),
+    '看K线窗口应包含成交量 / RSI / MACD 副图')
+  assert.ok(all.includes('收起'), '看K线窗口应有收起按钮')
+}
 {
   const sortButtons = []
   walk(tree, (n) => {
@@ -1030,7 +1200,7 @@ console.log('OK 文本字段：点设置直接编辑 / 逻辑条件可改 / 保�
 }
 
 await clickExact('关闭')
-await clickTheoryTab('策略卡')
+await clickTheoryTab('回测')
 
 // 交易日志：孤儿日志不再隐藏，并新增阶段、盈亏比列
 await click('交易日志')
@@ -1043,7 +1213,7 @@ assert.ok(all.includes('1 条日志所属的策略卡已删除'), '应提示孤�
 console.log('OK 交易日志：阶段 / 盈亏比 / 孤儿日志提示')
 
 // 策略卡改为表格：行内展示标签/统计/操作
-await clickTheoryTab('策略卡')
+await clickTheoryTab('回测')
 all = texts(tree).join('\n')
 assert.ok(all.includes('缩量反抽'), '表格应显示策略卡名')
 assert.ok(all.includes('信号测试-卖出'), '卖出卡应标「信号测试-卖出」')
@@ -1281,6 +1451,150 @@ function findNodeIn(node, pred) {
   })
   assert.ok(texts(minuteChart).join('').includes('蓝线 价格') && texts(minuteChart).join('').includes('黄线 均价'), '分时图应有价格/均价线说明')
   console.log('OK AI K线图：日线蜡烛 + MA5/MA20 + 分时价格/均价线')
+}
+
+/* ============================== 大盘页（0.51.0） ============================== */
+{
+  const MarketPage = mod.__test.MarketPage
+  assert.ok(MarketPage, 'client.js 需要导出 __test.MarketPage')
+  hook.states = []
+  hook.effects = new Set()
+  hook.cursor = 0
+  let mktTree = MarketPage({})
+  await new Promise((r) => setTimeout(r, 10))
+  hook.cursor = 0
+  mktTree = MarketPage({})
+  const renderMkt = async () => { hook.cursor = 0; mktTree = MarketPage({}); return mktTree }
+  const mktFind = (pred) => {
+    let hit = null
+    walk(mktTree, (n) => { if (!hit && pred(n)) hit = n })
+    return hit
+  }
+  const mktTexts = () => texts(mktTree).join('\n')
+  const mktButton = (label) => mktFind((n) => n.type === 'button' && texts(n).join('').includes(label))
+  const mktClick = async (label) => {
+    const btn = mktButton(label)
+    assert.ok(btn, '找不到大盘页按钮：' + label)
+    await btn.props.onClick()
+    await renderMkt()
+  }
+
+  // 顶部页签：大盘在策略卡之后、AI分析之前
+  const tabButtons = []
+  walk(mktTree, (n) => {
+    if (n.type === 'button' && String((n.props && n.props.className) || '').includes('pos-tab')) tabButtons.push(texts(n).join('').trim())
+  })
+  assert.ok(tabButtons.includes('大盘'), '顶部应有「大盘」页签')
+  assert.ok(tabButtons.indexOf('策略卡') < tabButtons.indexOf('大盘') && tabButtons.indexOf('大盘') < tabButtons.indexOf('AI分析'), '大盘页签在策略卡之后、AI分析之前')
+
+  let mktText = mktTexts()
+  assert.ok(mktText.includes('今日环境') && mktText.includes('L2 正常') && mktText.includes('仓位上限 60%'), '当前档位卡：档位 / 仓位上限')
+  assert.ok(mktText.includes('截至 2026-12-31'), '当前档位卡显示 as_of')
+  assert.ok(mktText.includes('收盘 > MA20') && mktText.includes('35.71') && mktText.includes('34.82'), '4 项检查带实际数值')
+  assert.ok(mktText.includes('过热保护') && mktText.includes('20 日涨幅 +10.8%'), '修正项显示')
+  assert.ok(mktText.includes('多头排列') && mktText.includes('缩量'), '标签显示')
+  assert.ok(mktText.includes('深证成指') && mktText.includes('沪深300') && mktText.includes('中证1000'), '基准行显示默认 3 个基准')
+  assert.ok(mktText.includes('环境历史') && mktText.includes('2026-12-30') && mktText.includes('2026-12-31'), '历史表显示逐日环境')
+  assert.ok(mktText.includes('导出 CSV'), '环境历史带导出 CSV 按钮')
+  assert.ok(mktText.includes('规则与档位设置') && mktText.includes('全局默认过滤') && mktText.includes('今天各策略卡允许开多'), '规则/全局过滤/策略卡清单')
+  assert.ok(mktText.includes('缩量反抽'), '策略卡清单显示卡片名')
+  assert.ok(mktText.includes('market-v1') && mktText.includes('abc123def456'), '显示结论版本与配置指纹')
+  assert.ok(!mktFind((n) => n.type === 'input' && n.props.type === 'number' && Number(n.props.value) === 20), '规则设置默认收起')
+
+  // 展开规则 → 改均线周期 / 基准名称 → 保存配置 payload
+  await mktClick('展开')
+  const maInput = mktFind((n) => n.type === 'input' && n.props.type === 'number' && Number(n.props.value) === 20)
+  assert.ok(maInput, '展开后能看到短均线输入框')
+  maInput.props.onChange({ target: { value: '10' } })
+  mktTree = await renderMkt()
+  const nameInput = mktFind((n) => n.type === 'input' && n.props.value === '深证成指')
+  assert.ok(nameInput, '能看到基准名称输入框')
+  nameInput.props.onChange({ target: { value: '深证成指·测试' } })
+  mktTree = await renderMkt()
+  await mktClick('保存配置')
+  let saveCall = marketCalls.filter((c) => c.type === 'saveMarketConfig').slice(-1)[0]
+  assert.ok(saveCall, '保存配置应调用 saveMarketConfig')
+  assert.strictEqual(Number(saveCall.payload.config.rules.maShort), 10, '保存 payload 的 maShort=10')
+  assert.strictEqual(saveCall.payload.config.benchmarks[0].name, '深证成指·测试', '基准名称改动进入 payload')
+
+  // 全局过滤：勾选启用 + 加 L1 → 保存
+  const gfLabel = mktFind((n) => n.type === 'label' && texts(n).join('').includes('默认关'))
+  assert.ok(gfLabel, '应有全局过滤启用勾选')
+  let gfInput = null
+  walk(gfLabel, (n) => { if (!gfInput && n.type === 'input') gfInput = n })
+  assert.ok(gfInput, '全局过滤启用 checkbox 存在')
+  gfInput.props.onChange({ target: { checked: true } })
+  mktTree = await renderMkt()
+  const l1Btn = mktFind((n) => n.type === 'button' && texts(n).join('').trim() === 'L1 轻仓')
+  assert.ok(l1Btn, '允许档位 chips 应有 L1 轻仓')
+  l1Btn.props.onClick()
+  mktTree = await renderMkt()
+  await mktClick('保存全局过滤')
+  saveCall = marketCalls.filter((c) => c.type === 'saveMarketConfig').slice(-1)[0]
+  assert.strictEqual(saveCall.payload.config.globalFilter.enabled, true, '保存 payload 的全局过滤已启用')
+  assert.ok(saveCall.payload.config.globalFilter.levels.includes(1), 'L1 被加入允许档位')
+
+  // 更新数据
+  const updBefore = marketCalls.filter((c) => c.type === 'updateMarketBars').length
+  await mktClick('更新数据')
+  assert.strictEqual(marketCalls.filter((c) => c.type === 'updateMarketBars').length, updBefore + 1, '点更新数据应调 updateMarketBars')
+  const updCall = marketCalls.filter((c) => c.type === 'updateMarketBars').slice(-1)[0]
+  assert.strictEqual(updCall.payload.benchmarkId, 'sz399001')
+  assert.ok(mktTexts().includes('最新 2027-01-05') && mktTexts().includes('120 行'), '更新后基准状态刷新')
+
+  // 添加自定义基准 → 保存 payload 带上
+  await mktClick('添加基准')
+  const addName = mktFind((n) => n.type === 'input' && n.props.placeholder === '名称（如 汽车零部件）')
+  assert.ok(addName, '添加基准表单出现')
+  addName.props.onChange({ target: { value: '汽车零部件' } })
+  mktTree = await renderMkt()
+  const addCode = mktFind((n) => n.type === 'input' && n.props.placeholder === '代码')
+  assert.ok(addCode, '添加基准表单有代码输入')
+  addCode.props.onChange({ target: { value: 'BK0481' } })
+  mktTree = await renderMkt()
+  const addSecid = mktFind((n) => n.type === 'input' && n.props.placeholder === 'secid（1.000300）')
+  assert.ok(addSecid, '添加基准表单有 secid 输入')
+  addSecid.props.onChange({ target: { value: '90.BK0481' } })
+  mktTree = await renderMkt()
+  await mktClick('确定添加')
+  await mktClick('保存配置')
+  saveCall = marketCalls.filter((c) => c.type === 'saveMarketConfig').slice(-1)[0]
+  const addedBench = saveCall.payload.config.benchmarks.find((b) => b.name === '汽车零部件')
+  assert.ok(addedBench, '新增基准进入保存 payload')
+  assert.strictEqual(addedBench.secid, '90.BK0481', '自定义 secid 原样保留')
+  assert.strictEqual(addedBench.role, 'ref', '新增基准默认角色=参考')
+
+  // 历史行 → 当天详情弹窗 → 关闭
+  const histRow = mktFind((n) => n.type === 'tr' && n.props.onClick && texts(n).join('').includes('2026-12-31'))
+  assert.ok(histRow, '历史表行可点击')
+  histRow.props.onClick()
+  mktTree = await renderMkt()
+  assert.ok(mktTexts().includes('环境详情 · 2026-12-31'), '点行打开环境详情')
+  assert.ok(mktTexts().includes('过热保护命中：20 日涨幅 +10.8%'), '详情显示当天完整理由')
+  const closeBtn = mktFind((n) => n.type === 'button' && texts(n).join('').trim() === '关闭')
+  assert.ok(closeBtn, '详情弹窗有关闭按钮')
+  closeBtn.props.onClick()
+  mktTree = await renderMkt()
+  assert.ok(!mktTexts().includes('环境详情 · 2026-12-31'), '关闭后详情消失')
+
+  // 恢复默认（二次确认）
+  await mktClick('恢复默认')
+  assert.ok(marketCalls.some((c) => c.type === 'resetMarketConfig'), '恢复默认调用 resetMarketConfig')
+  assert.strictEqual(marketFixture.config.globalFilter.enabled, false, '恢复默认后全局过滤关闭')
+
+  // 联网设置：大盘页允许联网（默认开）+ 页签展示里有大盘
+  const gear = mktFind((n) => n.type === 'button' && String((n.props && n.props.className) || '').includes('pos-icon-btn'))
+  assert.ok(gear, '应有联网设置齿轮')
+  gear.props.onClick()
+  mktTree = await renderMkt()
+  assert.ok(mktTexts().includes('大盘页允许联网'), '联网设置里应有「大盘页允许联网」')
+  assert.ok(mktTexts().includes('页签展示'), '联网设置里应有页签展示')
+  const netLabel = mktFind((n) => n.type === 'label' && texts(n).join('').includes('大盘页允许联网'))
+  let netInput = null
+  walk(netLabel, (n) => { if (!netInput && n.type === 'input') netInput = n })
+  assert.ok(netInput && netInput.props.checked === true, '大盘页允许联网默认开')
+
+  console.log('OK 大盘页：页签顺序 / 档位卡 / 基准行 / 历史表 / 规则设置 / 全局过滤 / 更新数据 / 添加基准 / 详情弹窗 / 恢复默认 / 联网设置')
 }
 
 console.log('\nCLIENT SMOKE PASS')

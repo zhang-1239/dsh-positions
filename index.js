@@ -22,9 +22,21 @@ import { basename, dirname, extname, join, resolve } from 'node:path'
 import { inflateRawSync } from 'node:zlib'
 import { fileURLToPath } from 'node:url'
 import seed from './seed.js'
+import {
+  MARKET_VERSION,
+  defaultMarketConfig,
+  normalizeMarketConfig,
+  configHash,
+  evaluateMarketEnv,
+  buildEnvHistory,
+  resolveFilter,
+  marketAllowsEntry,
+  marketEnvForEntry
+} from './regime.js'
 
 const ROUTE = '/positions'
 const ROUTE_THEORY = '/theory'
+const ROUTE_MARKET = '/market'
 const MAX_BODY_BYTES = 32 * 1024 * 1024
 // 历史回测最多保留多少条；每条含逐笔明细，无限保留会让 theory.json 一直变大
 const BACKTEST_KEEP = 500
@@ -56,6 +68,15 @@ export const __test = {
   evalConditionExpr,
   stockCalcVars,
   metricsFromReturns,
+  defaultMarketConfig,
+  normalizeMarketConfig,
+  configHash,
+  evaluateMarketEnv,
+  buildEnvHistory,
+  resolveFilter,
+  marketEnvForEntry,
+  marketAllowsEntry,
+  marketBarsFromDataset,
   setAiFetch: (fn) => { aiFetchOverride = typeof fn === 'function' ? fn : null }
 }
 
@@ -3769,6 +3790,138 @@ async function aiKlineData(stock, period) {
   }
 }
 
+/* ---------------------------------------------------- 大盘环境（0.51.0）日线 */
+
+function marketFieldMatch(fields, matchers) {
+  for (const re of matchers) {
+    const hit = fields.find((f) => re.test(String(f.label || '')) || re.test(String(f.key || '')))
+    if (hit) return hit
+  }
+  return null
+}
+
+// 把数据集（字段中文名优先、key 兜底）转成大盘环境需要的日线；缺开/高/低用收盘兜底
+function marketBarsFromDataset(ds) {
+  if (!ds) return []
+  const fields = Array.isArray(ds.fields) ? ds.fields : []
+  const fDate = marketFieldMatch(fields, [/^日期$/, /^date$/i, /^时间$/, /^trade.?date$/i])
+  const fOpen = marketFieldMatch(fields, [/^开盘/, /^open$/i])
+  const fHigh = marketFieldMatch(fields, [/^最高/, /^high$/i])
+  const fLow = marketFieldMatch(fields, [/^最低/, /^low$/i])
+  const fClose = marketFieldMatch(fields, [/^收盘/, /^close$/i, /^价格$/, /^price$/i])
+  const fVol = marketFieldMatch(fields, [/^成交量/, /^volume$/i, /^vol$/i, /^总手/])
+  const fAmt = marketFieldMatch(fields, [/^成交额/, /^金额$/, /^amount$/i])
+  const fChg = marketFieldMatch(fields, [/^涨跌幅/, /^change.?pct$/i, /^涨幅/])
+  const numOf = (row, f) => {
+    if (!f || !row || !row.values) return NaN
+    const n = Number(row.values[f.key])
+    return Number.isFinite(n) ? n : NaN
+  }
+  const byDate = new Map()
+  for (const row of ds.rows || []) {
+    const dateRaw = String((fDate && row.values && row.values[fDate.key]) || row.date || '').slice(0, 10)
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(dateRaw)) continue
+    const close = numOf(row, fClose)
+    if (!Number.isFinite(close) || close <= 0) continue
+    const open = numOf(row, fOpen)
+    const high = numOf(row, fHigh)
+    const low = numOf(row, fLow)
+    byDate.set(dateRaw, {
+      date: dateRaw,
+      open: Number.isFinite(open) ? open : close,
+      high: Number.isFinite(high) ? high : close,
+      low: Number.isFinite(low) ? low : close,
+      close,
+      volume: numOf(row, fVol),
+      amount: numOf(row, fAmt),
+      changePct: numOf(row, fChg)
+    })
+  }
+  return Array.from(byDate.values()).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+}
+
+function parseEastmoneyKlines(lines) {
+  return (Array.isArray(lines) ? lines : []).map((line) => {
+    const parts = String(line).split(',')
+    return {
+      date: str(parts[0]).slice(0, 10),
+      open: Number(parts[1]),
+      close: Number(parts[2]),
+      high: Number(parts[3]),
+      low: Number(parts[4]),
+      volume: Number(parts[5]),
+      amount: Number(parts[6]),
+      changePct: Number(parts[8])
+    }
+  }).filter((bar) => /^\d{4}-\d{2}-\d{2}$/.test(bar.date) && Number.isFinite(bar.close) && bar.close > 0)
+}
+
+// 大盘基准日线：东财 push2his（显式 secid，不用 quoteIdOf 猜）→ 腾讯 fqkline 兜底
+async function marketFetchDailyBars(benchmark) {
+  const code = str(benchmark && benchmark.code).replace(/\D/g, '')
+  const secid = str(benchmark && benchmark.secid).trim()
+  let emError = null
+  if (secid) {
+    try {
+      const url = 'https://push2his.eastmoney.com/api/qt/stock/kline/get?secid=' + encodeURIComponent(secid)
+        + '&fields1=f1,f2,f3,f4,f5,f6&fields2=f51,f52,f53,f54,f55,f56,f57,f58,f59,f60,f61'
+        + '&klt=101&fqt=1&end=20500101&lmt=800'
+      const json = await aiFetchJson(url)
+      const data = json && json.data
+      const bars = parseEastmoneyKlines(data && data.klines)
+      if (!bars.length) throw new Error('返回为空')
+      return { source: '东方财富', sourceKey: 'eastmoney', name: str(data.name) || str(benchmark.name), bars }
+    } catch (error) {
+      emError = error
+    }
+  }
+  try {
+    const symbol = str(benchmark && benchmark.tencent).trim()
+      || ((str(benchmark && benchmark.market) === 'SZ' ? 'sz' : 'sh') + code)
+    if (!code && !symbol) throw new Error('没有代码')
+    const url = 'https://web.ifzq.gtimg.cn/appstock/app/fqkline/get?param='
+      + encodeURIComponent(symbol + ',day,,,800,qfq')
+    let json
+    try {
+      json = JSON.parse(await aiFetchTextNative(url))
+    } catch (error) {
+      throw new Error('腾讯行情解析失败：' + (error?.message || error))
+    }
+    const node = json && json.data && json.data[symbol]
+    const rows = (node && (node.qfqday || node.day)) || []
+    const bars = []
+    for (const row of rows) {
+      if (!Array.isArray(row)) continue
+      const date = str(row[0]).slice(0, 10)
+      const close = Number(row[2])
+      if (!/^\d{4}-\d{2}-\d{2}$/.test(date) || !Number.isFinite(close) || close <= 0) continue
+      const open = Number(row[1])
+      const high = Number(row[3])
+      const low = Number(row[4])
+      bars.push({
+        date,
+        open: Number.isFinite(open) ? open : close,
+        high: Number.isFinite(high) ? high : close,
+        low: Number.isFinite(low) ? low : close,
+        close,
+        volume: Number(row[5]),
+        amount: NaN,
+        changePct: NaN
+      })
+    }
+    if (!bars.length) throw new Error('腾讯接口没有返回数据（可能代码无效或接口受限）')
+    bars.sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    for (let i = 0; i < bars.length; i++) {
+      const prev = i > 0 ? bars[i - 1].close : null
+      if (prev && prev > 0) bars[i].changePct = (bars[i].close / prev - 1) * 100
+    }
+    return { source: '腾讯', sourceKey: 'tencent', name: str(benchmark.name), bars }
+  } catch (fallbackError) {
+    const emMsg = emError ? (emError.message || String(emError)) : '未配置 secid'
+    throw new Error('联网抓取大盘日线失败（东方财富：' + emMsg + '；腾讯：' + (fallbackError?.message || fallbackError) + '）')
+  }
+}
+
 async function aiTrendsData(stock) {
   const url = 'https://push2his.eastmoney.com/api/qt/stock/trends2/get?secid=' + encodeURIComponent(stock.quoteId)
     + '&fields1=f1,f2,f3,f4,f5,f6,f7,f8,f9,f10,f11,f12,f13'
@@ -5005,6 +5158,240 @@ export function apply(ctx, config) {
     try { db.close() } catch { /* ignore */ }
     try { dbRead.close() } catch { /* ignore */ }
   })
+
+  /* ---------------------------------------------------- 大盘环境引擎（0.51.0） */
+  const marketFile = join(dataDir, 'market.json')
+  function loadMarketConfigFromDisk() {
+    const warnings = []
+    let raw = null
+    try { raw = JSON.parse(readFileSync(marketFile, 'utf8')) } catch { raw = null }
+    return { config: normalizeMarketConfig(raw, warnings), warnings }
+  }
+  let marketLoaded = loadMarketConfigFromDisk()
+  let marketConfig = marketLoaded.config
+  let marketWarnings = marketLoaded.warnings.slice()
+  function persistMarketConfig(config, warnings = marketWarnings) {
+    const next = normalizeMarketConfig(config, warnings)
+    next.updatedAt = new Date().toISOString()
+    const tmp = marketFile + '.tmp'
+    writeFileSync(tmp, JSON.stringify(next, null, 2), 'utf8')
+    renameSync(tmp, marketFile)
+    marketConfig = next
+    marketWarnings = warnings
+    return next
+  }
+
+  function dbLoadDatasetById(id) {
+    const dsId = str(id).trim()
+    if (!dsId) return null
+    let d
+    try { d = dbRead.prepare('SELECT * FROM datasets WHERE id = ?').get(dsId) } catch { return null }
+    if (!d) return null
+    const rows = dbRead.prepare('SELECT id, date, values_json, tags, updated_at FROM dataset_rows WHERE dataset_id = ? ORDER BY rowid').all(dsId).map((r) => ({
+      id: r.id,
+      date: r.date,
+      values: safeJson(r.values_json, {}),
+      tags: safeJson(r.tags, []),
+      updatedAt: r.updated_at
+    }))
+    return normalizeDataset({
+      id: d.id,
+      kind: d.kind,
+      standardId: d.standard_id,
+      name: d.name,
+      note: d.note,
+      fields: safeJson(d.fields, []),
+      derived: safeJson(d.derived, []),
+      fileSource: d.file_source ? safeJson(d.file_source, null) : null,
+      inputMap: d.input_map ? safeJson(d.input_map, {}) : {},
+      rules: d.rules ? safeJson(d.rules, []) : [],
+      appliedColumns: d.applied_columns ? safeJson(d.applied_columns, []) : [],
+      deletedColumns: d.deleted_columns ? safeJson(d.deleted_columns, []) : [],
+      createdAt: d.created_at,
+      updatedAt: d.updated_at,
+      rowCount: rows.length,
+      rows
+    })
+  }
+  function marketBenchmarkBars(benchmark) {
+    const dsId = str(benchmark && benchmark.datasetId) || ('ds-market-' + str(benchmark && benchmark.code).replace(/\D/g, ''))
+    const ds = dbLoadDatasetById(dsId)
+    return { ds, bars: marketBarsFromDataset(ds) }
+  }
+  function marketBenchmarkStatus(config) {
+    return (config.benchmarks || []).map((b) => {
+      const { ds, bars } = marketBenchmarkBars(b)
+      return Object.assign({}, b, {
+        status: {
+          rows: bars.length,
+          latestDate: bars.length ? bars[bars.length - 1].date : '',
+          datasetName: ds ? ds.name : '',
+          datasetExists: Boolean(ds),
+          hasData: bars.length > 0
+        }
+      })
+    })
+  }
+  function marketEnvBundle(config) {
+    const list = marketBenchmarkStatus(config)
+    const mainB = list.find((b) => b.enabled && b.role === 'main') || null
+    const auxB = list.find((b) => b.enabled && b.role === 'aux') || null
+    const mainBars = mainB ? marketBenchmarkBars(mainB).bars : []
+    const auxBars = auxB ? marketBenchmarkBars(auxB).bars : []
+    let current = null
+    let history = []
+    if (mainBars.length) {
+      current = evaluateMarketEnv({ main: mainBars, aux: auxBars }, mainBars[mainBars.length - 1].date, config)
+      history = buildEnvHistory({ main: mainBars, aux: auxBars }, config, { limit: 500 })
+    }
+    const cards = (theory.cards || []).map((card) => {
+      const effective = resolveFilter(card.marketFilter, config.globalFilter)
+      return {
+        id: card.id,
+        name: card.name,
+        marketFilter: card.marketFilter || { mode: 'inherit', levels: [3, 2] },
+        effective,
+        allowedToday: effective.active ? marketAllowsEntry(current, effective) : true
+      }
+    })
+    const datasets = dbLoadDatasets({ withRows: false }).map((d) => ({
+      id: d.id, name: d.name, rowCount: d.rowCount || 0, updatedAt: d.updatedAt
+    }))
+    return {
+      config,
+      configHash: configHash(config),
+      warnings: marketWarnings.slice(),
+      benchmarks: list,
+      current,
+      history,
+      cards,
+      datasets,
+      hasMain: Boolean(mainB),
+      mainBenchmarkId: mainB ? mainB.id : '',
+      version: MARKET_VERSION
+    }
+  }
+
+  const MARKET_FIELD_DEFS = [
+    { label: '日期', type: 'text', key: 'f_date' },
+    { label: '开盘', type: 'number', key: 'f_open' },
+    { label: '最高', type: 'number', key: 'f_high' },
+    { label: '最低', type: 'number', key: 'f_low' },
+    { label: '收盘', type: 'number', key: 'f_close' },
+    { label: '成交量', type: 'number', key: 'f_volume' },
+    { label: '成交额', type: 'number', key: 'f_amount' },
+    { label: '涨跌幅', type: 'number', unit: '%', key: 'f_changePct' }
+  ]
+
+  // 把抓到的日线幂等写入数据集：同日期覆盖，保留数据集原有列/行；新数据集命名 大盘·<名>·日线
+  function upsertMarketDataset(benchmark, fetched, sourceLabel) {
+    const datasetId = str(benchmark.datasetId).trim() || ('ds-market-' + str(benchmark.code).replace(/\D/g, ''))
+    let ds = dbLoadDatasetById(datasetId)
+    if (!ds) {
+      ds = normalizeDataset({
+        id: datasetId,
+        kind: 'table',
+        name: '大盘·' + str(benchmark.name || benchmark.code) + '·日线',
+        note: '大盘环境引擎自动抓取的日线（' + sourceLabel + '）',
+        fields: [],
+        derived: [],
+        rows: []
+      })
+    }
+    ds.fields = Array.isArray(ds.fields) ? ds.fields : []
+    const fieldOf = (def) => {
+      let f = ds.fields.find((x) => x.label === def.label) || ds.fields.find((x) => x.key === def.key)
+      if (!f) {
+        let key = def.key
+        let n = 1
+        while (ds.fields.some((x) => x.key === key)) { n += 1; key = def.key + '_' + n }
+        f = { key, label: def.label, type: def.type || 'number', unit: def.unit || '', options: [] }
+        ds.fields.push(f)
+      } else if (def.type === 'number' && f.type === 'text') {
+        f.type = 'number'
+      }
+      return f
+    }
+    const fieldsByLabel = {}
+    for (const def of MARKET_FIELD_DEFS) fieldsByLabel[def.label] = fieldOf(def)
+    const rowsByDate = new Map()
+    for (const row of ds.rows || []) {
+      const d = str(row.date).slice(0, 10)
+        || str(row.values && row.values[fieldsByLabel['日期'].key]).slice(0, 10)
+      if (/^\d{4}-\d{2}-\d{2}$/.test(d)) rowsByDate.set(d, row)
+    }
+    let added = 0
+    let updated = 0
+    for (const bar of fetched.bars) {
+      const prev = rowsByDate.get(bar.date)
+      const values = prev ? Object.assign({}, prev.values) : {}
+      const putNum = (label, value) => {
+        const f = fieldsByLabel[label]
+        if (f && value !== undefined && value !== null && Number.isFinite(Number(value))) values[f.key] = Number(value)
+      }
+      values[fieldsByLabel['日期'].key] = bar.date
+      putNum('开盘', bar.open)
+      putNum('最高', bar.high)
+      putNum('最低', bar.low)
+      putNum('收盘', bar.close)
+      putNum('成交量', bar.volume)
+      putNum('成交额', bar.amount)
+      putNum('涨跌幅', bar.changePct)
+      const row = prev || { id: newRowId(), date: bar.date, values: {}, tags: [] }
+      row.date = bar.date
+      row.values = values
+      row.tags = Array.isArray(row.tags) ? row.tags : []
+      if (prev) updated += 1
+      else { added += 1; rowsByDate.set(bar.date, row) }
+    }
+    ds.rows = Array.from(rowsByDate.values()).sort((a, b) => (a.date < b.date ? -1 : a.date > b.date ? 1 : 0))
+    dbSaveDataset(ds)
+    return {
+      datasetId: ds.id,
+      datasetName: ds.name,
+      added,
+      updated,
+      rows: ds.rows.length,
+      latestDate: ds.rows.length ? ds.rows[ds.rows.length - 1].date : '',
+      source: sourceLabel
+    }
+  }
+
+  const marketActions = {
+    saveMarketConfig(payload) {
+      const raw = isObject(payload && payload.config) ? payload.config : (payload || {})
+      const warnings = []
+      const next = normalizeMarketConfig(raw, warnings)
+      const saved = persistMarketConfig(next, warnings)
+      return { config: saved, warnings, market: marketEnvBundle(marketConfig) }
+    },
+    resetMarketConfig() {
+      const saved = persistMarketConfig(defaultMarketConfig(), [])
+      return { config: saved, warnings: [], market: marketEnvBundle(marketConfig) }
+    },
+    async updateMarketBars(payload) {
+      const id = str(payload && payload.benchmarkId).trim()
+      const benchmark = (marketConfig.benchmarks || []).find((b) => b.id === id)
+      if (!benchmark) throw bad('找不到这个基准')
+      const fetched = await marketFetchDailyBars(benchmark)
+      const info = upsertMarketDataset(benchmark, fetched, fetched.source)
+      if (!benchmark.datasetId) persistMarketConfig(marketConfig)
+      return {
+        update: Object.assign({ benchmarkId: benchmark.id, name: benchmark.name }, info),
+        market: marketEnvBundle(marketConfig)
+      }
+    },
+    setBenchmarkDataset(payload) {
+      const id = str(payload && payload.benchmarkId).trim()
+      const datasetId = str(payload && payload.datasetId).trim()
+      const benchmark = (marketConfig.benchmarks || []).find((b) => b.id === id)
+      if (!benchmark) throw bad('找不到这个基准')
+      if (datasetId && !dbLoadDatasetById(datasetId)) throw bad('找不到这个数据集')
+      benchmark.datasetId = datasetId
+      const saved = persistMarketConfig(marketConfig)
+      return { config: saved, market: marketEnvBundle(saved) }
+    }
+  }
 
   const RULE_OPS = ['vwap', 'rsi', 'lowest', 'volratio', 'volavg', 'timefix', 'minuteindex', 'ma', 'dayopen', 'openchg', 'pullback', 'belowvwap', 'rsirecover', 'standard']
 
@@ -8286,6 +8673,33 @@ export function apply(ctx, config) {
   }
 
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_THEORY, handler: theoryHandler, auth: 'anonymous' }))
+
+  async function marketHandler(req, res) {
+    if (!sameOrigin(req)) { send(res, 403, { ok: false, error: '跨站请求被拒绝' }); return }
+    const url = new URL(req.url || '/', 'http://127.0.0.1')
+    const suffix = url.pathname.slice(ROUTE_MARKET.length) || '/'
+    try {
+      if (req.method === 'GET' && (suffix === '/state' || suffix === '/')) {
+        send(res, 200, { ok: true, market: marketEnvBundle(marketConfig) })
+        return
+      }
+      if (req.method === 'POST' && suffix === '/action') {
+        const body = await readJson(req)
+        const action = marketActions[str(body && body.type)]
+        if (!action) { send(res, 400, { ok: false, error: '未知操作' }); return }
+        const result = await action(isObject(body && body.payload) ? body.payload : {})
+        send(res, 200, Object.assign({ ok: true }, result))
+        return
+      }
+      send(res, 404, { ok: false, error: 'not found' })
+    } catch (error) {
+      const status = typeof error?.status === 'number' ? error.status : 500
+      if (status >= 500) ctx.logger?.warn?.('positions: market ' + (error?.message ?? String(error)))
+      send(res, status, { ok: false, error: error?.message ?? 'internal error' })
+    }
+  }
+
+  ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE_MARKET, handler: marketHandler, auth: 'anonymous' }))
 
   ctx.effect(() => ctx.webServer.register({ kind: 'prefix', path: ROUTE, handler, auth: 'anonymous' }))
   ctx.logger?.info?.(`positions: data dir ${dataDir}`)

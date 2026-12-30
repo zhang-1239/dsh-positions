@@ -22,20 +22,24 @@ window.__ModuleLoader__.load({
       } catch { /* ignore */ }
     }
 
-    // 联网设置（页面级）：理论页默认开、持仓页默认关；存在本地 localStorage
+    // 联网设置（页面级）：理论页/大盘页默认开、持仓页默认关；存在本地 localStorage
     const NET_KEY = 'dsh-positions-net'
     const readNet = () => {
       try {
         const raw = JSON.parse(localStorage.getItem(NET_KEY) || 'null')
-        return { theory: !(raw && raw.theory === false), positions: Boolean(raw && raw.positions === true) }
+        return {
+          theory: !(raw && raw.theory === false),
+          positions: Boolean(raw && raw.positions === true),
+          market: !(raw && raw.market === false)
+        }
       } catch {
-        return { theory: true, positions: false }
+        return { theory: true, positions: false, market: true }
       }
     }
     const writeNet = (next) => {
       try { localStorage.setItem(NET_KEY, JSON.stringify(next)) } catch { /* ignore */ }
     }
-    // 顶部页签展示（本机设置）：持仓/策略/AI 默认展示，分红账本默认不展示
+    // 顶部页签展示（本机设置）：持仓/策略/大盘/AI 默认展示，分红账本默认不展示
     const TABS_KEY = 'dsh-positions-tabs'
     const TABS_EVENT = 'dsh-positions-tabs'
     const SETTINGS_CLOSE_EVENT = 'dsh-positions-settings-close'
@@ -43,6 +47,7 @@ window.__ModuleLoader__.load({
       { key: 'positions', label: '持仓成本台', fallback: true },
       { key: 'dividend', label: '分红账本', fallback: false },
       { key: 'theory', label: '策略卡', fallback: true },
+      { key: 'market', label: '大盘', fallback: true },
       { key: 'ai', label: 'AI分析', fallback: true }
     ]
     const normalizeTabs = (raw) => {
@@ -439,6 +444,11 @@ window.__ModuleLoader__.load({
   background:#f5f7fb; color:#1f2937; font-size:13px; line-height:1.55; }
 .pos-root * { box-sizing:border-box; }
 .pos-wrap { max-width:1320px; width:100%; margin:0 auto; padding:18px 24px 48px; }
+.pos-theory-bt-root { overflow:auto; }
+.pos-theory-bt-wrap { display:flex; flex-direction:column; flex:1 1 auto; min-height:100%; overflow:visible; padding-bottom:14px; }
+.pos-bt-page { display:flex; flex-direction:column; flex:1 1 auto; min-height:0; }
+.pos-bt-cards { flex:1 1 auto; min-height:160px; overflow:auto; padding-right:2px; }
+.pos-bt-main { flex:0 0 auto; overflow:visible; margin-top:10px; padding-right:2px; }
 .pos-title { margin:0; font-size:20px; font-weight:600; color:#1f2937; }
 .pos-sub { margin:4px 0 0; font-size:12px; color:#667085; }
 .pos-head { display:flex; align-items:flex-start; gap:16px; margin-bottom:12px; }
@@ -486,6 +496,8 @@ window.__ModuleLoader__.load({
   border:1px solid #dde3ee; background:#fff; font-size:12px; color:#344054; }
 .pos-chip .n { color:#667085; font-size:11px; }
 .pos-chip.ok { background:#e8f7f0; border-color:#b7e4cf; color:#047857; }
+.pos-mkt-level { display:inline-flex; align-items:center; height:34px; padding:0 12px; border-radius:10px; border:1px solid #dde3ee; font-size:15px; font-weight:700; }
+.pos-mkt-section { padding:12px 14px; margin-bottom:12px; }
 .pos-mini { font-size:12px; padding:0 10px; height:26px; border-radius:8px; cursor:pointer; border:1px solid #dde3ee; background:#fff; color:#1f2937; }
 .pos-mini:hover { border-color:#2457d6; color:#2457d6; }
 .pos-mini.on { background:#2457d6; color:#fff; border-color:#2457d6; }
@@ -3205,6 +3217,10 @@ window.__ModuleLoader__.load({
           h('input', { type: 'checkbox', checked: net.positions, onChange: (e) => toggle('positions', e.target.checked) }),
           h('span', { style: { fontSize: 13 } }, '持仓页允许联网'),
           h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '（默认关；关掉后「联网智能识别」不可开启）')),
+        h('label', { style: { display: 'flex', alignItems: 'center', gap: 8, padding: '8px 0', borderTop: '1px solid #eef1f6' } },
+          h('input', { type: 'checkbox', checked: net.market !== false, onChange: (e) => toggle('market', e.target.checked) }),
+          h('span', { style: { fontSize: 13 } }, '大盘页允许联网'),
+          h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '（默认开；关掉后隐藏「更新数据」，改用数据库页导入指数 CSV）')),
         extra ? h('div', { style: { marginTop: 10, paddingTop: 10, borderTop: '1px solid #eef1f6' } }, extra) : null,
         h('div', { style: { marginTop: 12, paddingTop: 10, borderTop: '1px solid #eef1f6' } },
           h('div', { style: { fontSize: 13, fontWeight: 600, color: '#344054', marginBottom: 2 } }, '页签展示'),
@@ -5094,6 +5110,13 @@ window.__ModuleLoader__.load({
       const complete = parts.every((v) => arr.includes(v))
       return complete ? TIME_SLOT_OPTIONS.slice() : arr.filter((v) => v !== all)
     }
+    // 策略卡编辑器里这几段说明收进「标题」旁边的 ⓘ 弹窗（原来直接铺在表单里占地方）
+    const CARD_EDITOR_HELP = [
+      '字段下拉里的「持仓计算类」是回测时按每笔持仓临时算的（现价 / 成本价 / 入场价 / 持有根数 / 最高浮盈 / 回撤…），不是数据库「持仓」表或持仓页的列。',
+      '条件行里的「字段取前 / 比较列取前」：以这条条件所在的那一根为基准，0/空=本根，1=前1根；它只读那个字段/比较列的历史值，不是这一根的序号（序号写在上面的「锚点后第 N 根」）。例：字段[均价线] > 比较列[均价线]、比较列取前=1 → 本根均价线 > 前1根均价线。持仓计算类字段不支持取前N根，跨日/跨午休按上一根有效K线算。',
+      '一条条件 = 字段 + 字段取前，比较符，取值。取值用「取值方式」下拉切固定值 / 比较列×系数 / 计算类，只显示当前方式；固定值可标单位（% / 元 / 手 / 股 / 根 / 数量 / 次，只标明口径、不自动换算），比较列可填取前根数和 ×倍数。百分比条件请选百分比字段（如日内开涨幅）再写固定值。取消勾选「应用」后这条条件保留，但回测时暂时跳过。',
+      '「计算类」可直接写字段和数字的算式（+ - * / 和括号），例如 入场价 + 0.6 表示比入场价高 6 毛卖出、成本价 × 1.05 表示比成本高 5%、(最高 + 最低) / 2。持仓计算类字段（现价 / 成本价 / 入场价 / 持仓涨幅 / 持有根数 / 回撤…）和其他表字段都能写进算式；写错字段名回测时会报错。'
+    ]
     const checkRow = (label, options, values, onToggle) => h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' } },
       h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap', minWidth: 92 } }, label),
       options.map((v) => h('label', { key: v, style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' } },
@@ -5440,7 +5463,10 @@ window.__ModuleLoader__.load({
       const [data, setData] = useState(null)
       const [error, setError] = useState('')
       const [view, setView] = useState(() => {
-        try { return sessionStorage.getItem('pos.theory.view') || 'cards' } catch { return 'cards' }
+        try {
+          const v = sessionStorage.getItem('pos.theory.view') || 'backtest'
+          return v === 'cards' ? 'backtest' : v
+        } catch { return 'backtest' }
       })
       const [expanded, setExpanded] = useState('')
       const [inboxText, setInboxText] = useState('')
@@ -5463,6 +5489,7 @@ window.__ModuleLoader__.load({
       const [fieldImportText, setFieldImportText] = useState('')
       const [fieldImportBusy, setFieldImportBusy] = useState(false)
       const [cardDraft, setCardDraft] = useState(null)
+      const [cardHelpOpen, setCardHelpOpen] = useState(false)
       const [logDraft, setLogDraft] = useState(null)
       const [filterCard, setFilterCard] = useState('')
       const [filterFrom, setFilterFrom] = useState('')
@@ -5562,6 +5589,8 @@ window.__ModuleLoader__.load({
       const [btDrafts, setBtDrafts] = useState([])
       const [btIndex, setBtIndex] = useState(0)
       const [btTranspose, setBtTranspose] = useState(false)
+      const [btMetricsOpen, setBtMetricsOpen] = useState(false)
+      const [btFeeOpen, setBtFeeOpen] = useState(false)
       const [btPair, setBtPair] = useState(false)
       const [btOpenCard, setBtOpenCard] = useState('')
       const [btCloseCard, setBtCloseCard] = useState('')
@@ -6608,7 +6637,7 @@ window.__ModuleLoader__.load({
         setNote('日志已保存')
         if (backToCard) {
           setExpanded(backToCard)
-          setView('cards')
+          setView('backtest')
           setBackToCard('')
         }
       }
@@ -6891,14 +6920,6 @@ window.__ModuleLoader__.load({
 
       // 卡片规则编辑区（过滤 / 入场 / 出场 / 兜底）；策略卡编辑和测算历史里的规则编辑共用
       const ruleEditorSections = (draft, setDraft) => h('div', null,
-        h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
-          '字段下拉里的「持仓计算类」是回测时按每笔持仓临时算的（现价 / 成本价 / 入场价 / 持有根数 / 最高浮盈 / 回撤…），不是数据库「持仓」表或持仓页的列。'),
-        h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
-          '条件行里的「字段取前 / 比较列取前」：以这条条件所在的那一根为基准，0/空=本根，1=前1根；它只读那个字段/比较列的历史值，不是这一根的序号（序号写在上面的「锚点后第 N 根」）。例：字段[均价线] > 比较列[均价线]、比较列取前=1 → 本根均价线 > 前1根均价线。持仓计算类字段不支持取前N根，跨日/跨午休按上一根有效K线算。'),
-        h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
-          '一条条件 = 字段 + 字段取前，比较符，取值。取值用「取值方式」下拉切固定值 / 比较列×系数 / 计算类，只显示当前方式；固定值可标单位（% / 元 / 手 / 股 / 根 / 数量 / 次，只标明口径、不自动换算），比较列可填取前根数和 ×倍数。百分比条件请选百分比字段（如日内开涨幅）再写固定值。取消勾选「应用」后这条条件保留，但回测时暂时跳过。'),
-        h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 6 } },
-          '「计算类」可直接写字段和数字的算式（+ - * / 和括号），例如 入场价 + 0.6 表示比入场价高 6 毛卖出、成本价 × 1.05 表示比成本高 5%、(最高 + 最低) / 2。持仓计算类字段（现价 / 成本价 / 入场价 / 持仓涨幅 / 持有根数 / 回撤…）和其他表字段都能写进算式；写错字段名回测时会报错。'),
         h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '过滤信号（全部满足才允许开仓；可空）'),
         slotEditor(draft.filters || [], (list) => setDraft(Object.assign({}, draft, { filters: list }))),
         h('strong', { style: { fontSize: 12, display: 'block', marginBottom: 4 } }, '入场情景（任一情景满足就入场；每个情景可选单根或时序）'),
@@ -7013,6 +7034,17 @@ window.__ModuleLoader__.load({
         onClick: (e) => {
           if (e && e.stopPropagation) e.stopPropagation()
           showToast(label + '：' + meaning)
+        }
+      }, 'ⓘ')
+      // 策略卡编辑器的说明图标：点开弹窗显示 CARD_EDITOR_HELP
+      const cardHelpIcon = (titleText) => h('button', {
+        type: 'button',
+        className: 'pos-link',
+        style: { marginLeft: 4, padding: 0, border: 'none', background: 'transparent', cursor: 'help', fontSize: 12, lineHeight: 1.2 },
+        title: titleText || '填写说明',
+        onClick: (e) => {
+          if (e && e.stopPropagation) e.stopPropagation()
+          setCardHelpOpen(true)
         }
       }, 'ⓘ')
       // 历史测算行的股票名称可改（只改这条记录，不重新回测）
@@ -9498,10 +9530,193 @@ window.__ModuleLoader__.load({
             h('button', { className: 'pos-btn primary', disabled: fieldImportBusy || !preview, onClick: doFieldImport }, fieldImportBusy ? '导入中…' : '导入')))
       }
 
-      return h('div', { className: 'pos-root' },
+      // 策略卡列表/编辑器（原「策略卡」子页签，现合并到回测页上半部分）
+      const renderCardsSection = () => (h('div', { className: 'pos-bt-cards' },
+                h('div', { className: 'pos-action-filter' },
+                  h('button', {
+                    className: 'pos-mini' + (cardFilter === '' ? ' on' : ''),
+                    onClick: () => setCardFilter('')
+                  }, '全部 ' + cards.length),
+                  CARD_TYPE_FILTERS.map((a) => h('button', {
+                    key: a.key,
+                    className: 'pos-mini' + (cardFilter === a.key ? ' on' : ''),
+                    style: cardFilter === a.key ? null : { color: a.color },
+                    onClick: () => setCardFilter(cardFilter === a.key ? '' : a.key)
+                  }, a.label + ' ' + (actionCounts[a.key] || 0))),
+                  h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, onClick: newCard }, '+ 新建策略卡')),
+                cardDraft ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
+                  h('div', { style: { display: 'flex', gap: 8, marginBottom: 8, alignItems: 'center' } },
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '标题'),
+                    cardHelpIcon('策略卡填写说明'),
+                    h('input', { className: 'pos-input', style: { flex: 1 }, placeholder: '策略名称，如：无量反抽卖出', value: cardDraft.name, onChange: (e) => setCardDraft(Object.assign({}, cardDraft, { name: e.target.value })) })),
+                  checkRow('适用主力类型', MAIN_TYPE_OPTIONS, cardDraft.mainTypes || (cardDraft.mainType ? [cardDraft.mainType] : []), (v) => setCardDraft(Object.assign({}, cardDraft, { mainTypes: toggleInList(cardDraft.mainTypes || (cardDraft.mainType ? [cardDraft.mainType] : []), v) }))),
+                  h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', marginBottom: 6, flexWrap: 'wrap' } },
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap', minWidth: 92 } }, '适用时间周期'),
+                    h('select', {
+                      className: 'pos-select', style: { width: 110 },
+                      value: cardDraft.timeType || '',
+                      onChange: (e) => setCardDraft(Object.assign({}, cardDraft, { timeType: e.target.value }))
+                    },
+                    h('option', { value: '' }, '不限'),
+                    TIME_PERIOD_OPTIONS.map((v) => h('option', { key: v, value: v }, v))),
+                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '适用时间类别'),
+                    TIME_SLOT_OPTIONS.map((v) => h('label', {
+                      key: v, style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12, cursor: 'pointer' }
+                    },
+                      h('input', {
+                        type: 'checkbox', checked: (cardDraft.timeSlots || []).includes(v),
+                        onChange: () => setCardDraft(Object.assign({}, cardDraft, { timeSlots: toggleTimeSlot(cardDraft.timeSlots || [], v) }))
+                      }),
+                      h('span', null, v)))),
+                  ruleEditorSections(cardDraft, setCardDraft),
+                  h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
+                    h('button', { className: 'pos-btn', onClick: () => setCardDraft(null) }, '取消'),
+                    h('button', { className: 'pos-btn primary', onClick: saveCard }, '保存')))
+                  : null,
+                cards.length === 0 && !cardDraft
+                  ? h('div', { className: 'pos-empty' }, '还没有策略卡')
+                  : shownCards.length === 0
+                    ? h('div', { className: 'pos-empty' }, '这个状态下还没有策略卡')
+                    : h('div', { className: 'pos-card', style: { padding: 8 } },
+                        h('div', { className: 'pos-table-wrap' },
+                          h('table', { className: 'pos-table pos-table-preview' },
+                            h('thead', null, h('tr', null, ['名称', '类型', '入场', '出场', '兜底', '过滤', '回测验证', '回测胜率', '回测盈亏比', '交易验证', '交易胜率', '交易盈亏比', '操作']
+                              .map((t, k) => h('th', { key: k, title: CARD_METRIC_TIPS[t] || undefined }, t)))),
+                            h('tbody', null, shownCards.map((card) => {
+                              const stats = cardStats(card, logs)
+                              const btStats = backtestCardStats(card, btRuns)
+                              const label = cardTypeLabel(card)
+                              const entryCount = cardEntryGroups(card).reduce((n, g) => n + scenarioCondCount(g), 0)
+                              const exitCount = cardExitGroups(card).reduce((n, g) => n + scenarioCondCount(g), 0)
+                              const open = cardOpen === card.id
+                              const condText = (c) => {
+                                const lagText = (n) => (Number(n) > 0 ? '前' + Number(n) + '根' : '')
+                                const unit = !c.refField
+                                  ? (c.valueUnit !== undefined && c.valueUnit !== null ? c.valueUnit : condDefaultUnit(c.field))
+                                  : ''
+                                const right = c.calcExpr
+                                  ? '计算类（' + c.calcExpr + '）'
+                                  : (c.refField
+                                      ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
+                                      : ((String(c.value === undefined || c.value === null ? '' : c.value) || '—') + (unit && String(c.value === undefined || c.value === null ? '' : c.value).trim() !== '' ? unit : '')))
+                                return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right + (c.enabled === false ? '（不应用）' : '')
+                              }
+                              const condLines = (list) => (list && list.length ? list.map(condText).join('；') : '无')
+                              const stepText = (s) => (Number(s.offset) === 0 ? '锚点（+0根，' : '锚点后+' + s.offset + '根（') + (s.logic === 'or' ? '或' : '且') + '）：' + (s.conditions || []).map(condText).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
+                              const scenarioText = (g) => {
+                                const steps = scenarioStepsOf(g)
+                                return steps ? steps.map(stepText).join('；') : (g.conditions || []).map(condText).join(g.logic === 'or' ? ' 或 ' : ' 且 ')
+                              }
+                              const mainRow = h('tr', {
+                                key: card.id,
+                                style: { cursor: 'pointer' },
+                                title: '双击直接编辑；单击展开/收起当前设置（只读）',
+                                onClick: (e) => {
+                                  if (cardClickTimer.current) { clearTimeout(cardClickTimer.current); cardClickTimer.current = null }
+                                  if (e && e.target && e.target.closest && e.target.closest('button, input, select, a')) return
+                                  if (e && e.detail >= 2) { editCard(card); return }
+                                  const nextOpen = open ? '' : card.id
+                                  cardClickTimer.current = setTimeout(() => {
+                                    cardClickTimer.current = null
+                                    setCardOpen(nextOpen)
+                                  }, 450)
+                                },
+                                onDoubleClick: (e) => {
+                                  if (e && e.target && e.target.closest && e.target.closest('button, input, select, a')) return
+                                  editCard(card)
+                                }
+                              },
+                                h('td', { style: { fontWeight: 600 } }, card.name,
+                                  h('span', { className: 'pos-muted', style: { fontSize: 11, marginLeft: 4 } }, open ? '▾' : '▸')),
+                                h('td', null, h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10 } }, label)),
+                                h('td', null, String(entryCount)),
+                                h('td', null, String(exitCount)),
+                                h('td', null, String((card.stopConditions || []).length)),
+                                h('td', null, String((card.filters || []).length)),
+                                h('td', null, btStats.refs + ' 次' + (btStats.samples ? '（' + btStats.samples + ' 笔）' : '')),
+                                h('td', null, btStats.winRate === null
+                                  ? '—'
+                                  : (btStats.winRate * 100).toFixed(1) + '%（' + btStats.wins + '/' + btStats.samples + '）'),
+                                h('td', null, btStats.payoff === null ? '—' : btStats.payoff.toFixed(2)),
+                                h('td', null, stats.refs + ' 次' + (stats.lastDate ? ' · 最近 ' + stats.lastDate : '')),
+                                h('td', null, stats.winrate === null
+                                  ? '—'
+                                  : stats.winrate + '%（' + stats.wins + '/' + stats.refs + '）' + (stats.plannedRate === null ? '' : ' · 按计划 ' + stats.plannedRate + '%')),
+                                h('td', null, stats.avgRatio),
+                                h('td', null,
+                                  h('button', { className: 'pos-link', onClick: () => editCard(card) }, '编辑'),
+                                  h('button', { className: 'pos-link danger', style: { marginLeft: 8 }, onClick: async () => {
+                                    if (confirmKey !== 'card-' + card.id) { setConfirmKey('card-' + card.id); return }
+                                    setConfirmKey('')
+                                    await act('deleteCard', { id: card.id, keepLogs: true })
+                                  } }, confirmKey === 'card-' + card.id ? '确认删除' : '删除')))
+                              if (!open) return mainRow
+                              const kv = [
+                                ['类型', label],
+                                ['适用主力类型', (card.mainTypes && card.mainTypes.length ? card.mainTypes : (card.mainType ? [card.mainType] : [])).join('、') || '不限'],
+                                ['适用时间周期', card.timeType || '不限'],
+                                ['适用时间类别', (card.timeSlots || []).join('、') || '不限'],
+                                ['当日清仓', card.noOvernight ? '是（不留隔夜）' : '否'],
+                                ...cardEntryGroups(card).filter((g) => scenarioCondCount(g) > 0)
+                                  .map((g, gi) => ['入场情景 ' + (gi + 1) + '（' + (scenarioStepsOf(g) ? '时序' : (g.logic === 'or' ? '或' : '且')) + '）', scenarioText(g)]),
+                                ...cardExitGroups(card).filter((g) => scenarioCondCount(g) > 0)
+                                  .map((g, gi) => ['出场情景 ' + (gi + 1) + '（' + (scenarioStepsOf(g) ? '时序' : (g.logic === 'or' ? '或' : '且')) + '）', scenarioText(g)]),
+                                ['兜底条件（' + ((card.stopConditions || []).length) + '）', condLines(card.stopConditions)],
+                                ['过滤条件（' + ((card.filters || []).length) + '）', condLines(card.filters)]
+                              ]
+                              const detailRow = h('tr', { key: card.id + '-detail' },
+                                h('td', { colSpan: 13, style: { background: '#f8fafc', padding: '6px 10px' } },
+                                  h('div', { style: { fontSize: 12, lineHeight: 1.9 } },
+                                    h('div', { className: 'pos-muted', style: { marginBottom: 2 } }, '当前设置（只读）'),
+                                    kv.map(([k, v], i) => h('div', { key: i, style: { display: 'flex', gap: 10 } },
+                                      h('span', { className: 'pos-muted', style: { minWidth: 110, flex: 'none' } }, k),
+                                      h('span', null, v))))))
+                              return [mainRow, detailRow]
+                            })))))))
+
+      return h('div', { className: 'pos-root' + (view === 'backtest' ? ' pos-theory-bt-root' : '') },
         h('style', null, CSS),
         toast ? h('div', { className: 'pos-toast' }, toast) : null,
         rulesFor ? renderRulesModal() : null,
+        btFeeOpen ? h(Modal, {
+          title: '费用',
+          onClose: () => setBtFeeOpen(false),
+          maxWidth: 640
+        },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap' } },
+            h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '券商名称'),
+            h('input', {
+              className: 'pos-input', style: { width: 200 }, placeholder: '券商名称（记录用）',
+              title: '券商名称只记录在回测里；费率以右侧为准',
+              value: btFeeModel.brokerName || '', onChange: (e) => patchFeeModel({ brokerName: e.target.value })
+            })),
+          h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 } },
+            feeRateField('佣金率', 'commissionPct', '买卖双边佣金率；费率以 % 填'),
+            feeRateField('印花税(买)', 'stampBuyPct', '买入印花税率；A股通常 0，港股通常 0.1'),
+            feeRateField('印花税(卖)', 'stampSellPct', '卖出印花税率；A股通常 0.05，港股通常 0.1'),
+            feeRateField('过户费', 'transferPct', '买卖双边过户费率'),
+            feeRateField('其他费率', 'otherPct', '买卖双边其他费率（如港股交易费/征费/结算费）')),
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 12 } },
+            h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '滑点'),
+            h('input', {
+              className: 'pos-input', type: 'number', step: '0.001', style: { width: 90 }, title: '每次买/卖各让 0.001 元/股（一个最小变动价位）',
+              value: btSlip, onChange: (e) => setBtSlip(e.target.value)
+            }),
+            h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '元/股')),
+          h('div', { className: 'pos-muted', style: { fontSize: 12, marginTop: 12 } },
+            '费率按股票类型自动带入，可修改；最低佣金未计（回测没有单笔金额）。股票类型在回测表单「下一根开盘买入」后面切换。'),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 14 } },
+            h('button', { className: 'pos-btn primary', onClick: () => setBtFeeOpen(false) }, '完成'))
+        ) : null,
+        cardHelpOpen ? h(Modal, {
+          title: '策略卡填写说明',
+          onClose: () => setCardHelpOpen(false),
+          maxWidth: 760
+        },
+          CARD_EDITOR_HELP.map((t, i) => h('div', { key: i, style: { fontSize: 13, lineHeight: 1.85, marginBottom: 10, color: '#344054' } }, t)),
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 8 } },
+            h('button', { className: 'pos-btn primary', onClick: () => setCardHelpOpen(false) }, '知道了'))
+        ) : null,
         renderMetaModal(),
         renderFieldAiModal(),
         renderFieldShareModal(),
@@ -9695,7 +9910,7 @@ window.__ModuleLoader__.load({
                               h('td', { style: { color: Number(row.ret) >= 0 ? '#b42318' : '#047857' } }, (Number(row.ret) * 100).toFixed(2) + '%'),
                               h('td', null, h('button', { className: 'pos-link', onClick: () => loadTradeWin(run, ri) }, '看K线')))))))
                   })(),
-                  tradeWin ? TradeChart({ win: tradeWin, onClose: () => setTradeWin(null) }) : null)
+                  tradeWin ? h(TradeChart, { win: tradeWin, onClose: () => setTradeWin(null) }) : null)
               })()
             : (() => {
                 const cardRuns = btCard ? btRuns.filter((r) => r.cardId === btCard) : btRuns
@@ -9854,7 +10069,7 @@ window.__ModuleLoader__.load({
           maxWidth: 1080
         },
           h('div', { className: 'pos-muted', style: { fontSize: 12, marginBottom: 8 } },
-            '这里编辑的是本次回测保存的临时策略快照；重算会生成新组，旧组保留。不会修改原策略卡；要改原卡请点下面的「写回原策略卡」。'),
+            '这里编辑的是本次回测保存的临时策略快照；重算会生成新组，旧组保留。不会修改原策略卡；要改原卡请点下面的「写回原策略卡」。', cardHelpIcon('查看填写说明')),
           h('div', { style: { maxHeight: '62vh', overflowY: 'auto', paddingRight: 4 } },
             ruleEditorSections(histRuleEdit.draft, (next) => setHistRuleEdit((prev) => prev ? Object.assign({}, prev, { draft: next }) : prev))),
           h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8, marginTop: 10, flexWrap: 'wrap' } },
@@ -9900,7 +10115,7 @@ window.__ModuleLoader__.load({
                     : '联网失败：' + data.netProbe.error)
               : null)
         }) : null,
-        h('div', { className: 'pos-wrap' },
+        h('div', { className: 'pos-wrap' + (view === 'backtest' ? ' pos-theory-bt-wrap' : '') },
           h('div', { className: 'pos-head' },
             h('div', null,
               h(PageTabs, { tab: 'theory', onChange: props && props.onTab }),
@@ -9913,14 +10128,12 @@ window.__ModuleLoader__.load({
 
           h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 10, flexWrap: 'wrap' } },
             tab('inbox', '灵感'),
-            tab('cards', '策略卡'),
             tab('backtest', '回测'),
             tab('logs', '交易日志'),
             tab('db', '数据库'),
             h('span', { className: 'pos-muted', style: { fontSize: 12, marginLeft: 8 } },
           view === 'inbox' ? '共 ' + inbox.length + ' 条'
-                  : view === 'cards' ? '共 ' + cards.length + ' 张' + (untestedCards ? ' · ' + untestedCards + ' 张未验证' : '')
-                    : view === 'backtest' ? '共 ' + ((data && data.backtests) ? data.backtests.length : 0) + ' 次回测'
+                    : view === 'backtest' ? '共 ' + ((data && data.backtests) ? data.backtests.length : 0) + ' 次回测 · 共 ' + cards.length + ' 张策略卡' + (untestedCards ? ' · ' + untestedCards + ' 张未验证' : '')
                     : view === 'logs' ? '共 ' + logs.length + ' 条' + (looseLogs.length ? ' · ' + looseLogs.length + ' 条卡已删除' : '')
                       : '共 ' + dbTableList.length + ' 个数据集'),
             view === 'logs' ? h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, onClick: newLog }, '+ 新建日志') : null
@@ -9929,8 +10142,13 @@ window.__ModuleLoader__.load({
           note ? h('div', { className: 'pos-note' }, note) : null,
 
           view === 'backtest'
-            ? h('div', null,
-                h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 10 } },
+            ? h('div', { className: 'pos-bt-page' },
+                renderCardsSection(),
+                h('div', { className: 'pos-bt-main' },
+                h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 10, flexWrap: 'wrap' } },
+                  h('button', { className: 'pos-mini', onClick: () => setBtMetricsOpen(!btMetricsOpen) }, '回测指标 ' + (btMetricsOpen ? '▾' : '▸')),
+                  h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '点开看按策略卡 × 股票的历史回测汇总')),
+                btMetricsOpen ?                 h('div', { className: 'pos-card', style: { padding: 10, marginBottom: 10 } },
                   h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
                     h('div', {
                       className: 'pos-linked-head', style: { margin: 0 },
@@ -9984,7 +10202,7 @@ window.__ModuleLoader__.load({
                             ] : []
                             return h('td', { key: colKey, style: { whiteSpace: 'normal', lineHeight: 1.45 } }, parts.length ? parts.join(' · ') : '—')
                           }))))))
-                  })()),
+                  })()) : null,
                 h('div', { className: 'pos-card', style: { padding: 8, marginBottom: 10 } },
                   h('div', { style: { display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
                     h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '策略卡'),
@@ -10069,6 +10287,11 @@ window.__ModuleLoader__.load({
                       return h('option', { key: c.id, value: c.id }, c.name + '（' + tag + '）')
                     })),
                     h('div', { style: { display: 'flex', gap: 8, marginLeft: 'auto', flexWrap: 'wrap' } },
+                      h('button', {
+                        className: 'pos-btn',
+                        title: '券商名称 / 佣金率 / 印花税 / 过户费 / 其他费率 / 滑点',
+                        onClick: () => setBtFeeOpen(true)
+                      }, '费用'),
                       h('button', {
                         className: 'pos-btn',
                         onClick: () => {
@@ -10258,7 +10481,26 @@ window.__ModuleLoader__.load({
                         h('option', { value: '' }, '选字段'),
                         options.map((f) => h('option', { key: f.key, value: f.key }, f.label)),
                         cur && !options.some((f) => f.key === cur.key) ? h('option', { key: cur.key, value: cur.key }, cur.label + '（自动）') : null)
-                    })()),
+                    })(),
+                    h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 0 } },
+                      h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '数据范围'),
+                      h('select', { className: 'pos-select', value: btRange, onChange: (e) => setBtRange(e.target.value) },
+                        h('option', { value: 'all' }, '全部数据'),
+                        h('option', { value: 'date' }, '按时间'),
+                        h('option', { value: 'rows' }, '按行号')),
+                      btRange === 'date'
+                        ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                            h('input', { type: 'date', className: 'pos-input', value: btFrom, onChange: (e) => setBtFrom(e.target.value) }),
+                            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '至'),
+                            h('input', { type: 'date', className: 'pos-input', value: btTo, onChange: (e) => setBtTo(e.target.value) }))
+                        : null,
+                      btRange === 'rows'
+                        ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
+                            h('input', { type: 'number', className: 'pos-input', style: { width: 90 }, placeholder: '起始行', value: btRowFrom, onChange: (e) => setBtRowFrom(e.target.value) }),
+                            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '至'),
+                            h('input', { type: 'number', className: 'pos-input', style: { width: 90 }, placeholder: '结束行', value: btRowTo, onChange: (e) => setBtRowTo(e.target.value) }))
+                        : null),
+                  ),
                   h('div', { style: { display: 'none', gap: 8, flexWrap: 'wrap', alignItems: 'center', marginTop: 8 } },
                     h('label', { style: { display: 'flex', gap: 4, alignItems: 'center', fontSize: 12 } },
                       h('input', { type: 'checkbox', checked: btPair, onChange: (e) => setBtPair(e.target.checked) }),
@@ -10358,51 +10600,15 @@ window.__ModuleLoader__.load({
                       },
                       h('option', { value: 'next' }, '下一根开盘买入'),
                       h('option', { value: 'same' }, '信号当根收盘买入'),
-                      h('option', { value: 'nextClose' }, '下一根收盘买入（旧口径）'))),
-                    h('div', { style: { display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap', marginTop: 6 } },
-                      h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '数据范围'),
-                      h('select', { className: 'pos-select', value: btRange, onChange: (e) => setBtRange(e.target.value) },
-                        h('option', { value: 'all' }, '全部数据'),
-                        h('option', { value: 'date' }, '按时间'),
-                        h('option', { value: 'rows' }, '按行号')),
-                      btRange === 'date'
-                        ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
-                            h('input', { type: 'date', className: 'pos-input', value: btFrom, onChange: (e) => setBtFrom(e.target.value) }),
-                            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '至'),
-                            h('input', { type: 'date', className: 'pos-input', value: btTo, onChange: (e) => setBtTo(e.target.value) }))
-                        : null,
-                      btRange === 'rows'
-                        ? h('div', { style: { display: 'flex', gap: 6, alignItems: 'center' } },
-                            h('input', { type: 'number', className: 'pos-input', style: { width: 90 }, placeholder: '起始行', value: btRowFrom, onChange: (e) => setBtRowFrom(e.target.value) }),
-                            h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '至'),
-                            h('input', { type: 'number', className: 'pos-input', style: { width: 90 }, placeholder: '结束行', value: btRowTo, onChange: (e) => setBtRowTo(e.target.value) }))
-                        : null),
-                    h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', marginTop: 8 } },
-                      h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '股票类型'),
+                      h('option', { value: 'nextClose' }, '下一根收盘买入（旧口径）')),
+                      h('span', { className: 'pos-muted', style: { fontSize: 12, whiteSpace: 'nowrap' } }, '股票类型'),
                       h('select', {
                         className: 'pos-select', style: { width: 82 }, value: btFeeModel.stockType,
-                        title: '选择股票类型会自动带入默认费率，之后仍可修改',
+                        title: '选择股票类型会自动带入默认费率，之后仍可修改；费率在顶部「费用」里改',
                         onChange: (e) => selectFeeStockType(e.target.value)
-                      }, FEE_STOCK_TYPES.map((type) => h('option', { key: type, value: type }, type))),
-                      h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '券商名称'),
-                      h('input', {
-                        className: 'pos-input', style: { width: 130 }, placeholder: '券商名称（记录用）',
-                        title: '券商名称只记录在回测里；费率以右侧为准',
-                        value: btFeeModel.brokerName || '', onChange: (e) => patchFeeModel({ brokerName: e.target.value })
-                      }),
-                      feeRateField('佣金率', 'commissionPct', '买卖双边佣金率；费率以 % 填'),
-                      feeRateField('印花税(买)', 'stampBuyPct', '买入印花税率；A股通常 0，港股通常 0.1'),
-                      feeRateField('印花税(卖)', 'stampSellPct', '卖出印花税率；A股通常 0.05，港股通常 0.1'),
-                      feeRateField('过户费', 'transferPct', '买卖双边过户费率'),
-                      feeRateField('其他费率', 'otherPct', '买卖双边其他费率（如港股交易费/征费/结算费）'),
-                      h('span', { style: { display: 'inline-flex', alignItems: 'center', gap: 4 } },
-                        h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '滑点'),
-                        h('input', {
-                          className: 'pos-input', type: 'number', step: '0.001', style: { width: 78 }, title: '每次买/卖各让 0.001 元/股（一个最小变动价位）',
-                          value: btSlip, onChange: (e) => setBtSlip(e.target.value)
-                        }),
-                        h('span', { className: 'pos-muted', style: { fontSize: 12 } }, '元/股')),
-                      h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '按股票类型自动带入，可修改；最低佣金未计（回测没有单笔金额）')),
+                      },
+                        FEE_STOCK_TYPES.map((type) => h('option', { key: type, value: type }, type))
+                      )),
                     h('div', { style: { display: 'none', gap: 8, alignItems: 'center' } },
                       h('strong', { style: { fontSize: 12 } }, '条件（全部满足）'),
                       h('button', {
@@ -10475,7 +10681,7 @@ window.__ModuleLoader__.load({
                     : null,
                   h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 8 } },
                     '逐行流式读取 SQLite，不会整表加载进内存；只保留汇总和前 50 行样本。规则按当前版本锁定。')),
-                )
+                ))
                 : null,
 
           view === 'inbox'
@@ -10518,142 +10724,6 @@ window.__ModuleLoader__.load({
             : null,
 
 
-          view === 'cards'
-            ? h('div', null,
-                h('div', { className: 'pos-action-filter' },
-                  h('button', {
-                    className: 'pos-mini' + (cardFilter === '' ? ' on' : ''),
-                    onClick: () => setCardFilter('')
-                  }, '全部 ' + cards.length),
-                  CARD_TYPE_FILTERS.map((a) => h('button', {
-                    key: a.key,
-                    className: 'pos-mini' + (cardFilter === a.key ? ' on' : ''),
-                    style: cardFilter === a.key ? null : { color: a.color },
-                    onClick: () => setCardFilter(cardFilter === a.key ? '' : a.key)
-                  }, a.label + ' ' + (actionCounts[a.key] || 0))),
-                  h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, onClick: newCard }, '+ 新建策略卡')),
-                cardDraft ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
-                  h('div', { style: { display: 'flex', gap: 8, marginBottom: 8, alignItems: 'center' } },
-                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap' } }, '标题'),
-                    h('input', { className: 'pos-input', style: { flex: 1 }, placeholder: '策略名称，如：无量反抽卖出', value: cardDraft.name, onChange: (e) => setCardDraft(Object.assign({}, cardDraft, { name: e.target.value })) })),
-                  checkRow('适用主力类型', MAIN_TYPE_OPTIONS, cardDraft.mainTypes || (cardDraft.mainType ? [cardDraft.mainType] : []), (v) => setCardDraft(Object.assign({}, cardDraft, { mainTypes: toggleInList(cardDraft.mainTypes || (cardDraft.mainType ? [cardDraft.mainType] : []), v) }))),
-                  h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 6 } },
-                    h('strong', { style: { fontSize: 12, whiteSpace: 'nowrap', minWidth: 92 } }, '适用时间周期'),
-                    h('select', {
-                      className: 'pos-select', style: { width: 110 },
-                      value: cardDraft.timeType || '',
-                      onChange: (e) => setCardDraft(Object.assign({}, cardDraft, { timeType: e.target.value }))
-                    },
-                    h('option', { value: '' }, '不限'),
-                    TIME_PERIOD_OPTIONS.map((v) => h('option', { key: v, value: v }, v)))),
-                  checkRow('适用时间类别', TIME_SLOT_OPTIONS, cardDraft.timeSlots || [], (v) => setCardDraft(Object.assign({}, cardDraft, { timeSlots: toggleTimeSlot(cardDraft.timeSlots || [], v) }))),
-                  ruleEditorSections(cardDraft, setCardDraft),
-                  h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
-                    h('button', { className: 'pos-btn', onClick: () => setCardDraft(null) }, '取消'),
-                    h('button', { className: 'pos-btn primary', onClick: saveCard }, '保存')))
-                  : null,
-                cards.length === 0 && !cardDraft
-                  ? h('div', { className: 'pos-empty' }, '还没有策略卡')
-                  : shownCards.length === 0
-                    ? h('div', { className: 'pos-empty' }, '这个状态下还没有策略卡')
-                    : h('div', { className: 'pos-card', style: { padding: 8 } },
-                        h('div', { className: 'pos-table-wrap' },
-                          h('table', { className: 'pos-table pos-table-preview' },
-                            h('thead', null, h('tr', null, ['名称', '类型', '入场', '出场', '兜底', '过滤', '回测验证', '回测胜率', '回测盈亏比', '交易验证', '交易胜率', '交易盈亏比', '操作']
-                              .map((t, k) => h('th', { key: k, title: CARD_METRIC_TIPS[t] || undefined }, t)))),
-                            h('tbody', null, shownCards.map((card) => {
-                              const stats = cardStats(card, logs)
-                              const btStats = backtestCardStats(card, btRuns)
-                              const label = cardTypeLabel(card)
-                              const entryCount = cardEntryGroups(card).reduce((n, g) => n + scenarioCondCount(g), 0)
-                              const exitCount = cardExitGroups(card).reduce((n, g) => n + scenarioCondCount(g), 0)
-                              const open = cardOpen === card.id
-                              const condText = (c) => {
-                                const lagText = (n) => (Number(n) > 0 ? '前' + Number(n) + '根' : '')
-                                const unit = !c.refField
-                                  ? (c.valueUnit !== undefined && c.valueUnit !== null ? c.valueUnit : condDefaultUnit(c.field))
-                                  : ''
-                                const right = c.calcExpr
-                                  ? '计算类（' + c.calcExpr + '）'
-                                  : (c.refField
-                                      ? lagText(c.refOffset) + c.refField + ' × ' + (c.refFactor === undefined || c.refFactor === null ? 1 : c.refFactor)
-                                      : ((String(c.value === undefined || c.value === null ? '' : c.value) || '—') + (unit && String(c.value === undefined || c.value === null ? '' : c.value).trim() !== '' ? unit : '')))
-                                return lagText(c.fieldOffset) + (c.field || '—') + ' ' + (c.op || '') + ' ' + right + (c.enabled === false ? '（不应用）' : '')
-                              }
-                              const condLines = (list) => (list && list.length ? list.map(condText).join('；') : '无')
-                              const stepText = (s) => (Number(s.offset) === 0 ? '锚点（+0根，' : '锚点后+' + s.offset + '根（') + (s.logic === 'or' ? '或' : '且') + '）：' + (s.conditions || []).map(condText).join(s.logic === 'or' ? ' 或 ' : ' 且 ')
-                              const scenarioText = (g) => {
-                                const steps = scenarioStepsOf(g)
-                                return steps ? steps.map(stepText).join('；') : (g.conditions || []).map(condText).join(g.logic === 'or' ? ' 或 ' : ' 且 ')
-                              }
-                              const mainRow = h('tr', {
-                                key: card.id,
-                                style: { cursor: 'pointer' },
-                                title: '双击直接编辑；单击展开/收起当前设置（只读）',
-                                onClick: (e) => {
-                                  if (cardClickTimer.current) { clearTimeout(cardClickTimer.current); cardClickTimer.current = null }
-                                  if (e && e.target && e.target.closest && e.target.closest('button, input, select, a')) return
-                                  if (e && e.detail >= 2) { editCard(card); return }
-                                  const nextOpen = open ? '' : card.id
-                                  cardClickTimer.current = setTimeout(() => {
-                                    cardClickTimer.current = null
-                                    setCardOpen(nextOpen)
-                                  }, 450)
-                                },
-                                onDoubleClick: (e) => {
-                                  if (e && e.target && e.target.closest && e.target.closest('button, input, select, a')) return
-                                  editCard(card)
-                                }
-                              },
-                                h('td', { style: { fontWeight: 600 } }, card.name,
-                                  h('span', { className: 'pos-muted', style: { fontSize: 11, marginLeft: 4 } }, open ? '▾' : '▸')),
-                                h('td', null, h('span', { className: 'pos-chip', style: { height: 20, fontSize: 10 } }, label)),
-                                h('td', null, String(entryCount)),
-                                h('td', null, String(exitCount)),
-                                h('td', null, String((card.stopConditions || []).length)),
-                                h('td', null, String((card.filters || []).length)),
-                                h('td', null, btStats.refs + ' 次' + (btStats.samples ? '（' + btStats.samples + ' 笔）' : '')),
-                                h('td', null, btStats.winRate === null
-                                  ? '—'
-                                  : (btStats.winRate * 100).toFixed(1) + '%（' + btStats.wins + '/' + btStats.samples + '）'),
-                                h('td', null, btStats.payoff === null ? '—' : btStats.payoff.toFixed(2)),
-                                h('td', null, stats.refs + ' 次' + (stats.lastDate ? ' · 最近 ' + stats.lastDate : '')),
-                                h('td', null, stats.winrate === null
-                                  ? '—'
-                                  : stats.winrate + '%（' + stats.wins + '/' + stats.refs + '）' + (stats.plannedRate === null ? '' : ' · 按计划 ' + stats.plannedRate + '%')),
-                                h('td', null, stats.avgRatio),
-                                h('td', null,
-                                  h('button', { className: 'pos-link', onClick: () => editCard(card) }, '编辑'),
-                                  h('button', { className: 'pos-link danger', style: { marginLeft: 8 }, onClick: async () => {
-                                    if (confirmKey !== 'card-' + card.id) { setConfirmKey('card-' + card.id); return }
-                                    setConfirmKey('')
-                                    await act('deleteCard', { id: card.id, keepLogs: true })
-                                  } }, confirmKey === 'card-' + card.id ? '确认删除' : '删除')))
-                              if (!open) return mainRow
-                              const kv = [
-                                ['类型', label],
-                                ['适用主力类型', (card.mainTypes && card.mainTypes.length ? card.mainTypes : (card.mainType ? [card.mainType] : [])).join('、') || '不限'],
-                                ['适用时间周期', card.timeType || '不限'],
-                                ['适用时间类别', (card.timeSlots || []).join('、') || '不限'],
-                                ['当日清仓', card.noOvernight ? '是（不留隔夜）' : '否'],
-                                ...cardEntryGroups(card).filter((g) => scenarioCondCount(g) > 0)
-                                  .map((g, gi) => ['入场情景 ' + (gi + 1) + '（' + (scenarioStepsOf(g) ? '时序' : (g.logic === 'or' ? '或' : '且')) + '）', scenarioText(g)]),
-                                ...cardExitGroups(card).filter((g) => scenarioCondCount(g) > 0)
-                                  .map((g, gi) => ['出场情景 ' + (gi + 1) + '（' + (scenarioStepsOf(g) ? '时序' : (g.logic === 'or' ? '或' : '且')) + '）', scenarioText(g)]),
-                                ['兜底条件（' + ((card.stopConditions || []).length) + '）', condLines(card.stopConditions)],
-                                ['过滤条件（' + ((card.filters || []).length) + '）', condLines(card.filters)]
-                              ]
-                              const detailRow = h('tr', { key: card.id + '-detail' },
-                                h('td', { colSpan: 13, style: { background: '#f8fafc', padding: '6px 10px' } },
-                                  h('div', { style: { fontSize: 12, lineHeight: 1.9 } },
-                                    h('div', { className: 'pos-muted', style: { marginBottom: 2 } }, '当前设置（只读）'),
-                                    kv.map(([k, v], i) => h('div', { key: i, style: { display: 'flex', gap: 10 } },
-                                      h('span', { className: 'pos-muted', style: { minWidth: 110, flex: 'none' } }, k),
-                                      h('span', null, v))))))
-                              return [mainRow, detailRow]
-                            }))))))
-            : null,
-
           view === 'logs'
             ? h('div', null,
                 logDraft ? h('div', { className: 'pos-card', style: { padding: 12, marginBottom: 10 } },
@@ -10692,7 +10762,7 @@ window.__ModuleLoader__.load({
                   h('div', { style: { display: 'flex', justifyContent: 'flex-end', gap: 8 } },
                     h('button', { className: 'pos-btn', onClick: () => {
                       setLogDraft(null)
-                      if (backToCard) { setExpanded(backToCard); setBackToCard(''); setView('cards') }
+                      if (backToCard) { setExpanded(backToCard); setBackToCard(''); setView('backtest') }
                     } }, '取消'),
                     h('button', { className: 'pos-btn primary', onClick: saveLog }, '保存')))
                   : null,
@@ -12154,7 +12224,437 @@ window.__ModuleLoader__.load({
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'positions' ? 'block' : 'none' } }, h(Page, { onTab: setTab })),
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'dividend' ? 'block' : 'none' } }, h(DividendPage, { onTab: setTab })),
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'theory' ? 'block' : 'none' } }, h(TheoryPage, { onTab: setTab })),
+        h('div', { style: { position: 'absolute', inset: 0, display: tab === 'market' ? 'block' : 'none' } }, h(MarketPage, { onTab: setTab })),
         h('div', { style: { position: 'absolute', inset: 0, display: tab === 'ai' ? 'block' : 'none' } }, h(AiPage, { onTab: setTab })))
+    }
+
+    /* ------------------------------------------------------------ 大盘环境 */
+    const MARKET_LEVEL_STYLES = {
+      3: { color: '#047857', bg: '#e8f7f0', border: '#b7e4cf' },
+      2: { color: '#1d4ac0', bg: '#eef4ff', border: '#c7d7fe' },
+      1: { color: '#b54708', bg: '#fffaeb', border: '#fedf89' },
+      0: { color: '#b42318', bg: '#fef3f2', border: '#fecdca' }
+    }
+    const marketCheckShort = (c) => {
+      const label = String((c && c.label) || '')
+      if (c && c.key === 'ma20Rising') return label.replace(' 向上', ' 向下')
+      return label.replace(' > ', '<')
+    }
+    const marketClone = (v) => JSON.parse(JSON.stringify(v === undefined ? null : v))
+    const fmtMarketNum = (v, digits = 2) => (Number.isFinite(Number(v)) ? Number(v).toFixed(digits) : '—')
+    const fmtMarketPct = (v) => (Number.isFinite(Number(v)) ? (Number(v) >= 0 ? '+' : '') + Number(v).toFixed(2) + '%' : '—')
+
+    function MarketPage(props) {
+      const [data, setData] = useState(null)
+      const [draft, setDraft] = useState(null)
+      const [error, setError] = useState('')
+      const [busy, setBusy] = useState(false)
+      const [net, setNet] = useState(readNet)
+      const [netOpen, setNetOpen] = useState(false)
+      const [rulesOpen, setRulesOpen] = useState(false)
+      const [historyDays, setHistoryDays] = useState(60)
+      const [dayDetail, setDayDetail] = useState(null)
+      const [toast, setToast] = useState('')
+      const [addOpen, setAddOpen] = useState(false)
+      const [addForm, setAddForm] = useState({ name: '', code: '', market: 'SH', secid: '', tencent: '', role: 'ref' })
+      const toastTimer = useRef(null)
+
+      const showToast = (msg) => {
+        setToast(msg)
+        try { if (toastTimer.current) clearTimeout(toastTimer.current) } catch { /* ignore */ }
+        toastTimer.current = setTimeout(() => setToast(''), 2800)
+      }
+      const acceptMarket = (market) => {
+        setData((prev) => Object.assign({}, prev || {}, { market }))
+        setDraft(market && market.config ? marketClone(market.config) : null)
+      }
+      const load = () => {
+        setBusy(true)
+        setError('')
+        fetch('/market/state', { cache: 'no-store' })
+          .then((res) => res.json())
+          .then((json) => {
+            if (!json.ok) throw new Error(json.error || '读取失败')
+            acceptMarket(json.market)
+          })
+          .catch((err) => setError(String(err.message || err)))
+          .finally(() => setBusy(false))
+      }
+      useEffect(() => { load() }, [])
+
+      const act = async (type, payload) => {
+        setBusy(true)
+        setError('')
+        try {
+          const res = await fetch('/market/action', {
+            method: 'POST',
+            headers: { 'content-type': 'application/json' },
+            body: JSON.stringify({ type, payload })
+          })
+          const json = await res.json()
+          if (!json.ok) throw new Error(json.error || '操作失败')
+          if (json.market) acceptMarket(json.market)
+          return json
+        } catch (err) {
+          setError(String(err.message || err))
+          return null
+        } finally {
+          setBusy(false)
+        }
+      }
+      const patchDraft = (fn) => setDraft((prev) => {
+        if (!prev) return prev
+        const next = marketClone(prev)
+        fn(next)
+        return next
+      })
+      const addBenchmark = () => {
+        if (!draft) return
+        const name = String(addForm.name || '').trim()
+        const code = String(addForm.code || '').replace(/\D/g, '')
+        if (!name && !code) { showToast('请填写基准名称或代码'); return }
+        const marketCode = addForm.market === 'SZ' ? 'SZ' : 'SH'
+        const id = 'custom-' + Date.now().toString(36)
+        const next = marketClone(draft)
+        next.benchmarks = (next.benchmarks || []).concat([{
+          id,
+          name: name || code,
+          code,
+          market: marketCode,
+          secid: String(addForm.secid || '').trim() || ((marketCode === 'SZ' ? '0.' : '1.') + code),
+          tencent: String(addForm.tencent || '').trim() || ((marketCode === 'SZ' ? 'sz' : 'sh') + code),
+          role: addForm.role || 'ref',
+          enabled: true,
+          datasetId: 'ds-market-' + (code || id)
+        }])
+        setDraft(next)
+        setAddOpen(false)
+        setAddForm({ name: '', code: '', market: 'SH', secid: '', tencent: '', role: 'ref' })
+        showToast('已加入草稿，点「保存配置」后生效')
+      }
+      const removeBenchmark = (index) => {
+        if (!draft) return
+        const b = (draft.benchmarks || [])[index]
+        if (!b) return
+        if (window.confirm('从配置里移除「' + b.name + '」？（只删配置，不删数据集）')) {
+          patchDraft((d) => { d.benchmarks.splice(index, 1) })
+        }
+      }
+      const saveConfig = async () => {
+        if (!draft) return
+        const res = await act('saveMarketConfig', { config: draft })
+        if (res) showToast(res.warnings && res.warnings.length ? ('已保存（' + res.warnings.length + ' 处非法值已回退默认）') : '已保存')
+      }
+      const updateBars = async (benchmarkId) => {
+        const res = await act('updateMarketBars', { benchmarkId })
+        if (res && res.update) {
+          const u = res.update
+          showToast('已更新 ' + u.name + '：' + u.rows + ' 行（新增 ' + u.added + '，覆盖 ' + u.updated + '）· 最新 ' + u.latestDate + ' · ' + u.source)
+        } else {
+          showToast('更新失败，原因见上方提示')
+        }
+      }
+      const resetConfig = () => {
+        if (!window.confirm('恢复默认大盘配置？（基准 / 规则 / 全局过滤会被重置，不删数据集）')) return
+        act('resetMarketConfig', {}).then((res) => { if (res) showToast('已恢复默认配置') })
+      }
+
+      const market = data && data.market
+      if (!market) {
+        return h('div', { className: 'pos-root' },
+          h('style', null, CSS),
+          h('div', { className: 'pos-wrap' },
+            h('div', { className: 'pos-head' },
+              h('div', null,
+                h(PageTabs, { tab: 'market', onChange: props && props.onTab }),
+                h('p', { className: 'pos-sub' }, '用规则读大盘日线：档位 / 仓位上限 / 历史环境。'))),
+            error ? h('div', { className: 'pos-error' }, error) : h('div', { className: 'pos-empty' }, '加载中…'),
+            error ? h('button', { className: 'pos-btn', style: { marginTop: 10 }, onClick: load }, '重试') : null))
+      }
+
+      const current = market.current
+      const config = draft || market.config
+      const levelsCfg = config.levels || {}
+      const liveById = {}
+      for (const b of market.benchmarks || []) liveById[b.id] = b
+      const mainB = (market.benchmarks || []).find((b) => b.role === 'main' && b.enabled)
+        || (market.benchmarks || []).find((b) => b.role === 'main')
+      const histAll = (market.history || []).slice().reverse()
+      const histShown = histAll.slice(0, historyDays)
+      const netMarketOn = net.market !== false
+      const exportHistoryCsv = () => {
+        try {
+          const esc = (v) => '"' + String(v === null || v === undefined ? '' : v).replace(/"/g, '""') + '"'
+          const header = ['日期', '档位', '名称', '基础分', '收盘', '涨跌%', '标签', '理由']
+          const lines = [header].concat(histShown.map((item) => [
+            item.asOf || item.date || '',
+            item.levelCode || '',
+            item.levelName || '',
+            item.score === null || item.score === undefined ? '' : item.score + '/4',
+            item.close === null || item.close === undefined ? '' : item.close,
+            item.changePct === null || item.changePct === undefined ? '' : item.changePct,
+            (item.tags || []).join('/'),
+            (item.reasons || []).join('；')
+          ])).map((r) => r.map(esc).join(','))
+          const blob = new Blob(['\ufeff' + lines.join('\r\n')], { type: 'text/csv;charset=utf-8' })
+          const url = URL.createObjectURL(blob)
+          const a = document.createElement('a')
+          a.href = url
+          a.download = '大盘环境历史_' + ((histShown[0] && (histShown[0].asOf || histShown[0].date)) || '历史') + '.csv'
+          document.body.appendChild(a)
+          a.click()
+          document.body.removeChild(a)
+          setTimeout(() => URL.revokeObjectURL(url), 1000)
+          showToast('已导出 ' + histShown.length + ' 天环境历史（CSV）')
+        } catch (err) {
+          showToast('导出失败：' + (err.message || err))
+        }
+      }
+
+      const ruleNum = (label, value, onChange) => h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 12, marginBottom: 6, fontSize: 12 } },
+        h('span', { className: 'pos-muted' }, label),
+        h('input', {
+          className: 'pos-input num', type: 'number', step: 'any', style: { width: 80 },
+          value: value === undefined || value === null ? '' : value,
+          onChange: (e) => onChange(e.target.value === '' ? '' : Number(e.target.value))
+        }))
+      const ruleCheck = (label, checked, onChange) => h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, marginRight: 12, marginBottom: 6, fontSize: 12 } },
+        h('input', { type: 'checkbox', checked: checked !== false, onChange: (e) => onChange(e.target.checked) }),
+        h('span', null, label))
+
+      const detailModal = dayDetail ? h(Modal, { title: '环境详情 · ' + (dayDetail.asOf || dayDetail.date || ''), onClose: () => setDayDetail(null), maxWidth: 660 },
+        h('div', { style: { fontSize: 13 } },
+          h('div', { style: { display: 'flex', gap: 8, alignItems: 'center', marginBottom: 8, flexWrap: 'wrap' } },
+            h('strong', null, (dayDetail.levelCode || '—') + ' ' + (dayDetail.levelName || '数据不足')),
+            h('span', { className: 'pos-muted' }, '基础分 ' + (dayDetail.score === null || dayDetail.score === undefined ? '—' : dayDetail.score + '/4') + ' · 基础档 L' + (dayDetail.baseLevel === null || dayDetail.baseLevel === undefined ? '—' : dayDetail.baseLevel)),
+            h('span', { className: 'pos-muted', style: { marginLeft: 'auto' } }, '收盘 ' + fmtMarketNum(dayDetail.close) + ' · ' + fmtMarketPct(dayDetail.changePct))),
+          (dayDetail.checks || []).map((c) => h('div', { key: c.key, style: { fontSize: 12, padding: '2px 0' } }, (c.pass ? '✓ ' : '✗ ') + c.label + '：' + fmtMarketNum(c.actual) + ' / ' + fmtMarketNum(c.target))),
+          (dayDetail.modifiers || []).filter((m) => m.enabled !== false).map((m) => h('div', { key: m.key, style: { fontSize: 12, padding: '2px 0' } },
+            (m.hit ? '● ' : '○ ') + m.label + (m.hit && m.delta ? '（' + m.delta + ' 档）' : '') + '：' + (m.detail || ''))),
+          (dayDetail.reasons || []).length ? h('div', { style: { marginTop: 8 } },
+            h('div', { style: { fontSize: 12, fontWeight: 600, color: '#344054' } }, '理由'),
+            dayDetail.reasons.map((r, i) => h('div', { key: i, style: { fontSize: 12, color: '#475467', padding: '1px 0' } }, '· ' + r))) : null,
+          h('div', { style: { display: 'flex', justifyContent: 'flex-end', marginTop: 12 } },
+            h('button', { className: 'pos-btn', onClick: () => setDayDetail(null) }, '关闭'))))
+        : null
+
+      return h('div', { className: 'pos-root' },
+        h('style', null, CSS),
+        netOpen ? h(NetModal, {
+          net,
+          onChange: (next) => { setNet(next); writeNet(next) },
+          onClose: () => setNetOpen(false)
+        }) : null,
+        detailModal,
+        toast ? h('div', { className: 'pos-toast' }, toast) : null,
+        h('div', { className: 'pos-wrap' },
+          h('div', { className: 'pos-head' },
+            h('div', null,
+              h(PageTabs, { tab: 'market', onChange: props && props.onTab }),
+              h('p', { className: 'pos-sub' }, '用规则读大盘日线：档位 / 仓位上限 / 历史环境。第一版只做日线；策略卡回测接入环境过滤在 0.52.0。')),
+            h('div', { className: 'pos-head-actions' },
+              h('button', { className: 'pos-icon-btn', title: '联网设置', onClick: () => setNetOpen(true) }, '⚙'),
+              h('button', { className: 'pos-btn', disabled: busy, onClick: load }, '重新读取'))),
+          error ? h('div', { className: 'pos-error' }, error) : null,
+          (market.warnings || []).length
+            ? h('div', { className: 'pos-note' }, '配置已回退默认（' + market.warnings.length + ' 处）：' + market.warnings.join('；'))
+            : null,
+
+          h('div', { className: 'pos-card pos-mkt-section' },
+            h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+              h('strong', { style: { fontSize: 14 } }, '今日环境'),
+              current && current.level !== null
+                ? h('span', {
+                    className: 'pos-mkt-level',
+                    style: {
+                      color: (MARKET_LEVEL_STYLES[current.level] || MARKET_LEVEL_STYLES[0]).color,
+                      background: (MARKET_LEVEL_STYLES[current.level] || MARKET_LEVEL_STYLES[0]).bg,
+                      borderColor: (MARKET_LEVEL_STYLES[current.level] || MARKET_LEVEL_STYLES[0]).border
+                    }
+                  }, current.levelCode + ' ' + current.levelName)
+                : h('span', { className: 'pos-mkt-level', style: { color: '#667085', background: '#f8fafc', borderColor: '#dde3ee' } }, '数据不足'),
+              current && current.level !== null ? h('span', { className: 'pos-muted' }, '仓位上限 ' + Math.round(Number(current.positionCap || 0) * 100) + '%') : null,
+              h('span', { className: 'pos-muted', style: { marginLeft: 'auto', fontSize: 12 } }, '截至 ' + ((current && current.asOf) || '—')),
+              h('button', { className: 'pos-mini', onClick: () => setRulesOpen(!rulesOpen) }, '规则：档位设置 ' + (rulesOpen ? '▾' : '▸'))),
+            mainB ? h('div', { style: { marginTop: 6, fontSize: 13, display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' } },
+              h('strong', null, mainB.name),
+              h('span', null, fmtMarketNum(current && current.close)),
+              h('span', { style: { color: Number(current && current.changePct) >= 0 ? '#b42318' : '#047857' } }, fmtMarketPct(current && current.changePct)),
+              (market.benchmarks || []).filter((b) => b.enabled && b.role !== 'main').map((b) => h('span', { key: b.id, className: 'pos-muted', style: { fontSize: 12 } },
+                (b.role === 'aux' ? '辅 ' : '参考 ') + b.name + '：' + (b.status && b.status.hasData ? (b.status.latestDate + ' · ' + b.status.rows + ' 行') : '数据待更新')))) : null,
+            !market.hasMain ? h('div', { className: 'pos-note' }, '先启用一个主基准：在下方基准行勾「启用」并把角色设为「主基准」，然后保存配置。') : null,
+            current && current.tags && current.tags.length
+              ? h('div', { className: 'pos-chips', style: { marginTop: 8 } }, current.tags.map((t) => h('span', { key: t, className: 'pos-chip' }, t)))
+              : null,
+            current && current.checks && current.checks.length
+              ? h('div', { style: { marginTop: 8, display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(250px, 1fr))', gap: '3px 14px' } },
+                  current.checks.map((c) => h('div', { key: c.key, style: { fontSize: 12, color: c.pass ? '#344054' : '#98a2b3' } },
+                    (c.pass ? '✓ ' : '✗ ') + c.label + '：' + fmtMarketNum(c.actual) + ' / ' + fmtMarketNum(c.target))))
+              : null,
+            current && current.modifiers && current.modifiers.length
+              ? h('div', { style: { marginTop: 8, fontSize: 12 } },
+                  current.modifiers.filter((m) => m.enabled !== false).map((m) => h('div', { key: m.key, style: { color: m.hit ? '#b42318' : '#475467', padding: '1px 0' } },
+                    (m.hit ? '● ' : '○ ') + m.label + (m.hit && m.delta ? '（' + m.delta + ' 档）' : '') + '：' + (m.detail || ''))))
+              : null,
+            current && current.reasons && current.reasons.length
+              ? h('details', { style: { marginTop: 8, fontSize: 12 } },
+                  h('summary', { style: { cursor: 'pointer', color: '#2457d6' } }, '理由（' + current.reasons.length + ' 条）'),
+                  current.reasons.map((r, i) => h('div', { key: i, style: { color: '#475467', padding: '1px 0' } }, '· ' + r)))
+              : null,
+            h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 8 } },
+              '结论版本 ' + ((current && current.version) || market.version || 'market-v1') + ' · 配置指纹 ' + ((current && current.configHash) || market.configHash || '—')
+              + ' · 环境按当前配置与已存日线现算，改配置后历史结论会变')),
+
+          h('div', { className: 'pos-card pos-mkt-section' },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, flexWrap: 'wrap', marginBottom: 6 } },
+              h('strong', { style: { fontSize: 13, fontWeight: 700 } }, '基准'),
+              h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '主基准决定档位；辅基准走弱参与降档修正；参考只展示'),
+              h('div', { style: { marginLeft: 'auto', display: 'flex', gap: 6 } },
+                h('button', { className: 'pos-mini', onClick: () => setAddOpen(!addOpen) }, '＋ 添加基准'),
+                h('button', { className: 'pos-btn', disabled: busy, onClick: resetConfig }, '恢复默认'),
+                h('button', { className: 'pos-btn primary', disabled: busy, onClick: saveConfig }, '保存配置'))),
+            (config.benchmarks || []).map((b, i) => {
+              const live = liveById[b.id] || {}
+              const st = live.status || { rows: 0, latestDate: '', datasetName: '' }
+              const dsKnown = (market.datasets || []).some((x) => x.id === b.datasetId)
+              return h('div', { key: b.id || i, style: { borderTop: '1px solid #eef1f6', padding: '8px 0', display: 'flex', flexWrap: 'wrap', gap: 6, alignItems: 'center' } },
+                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 } },
+                  h('input', { type: 'checkbox', checked: b.enabled !== false, onChange: (e) => patchDraft((d) => { d.benchmarks[i].enabled = e.target.checked }) }),
+                  h('span', null, '启用')),
+                h('input', { className: 'pos-input', style: { width: 120 }, value: b.name || '', title: '基准名称', onChange: (e) => patchDraft((d) => { d.benchmarks[i].name = e.target.value }) }),
+                h('select', {
+                  className: 'pos-select', title: '角色', value: b.role || 'ref',
+                  onChange: (e) => patchDraft((d) => {
+                    const role = e.target.value
+                    if (role === 'main') {
+                      for (let j = 0; j < d.benchmarks.length; j++) {
+                        if (j !== i && d.benchmarks[j].role === 'main') d.benchmarks[j].role = 'aux'
+                      }
+                    }
+                    d.benchmarks[i].role = role
+                  })
+                },
+                  h('option', { value: 'main' }, '主基准'), h('option', { value: 'aux' }, '辅基准'), h('option', { value: 'ref' }, '参考')),
+                h('input', { className: 'pos-input', style: { width: 84 }, value: b.code || '', title: '代码', onChange: (e) => patchDraft((d) => { d.benchmarks[i].code = e.target.value }) }),
+                h('input', { className: 'pos-input', style: { width: 96 }, value: b.secid || '', title: '东财 secid（如 0.399001）', placeholder: 'secid', onChange: (e) => patchDraft((d) => { d.benchmarks[i].secid = e.target.value }) }),
+                h('input', { className: 'pos-input', style: { width: 88 }, value: b.tencent || '', title: '腾讯代码（如 sz399001）', placeholder: '腾讯代码', onChange: (e) => patchDraft((d) => { d.benchmarks[i].tencent = e.target.value }) }),
+                h('select', { className: 'pos-select', style: { maxWidth: 200 }, title: '数据源数据集（可指向数据库页导入的指数日线）', value: b.datasetId || '', onChange: (e) => patchDraft((d) => { d.benchmarks[i].datasetId = e.target.value }) },
+                  h('option', { value: '' }, '（默认自动数据集）'),
+                  b.datasetId && !dsKnown ? h('option', { value: b.datasetId }, b.datasetId + '（未创建）') : null,
+                  (market.datasets || []).map((ds) => h('option', { key: ds.id, value: ds.id }, ds.name + '（' + (ds.rowCount || 0) + ' 行）'))),
+                h('span', { className: 'pos-muted', style: { fontSize: 11 } },
+                  st.rows ? ('最新 ' + st.latestDate + ' · ' + st.rows + ' 行' + (st.datasetName ? ' · ' + st.datasetName : '')) : '数据待更新'),
+                h('button', {
+                  className: 'pos-mini',
+                  disabled: busy || !netMarketOn,
+                  title: netMarketOn ? '联网抓取日线（东方财富，失败自动回退腾讯）' : '已关闭「大盘页允许联网」：到 ⚙ 打开，或到数据库页导入指数日线 CSV 后在左侧指定数据集',
+                  onClick: () => updateBars(b.id)
+                }, busy ? '更新中…' : '更新数据'),
+                h('button', { className: 'pos-link danger', onClick: () => removeBenchmark(i) }, '删除'))
+            }),
+            addOpen ? h('div', { style: { borderTop: '1px solid #eef1f6', paddingTop: 8, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center' } },
+              h('input', { className: 'pos-input', style: { width: 140 }, placeholder: '名称（如 汽车零部件）', value: addForm.name, onChange: (e) => setAddForm(Object.assign({}, addForm, { name: e.target.value })) }),
+              h('input', { className: 'pos-input', style: { width: 80 }, placeholder: '代码', value: addForm.code, onChange: (e) => setAddForm(Object.assign({}, addForm, { code: e.target.value })) }),
+              h('select', { className: 'pos-select', value: addForm.market, onChange: (e) => setAddForm(Object.assign({}, addForm, { market: e.target.value })) },
+                h('option', { value: 'SH' }, 'SH'), h('option', { value: 'SZ' }, 'SZ')),
+              h('input', { className: 'pos-input', style: { width: 110 }, placeholder: 'secid（1.000300）', value: addForm.secid, onChange: (e) => setAddForm(Object.assign({}, addForm, { secid: e.target.value })) }),
+              h('input', { className: 'pos-input', style: { width: 100 }, placeholder: '腾讯代码', value: addForm.tencent, onChange: (e) => setAddForm(Object.assign({}, addForm, { tencent: e.target.value })) }),
+              h('select', { className: 'pos-select', value: addForm.role, onChange: (e) => setAddForm(Object.assign({}, addForm, { role: e.target.value })) },
+                h('option', { value: 'ref' }, '参考'), h('option', { value: 'aux' }, '辅基准'), h('option', { value: 'main' }, '主基准')),
+              h('button', { className: 'pos-btn primary', onClick: addBenchmark }, '确定添加')) : null,
+            h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } },
+              '指数 secid 显式保存（不要用股票代码自动判断，000300 应为 1.000300）。也可到「数据库」页导入指数日线 CSV，再在对应基准行选为数据源。')),
+
+          h('div', { className: 'pos-card pos-mkt-section' },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 8 } },
+              h('strong', { style: { fontSize: 13, fontWeight: 700 } }, '环境历史'),
+              h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '逐日按当天及以前的日线计算，不使用未来数据'),
+              h('select', { className: 'pos-select', style: { marginLeft: 'auto' }, value: historyDays, onChange: (e) => setHistoryDays(Number(e.target.value)) },
+                h('option', { value: 60 }, '最近 60 日'), h('option', { value: 120 }, '最近 120 日'), h('option', { value: 250 }, '最近 250 日')),
+              h('button', { className: 'pos-mini', disabled: !histShown.length, onClick: exportHistoryCsv }, '导出 CSV')),
+            histShown.length
+              ? h('div', { className: 'pos-table-wrap', style: { maxHeight: 360, overflow: 'auto' } },
+                  h('table', { className: 'pos-table' },
+                    h('thead', null, h('tr', null, ['日期', '档位', '收盘', '涨跌%', '摘要'].map((t) => h('th', { key: t }, t)))),
+                    h('tbody', null, histShown.map((item) => {
+                      const fails = (item.checks || []).filter((c) => !c.pass).map(marketCheckShort)
+                      const summary = (item.score === null || item.score === undefined ? '数据不足' : item.score + '/4') + (fails.length ? ' · ' + fails.join(' ') : '')
+                      return h('tr', { key: item.asOf || item.date, style: { cursor: 'pointer' }, onClick: () => setDayDetail(item) },
+                        h('td', null, item.asOf || item.date || '—'),
+                        h('td', null, (item.levelCode || '—') + ' ' + (item.levelName || '')),
+                        h('td', null, fmtMarketNum(item.close)),
+                        h('td', null, fmtMarketPct(item.changePct)),
+                        h('td', null, summary))
+                    }))))
+              : h('div', { className: 'pos-muted', style: { fontSize: 12 } }, '还没有可算的环境历史：先给主基准「更新数据」，或到数据库页导入指数日线 CSV 后在基准行指定数据集。'),
+            h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } }, '点某一行看当天完整理由。')),
+
+          h('div', { className: 'pos-card pos-mkt-section' },
+            h('div', { style: { display: 'flex', alignItems: 'center', gap: 8 } },
+              h('strong', { style: { fontSize: 13, fontWeight: 700 } }, '规则与档位设置'),
+              h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '默认收起；改完点「保存配置」即时重算历史与当前'),
+              h('button', { className: 'pos-mini', style: { marginLeft: 'auto' }, onClick: () => setRulesOpen(!rulesOpen) }, rulesOpen ? '收起 ▾' : '展开 ▸')),
+            rulesOpen ? h('div', { style: { marginTop: 10 } },
+              h('div', { style: { fontSize: 12, fontWeight: 600, color: '#344054', marginBottom: 6 } }, '基础分检查（主基准日线）'),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center' } },
+                ruleNum('短均线 MA', config.rules.maShort, (v) => patchDraft((d) => { d.rules.maShort = v })),
+                ruleNum('长均线 MA', config.rules.maLong, (v) => patchDraft((d) => { d.rules.maLong = v })),
+                ruleNum('斜率回看（根）', config.rules.slopeLookback, (v) => patchDraft((d) => { d.rules.slopeLookback = v }))),
+              h('div', { style: { fontSize: 12, fontWeight: 600, color: '#344054', marginBottom: 6 } }, '修正项（只降不升）'),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center' } },
+                ruleCheck('急跌保护', config.rules.crash.enabled, (v) => patchDraft((d) => { d.rules.crash.enabled = v })),
+                ruleNum('单日跌幅≤(%)', config.rules.crash.dayDropPct, (v) => patchDraft((d) => { d.rules.crash.dayDropPct = v })),
+                ruleNum('5日累计≤(%)', config.rules.crash.ret5Pct, (v) => patchDraft((d) => { d.rules.crash.ret5Pct = v }))),
+              h('div', { style: { display: 'flex', flexWrap: 'wrap', alignItems: 'center' } },
+                ruleCheck('辅基准走弱', config.rules.auxWeak.enabled, (v) => patchDraft((d) => { d.rules.auxWeak.enabled = v })),
+                ruleCheck('过热保护', config.rules.overheat.enabled, (v) => patchDraft((d) => { d.rules.overheat.enabled = v })),
+                ruleNum('20日涨幅≥(%)', config.rules.overheat.ret20Pct, (v) => patchDraft((d) => { d.rules.overheat.ret20Pct = v })),
+                ruleNum('偏离MA20≥(%)', config.rules.overheat.ma20BiasPct, (v) => patchDraft((d) => { d.rules.overheat.ma20BiasPct = v }))),
+              h('div', { className: 'pos-muted', style: { fontSize: 11, marginBottom: 8 } },
+                '分时确认（0.54.0 才接入，目前只用日线）：' + (config.rules.intraday && config.rules.intraday.enabled ? '已开' : '已关') + '，日线环境忽略该项。'),
+              h('div', { style: { fontSize: 12, fontWeight: 600, color: '#344054', marginBottom: 6 } }, '档位名称与仓位上限'),
+              [3, 2, 1, 0].map((lv) => h('div', { key: lv, style: { display: 'flex', alignItems: 'center', gap: 8, marginBottom: 4, flexWrap: 'wrap' } },
+                h('span', { style: { width: 28, fontSize: 12, fontWeight: 600 } }, 'L' + lv),
+                h('input', { className: 'pos-input', style: { width: 110 }, value: (levelsCfg[lv] && levelsCfg[lv].name) || '', onChange: (e) => patchDraft((d) => { d.levels[lv].name = e.target.value }) }),
+                h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 } },
+                  h('span', { className: 'pos-muted' }, '仓位上限 %'),
+                  h('input', {
+                    className: 'pos-input num', type: 'number', step: 'any', style: { width: 76 },
+                    value: Math.round(Number((levelsCfg[lv] && levelsCfg[lv].positionCap) || 0) * 100),
+                    onChange: (e) => patchDraft((d) => { d.levels[lv].positionCap = e.target.value === '' ? 0 : Number(e.target.value) / 100 })
+                  })))),
+              h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 6 } }, '均线周期或修正阈值非法时保存会回退默认并在顶部提示；主基准只能有一个。')
+            ) : null),
+
+          h('div', { className: 'pos-card pos-mkt-section' },
+            h('div', { style: { display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' } },
+              h('strong', { style: { fontSize: 13, fontWeight: 700 } }, '全局默认过滤'),
+              h('label', { style: { display: 'inline-flex', alignItems: 'center', gap: 4, fontSize: 12 } },
+                h('input', { type: 'checkbox', checked: config.globalFilter.enabled === true, onChange: (e) => patchDraft((d) => { d.globalFilter.enabled = e.target.checked }) }),
+                h('span', null, '启用（默认关，旧结果不变）')),
+              h('span', { className: 'pos-muted', style: { fontSize: 11 } }, '允许档位：'),
+              [3, 2, 1, 0].map((lv) => h('button', {
+                key: lv,
+                className: 'pos-mini' + ((config.globalFilter.levels || []).includes(lv) ? ' on' : ''),
+                onClick: () => patchDraft((d) => {
+                  const set = new Set(d.globalFilter.levels || [])
+                  if (set.has(lv)) set.delete(lv)
+                  else set.add(lv)
+                  d.globalFilter.levels = Array.from(set).sort((a, b) => b - a)
+                })
+              }, 'L' + lv + ' ' + ((levelsCfg[lv] && levelsCfg[lv].name) || ''))),
+              h('button', { className: 'pos-btn primary', style: { marginLeft: 'auto' }, disabled: busy, onClick: saveConfig }, '保存全局过滤')),
+            h('div', { style: { fontSize: 12, fontWeight: 600, color: '#344054', marginTop: 10, marginBottom: 2 } }, '今天各策略卡允许开多'),
+            (market.cards || []).length
+              ? (market.cards || []).map((card) => h('div', { key: card.id, style: { display: 'flex', gap: 8, fontSize: 12, padding: '2px 0', alignItems: 'center' } },
+                  h('span', { style: { color: card.allowedToday ? '#047857' : '#b42318', fontWeight: 600, width: 34 } }, card.allowedToday ? '允许' : '暂停'),
+                  h('span', { style: { fontWeight: 500 } }, card.name),
+                  h('span', { className: 'pos-muted' }, card.effective.active
+                    ? ((card.effective.source === 'global' ? '跟随全局' : (card.effective.source === 'card' ? '本卡覆盖' : '已启用')) + '：只做 ' + (card.effective.levels || []).map((l) => 'L' + l).join('/'))
+                    : '未启用环境过滤')))
+              : h('div', { className: 'pos-muted', style: { fontSize: 12 } }, '还没有策略卡'),
+            h('div', { className: 'pos-muted', style: { fontSize: 11, marginTop: 8 } }, '策略卡级别的覆盖（继承 / 不用 / 只在某些档位）与回测接入在 0.52.0；本版仅保存全局设置。'))
+        ))
     }
 
     function apply(ctx) {
@@ -12166,6 +12666,6 @@ window.__ModuleLoader__.load({
       )
     }
 
-    return { inject: ['slots'], apply, __test: { TheoryPage, Page, AiPage, AiChart, DividendPage, computeWaves, waveYearMap, yearEndQty, dividendTaxByYear, cardStats } }
+    return { inject: ['slots'], apply, __test: { TheoryPage, Page, AiPage, AiChart, DividendPage, MarketPage, computeWaves, waveYearMap, yearEndQty, dividendTaxByYear, cardStats } }
   }
 })

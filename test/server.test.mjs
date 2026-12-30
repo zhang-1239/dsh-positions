@@ -4,6 +4,16 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import assert from 'node:assert'
 import { apply, __test } from '../index.js'
+import {
+  defaultMarketConfig,
+  normalizeMarketConfig,
+  configHash,
+  evaluateMarketEnv,
+  buildEnvHistory,
+  resolveFilter,
+  marketEnvForEntry,
+  marketAllowsEntry
+} from '../regime.js'
 
 const dir = mkdtempSync(join(tmpdir(), 'positions-test-'))
 const routes = []
@@ -2373,6 +2383,261 @@ try {
     __test.setAiFetch(null)
     delete ctx.llm
     delete ctx.agentDefaultModel
+  }
+
+  // ================= 大盘环境引擎（0.51.0） =================
+  {
+    const day = (i) => new Date(Date.UTC(2025, 0, 1) + i * 86400000).toISOString().slice(0, 10)
+    const mkBars = (closes) => closes.map((c, i) => ({ date: day(i), open: c, high: c * 1.01, low: c * 0.99, close: c, volume: 1000 }))
+    const defCfg = defaultMarketConfig()
+    const upSlowCloses = Array.from({ length: 100 }, (_, i) => 12 + i * 0.03)
+    const upSlow = mkBars(upSlowCloses)
+
+    // ---- 纯函数：档位映射 ----
+    const envUp = evaluateMarketEnv({ main: upSlow, aux: [] }, '', defCfg)
+    assert.strictEqual(envUp.level, 3, '慢涨多头排列 → L3')
+    assert.strictEqual(envUp.levelCode, 'L3')
+    assert.strictEqual(envUp.score, 4)
+    assert.strictEqual(envUp.baseLevel, 3)
+    assert.ok(envUp.checks.every((c) => c.pass), '4 项检查全通过')
+    assert.ok(envUp.tags.includes('多头排列'))
+    assert.strictEqual(envUp.version, 'market-v1')
+    assert.strictEqual(envUp.asOf, upSlow[upSlow.length - 1].date, 'asOf = 最后一根日线日期')
+    assert.ok(envUp.positionCap === 1 && envUp.configHash, '输出带仓位上限与 configHash')
+
+    const pullbackBars = upSlow.concat([Object.assign({}, upSlow[upSlow.length - 1], { date: day(100), close: upSlowCloses[99] - 0.3 })])
+    const envPull = evaluateMarketEnv({ main: pullbackBars, aux: [] }, '', defCfg)
+    assert.strictEqual(envPull.score, 3)
+    assert.strictEqual(envPull.level, 2, '上升回调（A✗）→ L2')
+
+    const reboundCloses = []
+    for (let i = 0; i < 90; i++) reboundCloses.push(30 - i * 0.05)
+    const bounceLow = reboundCloses[reboundCloses.length - 1]
+    for (let j = 1; j <= 10; j++) reboundCloses.push(bounceLow + j * 0.1)
+    const envReb = evaluateMarketEnv({ main: mkBars(reboundCloses), aux: [] }, '', defCfg)
+    assert.strictEqual(envReb.score, 2)
+    assert.strictEqual(envReb.level, 1, '下跌反弹（A✓D✓）→ L1')
+    assert.ok(envReb.tags.includes('下跌反弹'))
+
+    const bearBars = mkBars(Array.from({ length: 100 }, (_, i) => 30 - i * 0.1))
+    const envBear = evaluateMarketEnv({ main: bearBars, aux: [] }, '', defCfg)
+    assert.strictEqual(envBear.score, 0)
+    assert.strictEqual(envBear.level, 0, '空头排列 → L0')
+    assert.ok(envBear.tags.includes('空头排列'))
+
+    const envShort = evaluateMarketEnv({ main: upSlow.slice(0, 40), aux: [] }, '', defCfg)
+    assert.strictEqual(envShort.level, null, '不足 maLong 根 → level:null')
+    assert.strictEqual(envShort.levelName, '数据不足')
+    assert.ok(envShort.tags.includes('数据不足'))
+
+    // ---- 纯函数：修正项（只降不升） ----
+    const crashBars = upSlow.concat([Object.assign({}, upSlow[upSlow.length - 1], { date: day(100), close: upSlowCloses[99] * 0.96 })])
+    const envCrash = evaluateMarketEnv({ main: crashBars, aux: [] }, '', defCfg)
+    assert.strictEqual(envCrash.baseLevel, 2, '急跌当根收盘跌破 MA20，基础档为 L2')
+    assert.strictEqual(envCrash.level, 0, '急跌保护 → 直接 L0')
+    assert.strictEqual(envCrash.modifiers.find((m) => m.key === 'crashGuard').hit, true)
+
+    const fastUp = mkBars(Array.from({ length: 100 }, (_, i) => 10 * 1.01 ** i))
+    const envHot = evaluateMarketEnv({ main: fastUp, aux: [] }, '', defCfg)
+    assert.strictEqual(envHot.baseLevel, 3)
+    assert.strictEqual(envHot.level, 2, '过热保护降 1 档')
+    assert.strictEqual(envHot.modifiers.find((m) => m.key === 'overheat').hit, true)
+    assert.ok(envHot.modifiers.every((m) => m.delta <= 0), '修正项只降不升')
+
+    const auxWeakBars = mkBars(Array.from({ length: 100 }, (_, i) => 30 - i * 0.12))
+    const envAux = evaluateMarketEnv({ main: upSlow, aux: auxWeakBars }, '', defCfg)
+    assert.strictEqual(envAux.baseLevel, 3)
+    assert.strictEqual(envAux.level, 2, '辅基准走弱降 1 档')
+    assert.strictEqual(envAux.modifiers.find((m) => m.key === 'auxWeak').hit, true)
+
+    // 只降不升：已在 L0 再命中修正仍为 L0
+    const bearCrash = bearBars.concat([Object.assign({}, bearBars[bearBars.length - 1], { date: day(100), close: bearBars[bearBars.length - 1].close * 0.95 })])
+    assert.strictEqual(evaluateMarketEnv({ main: bearCrash, aux: auxWeakBars }, '', defCfg).level, 0, 'L0 再降仍为 L0')
+
+    // ---- 配置归一化：非法值回退 + warning；主基准唯一 ----
+    const cfgWarnings = []
+    const fixed = normalizeMarketConfig({
+      benchmarks: [
+        { name: 'A', code: '399001', role: 'main' },
+        { name: 'B', code: '000300', role: 'main' }
+      ],
+      rules: { maShort: 20, maLong: 5, crash: { dayDropPct: -999 } },
+      levels: { 3: { positionCap: 9 } },
+      globalFilter: { enabled: true, levels: [3, 3, 9] }
+    }, cfgWarnings)
+    assert.strictEqual(fixed.rules.maLong, 60, 'maLong 不大于 maShort → 回退默认 20/60')
+    assert.strictEqual(fixed.rules.crash.dayDropPct, -2.5, '越界阈值 → 回退默认')
+    assert.strictEqual(fixed.levels[3].positionCap, 1, '仓位上限越界 → 回退默认')
+    assert.deepStrictEqual(fixed.globalFilter.levels, [3], '档位去重 + 过滤非法值')
+    assert.strictEqual(fixed.benchmarks.filter((b) => b.role === 'main').length, 1, '主基准唯一')
+    assert.ok(cfgWarnings.length >= 4, '非法值应返回 warning')
+    assert.strictEqual(configHash(Object.assign({}, defCfg, { updatedAt: 'a' })), configHash(Object.assign({}, defCfg, { updatedAt: 'b' })), 'configHash 忽略 updatedAt')
+    assert.notStrictEqual(configHash(Object.assign({}, defCfg, { rules: Object.assign({}, defCfg.rules, { maShort: 21 }) })), configHash(defCfg), '改规则后指纹变化')
+
+    // ---- 日期映射：严格早于入场日 ----
+    const envMap = new Map([
+      ['2026-12-29', { level: 1, asOf: '2026-12-29' }],
+      ['2026-12-30', { level: 3, asOf: '2026-12-30' }],
+      ['2026-12-31', { level: 0, asOf: '2026-12-31' }]
+    ])
+    assert.strictEqual(marketEnvForEntry(envMap, '2026-12-31 10:00').level, 3, '分钟入场 D → 用 D−1')
+    assert.strictEqual(marketEnvForEntry(envMap, '2026-12-31 15:00').level, 3, 'same 当根收盘成交 → 用 D−1')
+    assert.strictEqual(marketEnvForEntry(envMap, '2027-01-01 09:30').level, 0, '日线 D 收盘信号、D+1 开盘入场 → 用 D')
+    assert.strictEqual(marketEnvForEntry(envMap, '2026-12-29'), null, '入场日之前没有环境 → null')
+    assert.strictEqual(marketAllowsEntry(null, { active: true, levels: [3, 2] }), false, '启用过滤但环境缺失 → 不放行')
+    assert.strictEqual(marketAllowsEntry(null, { active: false, levels: [3, 2] }), true, '未启用过滤 → 放行')
+    assert.strictEqual(marketAllowsEntry({ level: 1 }, { active: true, levels: [3, 2] }), false)
+    assert.strictEqual(marketAllowsEntry({ level: 2 }, { active: true, levels: [3, 2] }), true)
+
+    // ---- resolveFilter 全组合 ----
+    assert.deepStrictEqual(resolveFilter({ mode: 'off' }, { enabled: true, levels: [3] }), { active: false, levels: [3, 2, 1, 0], mode: 'off', source: 'off' })
+    assert.strictEqual(resolveFilter({ mode: 'only', levels: [2] }, { enabled: false, levels: [3] }).active, true)
+    assert.deepStrictEqual(resolveFilter({ mode: 'only', levels: [2] }, { enabled: false, levels: [3] }).levels, [2])
+    assert.deepStrictEqual(resolveFilter({ mode: 'only', levels: [2] }, { enabled: true, levels: [3] }).source, 'card')
+    assert.deepStrictEqual(resolveFilter({ mode: 'inherit' }, { enabled: true, levels: [3] }), { active: true, levels: [3], mode: 'inherit', source: 'global' })
+    assert.strictEqual(resolveFilter({ mode: 'inherit' }, { enabled: false, levels: [3] }).active, false)
+    assert.deepStrictEqual(resolveFilter({ mode: 'inherit' }, { enabled: false, levels: [3] }).levels, [3, 2, 1, 0])
+
+    const hist = buildEnvHistory({ main: upSlow, aux: [] }, defCfg)
+    assert.ok(hist.length > 10, '历史逐日应有数据')
+    assert.strictEqual(hist[hist.length - 1].asOf, upSlow[upSlow.length - 1].date)
+    assert.ok(hist.every((h) => h.asOf <= upSlow[upSlow.length - 1].date), '历史只用当天及以前的数据')
+    console.log('OK 大盘环境纯函数：L3/L2/L1/L0 / 急跌·过热·辅基准走弱 / 数据不足 / 归一化 / 过滤 / 日期映射')
+
+    // ---- 接口：默认状态 ----
+    assert.ok(routes.some((r) => r.path === '/market'), '/market 路由应已注册')
+    const m0 = await get('/market/state')
+    assert.strictEqual(m0.status, 200)
+    assert.ok(m0.body.ok && m0.body.market)
+    assert.strictEqual(m0.body.market.config.globalFilter.enabled, false, '全局过滤默认关闭')
+    assert.strictEqual(m0.body.market.benchmarks.filter((b) => b.enabled).length, 3, '默认启用 3 个基准')
+    assert.strictEqual(m0.body.market.benchmarks.find((b) => b.role === 'main').code, '399001')
+    assert.strictEqual(m0.body.market.benchmarks.find((b) => b.code === '399001').secid, '0.399001')
+    assert.strictEqual(m0.body.market.benchmarks.find((b) => b.code === '000300').secid, '1.000300', '000300 不能猜成 0.000300')
+    assert.strictEqual(m0.body.market.benchmarks.find((b) => b.code === '000852').secid, '1.000852')
+    assert.strictEqual(m0.body.market.current, null, '无数据时 current 为空（不硬算）')
+    assert.ok(Array.isArray(m0.body.market.cards))
+    assert.ok(Array.isArray(m0.body.market.datasets))
+
+    // ---- 接口：更新日线（mock 东财返回）+ 幂等 ----
+    const dayMarket = (i) => day(i)
+    const marketKlines = []
+    for (let i = 0; i < 100; i++) {
+      const c = 12 + i * 0.03
+      marketKlines.push([dayMarket(i), (c - 0.01).toFixed(2), c.toFixed(2), (c + 0.05).toFixed(2), (c - 0.05).toFixed(2), String(1000 + i), '100000', '1', '0.3', '0.02', '0.1'].join(','))
+    }
+    let marketKlineCalls = 0
+    let marketKlineUrl = ''
+    __test.setAiFetch(async (url) => {
+      if (String(url).includes('/kline/get')) {
+        marketKlineCalls += 1
+        marketKlineUrl = String(url)
+        return { data: { name: '深证成指', klines: marketKlines } }
+      }
+      throw new Error('测试没有 stub 这个地址：' + url)
+    })
+    const upd1 = await post('/market/action', { type: 'updateMarketBars', payload: { benchmarkId: 'sz399001' } })
+    assert.strictEqual(upd1.status, 200, 'updateMarketBars 应成功：' + JSON.stringify(upd1.body.error || ''))
+    assert.ok(upd1.body.update && upd1.body.update.added === 100, '首次更新写入 100 行')
+    assert.strictEqual(upd1.body.update.rows, 100)
+    assert.strictEqual(upd1.body.update.source, '东方财富')
+    assert.strictEqual(upd1.body.update.latestDate, day(99))
+    assert.ok(marketKlineCalls >= 1)
+    assert.ok(marketKlineUrl.includes('secid=0.399001'), '请求用显式 secid=0.399001')
+    const m1 = await get('/market/state')
+    assert.ok(m1.body.market.current, '有数据后应算出当前环境')
+    assert.strictEqual(m1.body.market.current.level, 3, '慢涨日线 → L3')
+    assert.strictEqual(m1.body.market.current.asOf, day(99))
+    assert.ok(m1.body.market.history.length > 10, '返回历史逐日环境')
+    const mainAfter = m1.body.market.benchmarks.find((b) => b.role === 'main')
+    assert.strictEqual(mainAfter.status.rows, 100)
+    assert.strictEqual(mainAfter.status.latestDate, day(99))
+    assert.ok(mainAfter.status.datasetName.includes('深证成指'))
+    const upd2 = await post('/market/action', { type: 'updateMarketBars', payload: { benchmarkId: 'sz399001' } })
+    assert.strictEqual(upd2.body.update.added, 0, '重复更新不重复新增')
+    assert.strictEqual(upd2.body.update.updated, 100, '同日期覆盖')
+    assert.strictEqual(upd2.body.update.rows, 100, '同一日期只保留一行')
+    const updDsId = upd1.body.update.datasetId
+    const dsRead = await post('/theory/action', { type: 'getDataset', payload: { id: updDsId } })
+    assert.strictEqual(dsRead.body.theory.dataset.rows.length, 100, '日线写入数据集')
+    assert.ok(dsRead.body.theory.dataset.fields.some((f) => f.label === '收盘' && f.type === 'number'), '数据集含数值收盘列')
+    const updBad = await post('/market/action', { type: 'updateMarketBars', payload: { benchmarkId: 'nope' } })
+    assert.strictEqual(updBad.status, 400, '未知基准应拒绝')
+    console.log('OK 大盘接口：默认配置 / 更新日线（显式 secid、幂等）/ 当前与历史环境')
+
+    // ---- 接口：指定已导入的数据集作为数据源 ----
+    const customDs = {
+      id: 'ds-mkt-custom',
+      name: '自定义大盘日线',
+      note: '测试导入',
+      fields: [
+        { key: 'c1', label: '日期', type: 'text' },
+        { key: 'c2', label: '开盘', type: 'number' },
+        { key: 'c3', label: '最高', type: 'number' },
+        { key: 'c4', label: '最低', type: 'number' },
+        { key: 'c5', label: '收盘', type: 'number' },
+        { key: 'c6', label: '成交量', type: 'number' }
+      ],
+      rows: marketKlines.map((line, i) => {
+        const p = String(line).split(',')
+        return { id: 'mkt-c-' + i, date: p[0], values: { c1: p[0], c2: Number(p[1]), c3: Number(p[3]), c4: Number(p[4]), c5: Number(p[2]), c6: Number(p[5]) }, tags: [] }
+      })
+    }
+    const savedCustom = await post('/theory/action', { type: 'saveDataset', payload: { dataset: customDs } })
+    assert.strictEqual(savedCustom.status, 200)
+    const setDs = await post('/market/action', { type: 'setBenchmarkDataset', payload: { benchmarkId: 'sz399001', datasetId: 'ds-mkt-custom' } })
+    assert.strictEqual(setDs.status, 200)
+    assert.strictEqual(setDs.body.market.benchmarks.find((b) => b.id === 'sz399001').datasetId, 'ds-mkt-custom')
+    assert.strictEqual(setDs.body.market.current.level, 3, '指定自定义数据集后仍能算出环境')
+    assert.strictEqual(setDs.body.market.current.asOf, day(99))
+    const setBadDs = await post('/market/action', { type: 'setBenchmarkDataset', payload: { benchmarkId: 'sz399001', datasetId: '不存在' } })
+    assert.strictEqual(setBadDs.status, 400, '不存在的数据集应拒绝')
+    console.log('OK 大盘接口：指定已导入 CSV 数据集作为基准数据源')
+
+    // ---- 接口：保存配置 / 持久化 / warning / 过滤生效（仅状态，不改回测） ----
+    const cfgBase = JSON.parse(JSON.stringify(m1.body.market.config))
+    cfgBase.rules.maShort = 10
+    cfgBase.rules.maLong = 30
+    cfgBase.rules.slopeLookback = 4
+    cfgBase.globalFilter = { enabled: true, levels: [3, 2] }
+    cfgBase.benchmarks = cfgBase.benchmarks.concat([{ id: 'custom-index', name: '汽车零部件', code: 'BK0481', market: 'SZ', secid: '90.BK0481', tencent: 'szBK0481', role: 'ref', enabled: true, datasetId: 'ds-market-BK0481' }])
+    const saveCfg = await post('/market/action', { type: 'saveMarketConfig', payload: { config: cfgBase } })
+    assert.strictEqual(saveCfg.status, 200, 'saveMarketConfig 应成功：' + JSON.stringify(saveCfg.body.error || ''))
+    assert.strictEqual(saveCfg.body.market.config.rules.maShort, 10)
+    assert.strictEqual(saveCfg.body.market.config.globalFilter.enabled, true)
+    assert.ok(saveCfg.body.market.benchmarks.some((b) => b.id === 'custom-index' && b.secid === '90.BK0481'), '自定义基准已保存')
+    assert.ok(existsSync(join(dir, 'market.json')), 'market.json 应落盘')
+    assert.ok(saveCfg.body.market.current.configHash !== envUp.configHash, '改配置后指纹变化')
+    const m2 = await get('/market/state')
+    assert.strictEqual(m2.body.market.config.rules.maShort, 10, '刷新后配置仍在')
+    const inheritCard = m2.body.market.cards[0]
+    if (inheritCard) assert.strictEqual(inheritCard.effective.source, 'global', '全局启用后继承卡 source=global')
+    const saveCfg2 = await post('/market/action', {
+      type: 'saveMarketConfig',
+      payload: { config: Object.assign({}, m2.body.market.config, { globalFilter: { enabled: true, levels: [1] } }) }
+    })
+    assert.deepStrictEqual(saveCfg2.body.market.config.globalFilter.levels, [1])
+    assert.ok(saveCfg2.body.market.cards.every((c) => c.allowedToday === false), '当前 L3 但只放行 L1 → 继承卡今日暂停')
+    const saveBadCfg = await post('/market/action', {
+      type: 'saveMarketConfig',
+      payload: { config: { rules: { maShort: 50, maLong: 10, slopeLookback: 999 }, benchmarks: [{ name: '甲', code: '399001', role: 'main' }, { name: '乙', code: '000300', role: 'main' }] } }
+    })
+    assert.strictEqual(saveBadCfg.status, 200, '非法配置不崩')
+    assert.ok(saveBadCfg.body.warnings.length > 0, '非法值应返回 warning')
+    assert.strictEqual(saveBadCfg.body.market.config.rules.maLong, 60, '非法值回退默认')
+    assert.strictEqual(saveBadCfg.body.market.benchmarks.filter((b) => b.role === 'main').length, 1, '主基准唯一')
+    console.log('OK 大盘接口：保存配置 / 持久化 / 非法值回退 warning / 过滤状态')
+
+    // ---- 接口：重置默认 ----
+    const reset = await post('/market/action', { type: 'resetMarketConfig', payload: {} })
+    assert.strictEqual(reset.status, 200)
+    assert.strictEqual(reset.body.market.config.globalFilter.enabled, false, '重置后全局过滤关闭')
+    assert.strictEqual(reset.body.market.benchmarks.length, 7, '重置回 7 个预置基准')
+    assert.strictEqual(reset.body.market.benchmarks.filter((b) => b.enabled).length, 3)
+    const badAct = await post('/market/action', { type: 'nope', payload: {} })
+    assert.strictEqual(badAct.status, 400, '未知操作 → 400')
+    __test.setAiFetch(null)
+    console.log('OK 大盘接口：重置默认配置 / 未知操作拒绝')
   }
 
 console.log('\nALL PASS')
